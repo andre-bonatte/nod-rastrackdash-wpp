@@ -11,6 +11,7 @@ export const leadStatuses = [
 export const leadBases = ["new", "returning", "repeat"] as const;
 
 export const leadListQuerySchema = z.object({
+  whatsappInstanceId: z.string().trim().min(1).max(191).optional(),
   search: z.string().trim().min(1).max(120).optional(),
   status: z.enum(leadStatuses).optional(),
   eventName: z.string().trim().min(1).max(120).optional(),
@@ -71,6 +72,11 @@ export const leadListItemSchema = z.object({
   adSetId: z.string().min(1).nullable(),
   adId: z.string().min(1).nullable(),
   lastEventName: z.string().min(1).nullable(),
+  /**
+   * The stage (lastEventName) comes from a rule in observation: nothing was
+   * sent to the Meta. The screens show "Em observação" next to the stage.
+   */
+  stageObservation: z.boolean().optional(),
   firstMessageAt: z.string().datetime().nullable(),
   lastMessageAt: z.string().datetime().nullable(),
   createdAt: z.string().datetime(),
@@ -113,7 +119,34 @@ export const leadDetailConversionEventSchema = z.object({
   occurredAt: z.string().datetime(),
   sentAt: z.string().datetime().nullable(),
   createdAt: z.string().datetime(),
+  /** Conversao registrada manualmente no lead (tarefa 21). */
+  manual: z
+    .object({
+      createdByName: z.string().min(1).nullable(),
+      note: z.string().min(1).nullable(),
+      orderRef: z.string().min(1).nullable(),
+      canCancel: z.boolean(),
+      /** Onde foi registrada: detalhe do lead ou CRM Kanban. */
+      origin: z.enum(["lead_detail", "kanban"]).optional(),
+    })
+    .nullable()
+    .optional(),
+  /**
+   * Event recognized by a rule in observation (status
+   * PROVIDER_OBSERVATION_EVENT_STATUS): listed like the others with the mark
+   * "Em observação", never sent to the Meta. `executionId` deletes it
+   * (DELETE /leads/:leadId/observed-events/:executionId).
+   */
+  observation: z
+    .object({
+      executionId: z.string().min(1),
+    })
+    .nullable()
+    .optional(),
 });
+
+/** Status of a lead event recognized by a rule in observation (not a log). */
+export const PROVIDER_OBSERVATION_EVENT_STATUS = "provider_observation";
 
 export const leadDetailWebhookEventSchema = z.object({
   id: z.string().min(1),
@@ -135,6 +168,8 @@ export const leadDetailSchema = z.object({
     creative: z.object({
       thumbnailUrl: z.string().url().nullable(),
       destinationUrl: z.string().url().nullable(),
+      /** Set when a persisted thumbnail exists for the attributed ad. */
+      thumbnailVersion: z.string().min(1).nullable().optional(),
     }),
   }),
   conversionEvents: z.array(leadDetailConversionEventSchema),
@@ -155,3 +190,16 @@ export type LeadDetailWebhookEventDto = z.infer<
 export type LeadDetailDto = z.infer<typeof leadDetailSchema>;
 export type LeadExportQueryDto = z.infer<typeof leadExportQuerySchema>;
 export type LeadExportFormat = (typeof leadExportFormats)[number];
+
+/**
+ * "Excluir lead" (porte do SaaS #292): resultado. No aluno só sai lead sem
+ * nenhum envio; conversões já enviadas à Meta não são desfeitas.
+ */
+export const leadDeleteResultSchema = z.object({
+  leadId: z.string().min(1),
+  deleted: z.literal(true),
+  conversionsRemoved: z.number().int().nonnegative(),
+});
+export type LeadDeleteResultDto = z.infer<typeof leadDeleteResultSchema>;
+/** Corpo obrigatório do DELETE /leads/:id (confirmação da tela). */
+export const LEAD_DELETE_CONFIRMATION = "EXCLUIR_LEAD";

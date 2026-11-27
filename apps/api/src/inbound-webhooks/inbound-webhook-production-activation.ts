@@ -10,6 +10,7 @@ import { assertMetaCloudSigningConfigured, inboundParserProductionEligible } fro
 import { studentReplayDispatchUnsettled } from "../inbound-webhook-replay/student-replay-context";
 import { resolveCtwaDestination } from "./authorized-ctwa-destination";
 import { effectiveUnnichatMetaRouting } from "./inbound-webhook-effective-meta-routing";
+import { isBridgedWhatsappProvider } from "./bridged-whatsapp-providers";
 
 /**
  * Single implementation of the "promote a connection to production" and
@@ -22,10 +23,10 @@ import { effectiveUnnichatMetaRouting } from "./inbound-webhook-effective-meta-r
  * webhooks module without a cycle.
  */
 
-export const connectionNotFoundMessage = "Conexao de webhook nao encontrada";
+export const connectionNotFoundMessage = "Conexão de webhook não encontrada";
 export const concurrentMutationMessage =
-  "A conexao foi alterada por outra operacao; tente novamente";
-export const resourceNotFoundMessage = "Recurso de webhook nao encontrado";
+  "A conexão foi alterada por outra operação; tente novamente";
+export const resourceNotFoundMessage = "Recurso de webhook não encontrado";
 
 const validRouteStatus = "valid";
 
@@ -78,7 +79,8 @@ export type ExternalChannelSeatHook = {
       // WhatsappInstance seat, so every caller narrows it away first.
       provider: Exclude<$Enums.InboundWebhookProvider, "uazapi">;
       normalizedPhone: string | null;
-      actorUserId: string;
+      /** Absent: system actor (automatic activation of a global rule). */
+      actorUserId?: string;
     },
   ): Promise<unknown>;
 };
@@ -140,13 +142,13 @@ export function nextMutationTime(previous: Date): Date {
 }
 
 /**
- * UAZAPI/NOD resolves the Meta destination per ad at send time
+ * UAZAPI/NOD and WAHA resolve the Meta destination per ad at send time
  * (InboundWebhookMetaRouteReaderService.previewRoute by adId), so its bridged
  * channels never carry InboundWebhookChannelRoute rows. Requiring one there
  * would make every UAZAPI activation impossible.
  */
 export function metaRouteRequiredForProvider(provider: string): boolean {
-  return provider !== "uazapi";
+  return !isBridgedWhatsappProvider(provider);
 }
 
 /**
@@ -166,13 +168,34 @@ async function unnichatChannelRoutable(
   );
 }
 
+/**
+ * GoHighLevel (porte do SaaS e279af76): its own valid routes, or the unique
+ * page/pixel destination (same fallback as Unnichat) also makes the number
+ * ready for CTWA leads.
+ */
+async function goHighLevelChannelRoutable(
+  transaction: Prisma.TransactionClient,
+  channel: PersistedInboundWebhookChannel,
+): Promise<boolean> {
+  return (
+    (await hasEligibleInboundMetaRoute(
+      transaction,
+      channel.workspaceId,
+      channel.routes,
+    )) ||
+    (await resolveCtwaDestination(transaction, channel)).kind ===
+      "authorized_ctwa_destination"
+  );
+}
+
 export async function applyInboundWebhookChannelStatus(
   transaction: Prisma.TransactionClient,
   input: {
     workspaceId: string;
     channelId: string;
     status: InboundWebhookChannelStatusUpdateInputDto["status"];
-    actorUserId: string;
+    /** null: system actor (automatic activation of a global rule). */
+    actorUserId: string | null;
     requireValidMetaRoute: boolean;
     seats: ExternalChannelSeatHook;
   },
@@ -189,7 +212,9 @@ export async function applyInboundWebhookChannelStatus(
     input.requireValidMetaRoute &&
     !(current.connection.provider === "unnichat"
       ? await unnichatChannelRoutable(transaction, current)
-      : await hasEligibleInboundMetaRoute(
+      : current.connection.provider === "gohighlevel"
+        ? await goHighLevelChannelRoutable(transaction, current)
+        : await hasEligibleInboundMetaRoute(
           transaction,
           workspaceId,
           current.routes,
@@ -205,7 +230,7 @@ export async function applyInboundWebhookChannelStatus(
   if (
     status === "active" &&
     current.connection.status === "production" &&
-    current.connection.provider !== "uazapi" &&
+    !isBridgedWhatsappProvider(current.connection.provider) &&
     input.seats.enforcementEnabled()
   ) {
     // UAZAPI/NOD channels are billed as WhatsappInstance seats already
@@ -216,7 +241,7 @@ export async function applyInboundWebhookChannelStatus(
       channelId,
       provider: current.connection.provider,
       normalizedPhone: current.connectedPhone || null,
-      actorUserId,
+      actorUserId: actorUserId ?? undefined,
     });
   }
 
@@ -272,10 +297,19 @@ export async function applyInboundWebhookConnectionStatus(
     workspaceId: string;
     connectionId: string;
     status: InboundWebhookConnectionStatusUpdateInputDto["status"];
-    actorUserId: string;
+    /** null: system actor (automatic activation of a global rule). */
+    actorUserId: string | null;
     requireValidMetaRoute: boolean;
     seats: ExternalChannelSeatHook;
     env?: RuntimeEnv;
+    /**
+     * Fase 6.1c (produção direta): retomar uma conexão pausada de integração
+     * validada. Os números nascem ativos sem exigir rota (a rota é conferida
+     * no envio), então a retomada não exige canal ativo nem rota em cada
+     * canal; leitor validado, App Secret (Meta Cloud: o da conexão ou o META_APP_SECRET) e replay em curso
+     * continuam valendo.
+     */
+    productionDirectResume?: boolean;
   },
 ): Promise<PersistedInboundWebhookConnection> {
   const { workspaceId, connectionId, status, actorUserId } = input;
@@ -286,9 +320,11 @@ export async function applyInboundWebhookConnectionStatus(
   );
 
   if (status === "production") {
-    assertMetaCloudSigningConfigured(current.provider, input.env ?? process.env);
+    assertMetaCloudSigningConfigured(current, input.env ?? process.env);
     await assertProductionReady(transaction, current, {
       requireValidMetaRoute: input.requireValidMetaRoute,
+      productionDirectResume:
+        input.productionDirectResume === true && current.status === "paused",
     });
     await activateProductionSeats(transaction, current, {
       actorUserId,
@@ -396,12 +432,17 @@ export function channelStatusAuditSummary(
 async function assertProductionReady(
   transaction: Prisma.TransactionClient,
   connection: PersistedInboundWebhookConnection,
-  options: { requireValidMetaRoute: boolean },
+  options: { requireValidMetaRoute: boolean; productionDirectResume?: boolean },
 ): Promise<void> {
   if (connection.parserRelease.provider !== connection.provider || !inboundParserProductionEligible(connection.parserRelease)) {
     throw new ConflictException(
-      "Certifique o parser antes de ativar o envio automatico. Esta versao da integracao nao e nativa validada ou foi retirada.",
+      "Certifique o parser antes de ativar o envio automático. Esta versão da integração não é nativa validada ou foi retirada.",
     );
+  }
+
+  if (options.productionDirectResume) {
+    await assertNoReplayInFlight(transaction, connection);
+    return;
   }
 
   const activeChannels = await transaction.inboundWebhookChannel.findMany({
@@ -424,7 +465,7 @@ async function assertProductionReady(
 
   if (activeChannels.length === 0) {
     throw new ConflictException(
-      "Ative ao menos um canal validado antes da producao",
+      "Ative ao menos um canal validado antes da produção",
     );
   }
 
@@ -440,7 +481,16 @@ async function assertProductionReady(
                 channel.id,
               ),
             )
-          : await hasEligibleInboundMetaRoute(
+          : connection.provider === "gohighlevel"
+            ? await goHighLevelChannelRoutable(
+                transaction,
+                await requireInboundWebhookChannel(
+                  transaction,
+                  connection.workspaceId,
+                  channel.id,
+                ),
+              )
+            : await hasEligibleInboundMetaRoute(
               transaction,
               connection.workspaceId,
               channel.routes,
@@ -453,6 +503,13 @@ async function assertProductionReady(
     }
   }
 
+  await assertNoReplayInFlight(transaction, connection);
+}
+
+async function assertNoReplayInFlight(
+  transaction: Prisma.TransactionClient,
+  connection: PersistedInboundWebhookConnection,
+): Promise<void> {
   const activeReplay = await transaction.inboundWebhookReplayBatch.count({
     where: {
       workspaceId: connection.workspaceId,
@@ -463,7 +520,7 @@ async function assertProductionReady(
 
   if (activeReplay > 0 || (connection.provider === "meta_cloud" && await studentReplayDispatchUnsettled(transaction, connection.workspaceId, connection.id))) {
     throw new ConflictException(
-      "Finalize o replay em andamento antes de ativar a producao",
+      "Finalize o replay em andamento antes de ativar a produção",
     );
   }
 }
@@ -471,9 +528,12 @@ async function assertProductionReady(
 async function activateProductionSeats(
   transaction: Prisma.TransactionClient,
   connection: PersistedInboundWebhookConnection,
-  options: { actorUserId: string; seats: ExternalChannelSeatHook },
+  options: { actorUserId: string | null; seats: ExternalChannelSeatHook },
 ): Promise<void> {
-  if (!options.seats.enforcementEnabled() || connection.provider === "uazapi") {
+  if (
+    !options.seats.enforcementEnabled() ||
+    isBridgedWhatsappProvider(connection.provider)
+  ) {
     // UAZAPI/NOD channels are billed as WhatsappInstance seats already
     // (see WhatsappSeatProvider "uazapi"); billing them again here as an
     // "external channel" seat would double-charge the workspace.
@@ -499,7 +559,7 @@ async function activateProductionSeats(
       channelId: channel.id,
       provider: connection.provider,
       normalizedPhone: channel.connectedPhone || null,
-      actorUserId: options.actorUserId,
+      actorUserId: options.actorUserId ?? undefined,
     });
   }
 }
@@ -508,7 +568,7 @@ async function createActivationAudit(
   transaction: Prisma.TransactionClient,
   input: {
     workspaceId: string;
-    actorUserId: string;
+    actorUserId: string | null;
     action: string;
     targetType: string;
     targetId: string;
@@ -521,7 +581,7 @@ async function createActivationAudit(
     data: {
       workspaceId: input.workspaceId,
       actorUserId: input.actorUserId,
-      actorType: "user",
+      actorType: input.actorUserId ? "user" : "system",
       action: input.action,
       targetType: input.targetType,
       targetId: input.targetId,

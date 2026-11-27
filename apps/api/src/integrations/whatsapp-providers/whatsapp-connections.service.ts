@@ -1,22 +1,30 @@
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
   Optional,
 } from "@nestjs/common";
 import { createHash, randomBytes } from "node:crypto";
 import type { Prisma, WorkspaceRole } from "@prisma/client";
-import type {
-  WhatsappConnectionCreateInputDto,
-  WhatsappConnectionCredentialsUpdateDto,
-  WhatsappConnectionDto,
-  WhatsappConnectionEditInputDto,
-  WhatsappConnectionEditMetadataDto,
-  WhatsappConnectionTestResultDto,
-  WhatsappConnectionWebhookTokenRotateResultDto,
-  WhatsappConnectionUpdateInputDto,
+import {
+  WAHA_GOWS_WEBHOOK_EVENTS,
+  WAHA_WEBHOOK_TOKEN_HEADER,
+  type WhatsappConnectionCreateInputDto,
+  type WhatsappConnectionCredentialsUpdateDto,
+  type WhatsappConnectionDto,
+  type WhatsappConnectionEditInputDto,
+  type WhatsappConnectionEditMetadataDto,
+  type WhatsappConnectionTestResultDto,
+  type WhatsappConnectionWebhookConfigureResultDto,
+  type WhatsappConnectionWebhookTokenRotateResultDto,
+  type WhatsappConnectionUpdateInputDto,
+  type WhatsappInstanceActivityDto,
+  type WhatsappLabelDto,
 } from "@wpptrack/shared";
 import { PrismaService } from "../../common/prisma/prisma.service";
 import type { IntegrationEnv } from "../integration.types";
@@ -26,11 +34,17 @@ import { WorkspaceAccessPolicyService } from "../../workspaces/workspace-access-
 import { WhatsappProviderRegistry } from "./whatsapp-provider.registry";
 import { UazapiByoAdapter } from "./uazapi-byo.adapter";
 import type {
+  WhatsappLabelListResult,
   WhatsappProviderConfig,
   WhatsappProviderId,
 } from "./whatsapp-provider.types";
 import { normalizeProviderBaseUrl } from "./whatsapp-provider-http";
 import { UazapiConversionBridgeService } from "../../inbound-webhooks/uazapi-conversion-bridge.service";
+import {
+  DISCONNECT_ALERT_PROVIDERS,
+  readDisconnectAlertStates,
+  type WhatsappDisconnectAlertState,
+} from "../../ops-alerts/instance-disconnect-streak";
 
 type WorkspaceActor = {
   workspaceId: string;
@@ -65,6 +79,19 @@ type WhatsappConnectionCredentials =
   | AdapterWhatsappConnectionCreateInput["credentials"]
   | WhatsappConnectionCredentialsUpdateDto["credentials"];
 
+/**
+ * Fase 6.3b (porte do SaaS #125): conexões com atividade por número. A Uazapi
+ * BYO e a WAHA gravam o lead e o webhook com a conexão (direto ou pela ponte
+ * das regras de frase), com estas origens.
+ */
+const ACTIVITY_LEAD_SOURCE: Partial<Record<WhatsappProviderId, string>> = {
+  uazapi_byo: "uazapi",
+  waha: "waha",
+};
+
+const ACTIVITY_QUERY_ERROR =
+  "Não foi possível consultar a atividade desta conexão WhatsApp";
+
 const PROVIDERS: readonly WhatsappProviderId[] = [
   "uazapi_byo",
   "waha",
@@ -89,9 +116,135 @@ export class WhatsappConnectionsService {
       where: { workspaceId },
       orderBy: { createdAt: "asc" },
     })) as WhatsappConnectionRecord[];
-    return connections
-      .filter((connection) => this.isProvider(connection.provider))
-      .map((connection) => this.toDto(connection));
+    const listed = connections.filter((connection) =>
+      this.isProvider(connection.provider),
+    );
+    // Fase 6.1c (porte do SaaS #63): desconexão confirmada pelo alerta (2
+    // leituras seguidas) das conexões ativas Uazapi BYO e WAHA.
+    let alerts = new Map<string, WhatsappDisconnectAlertState>();
+    try {
+      alerts = await readDisconnectAlertStates(
+        this.prisma as never,
+        workspaceId,
+        listed
+          .filter(
+            (connection) =>
+              connection.status === "active" &&
+              (DISCONNECT_ALERT_PROVIDERS as readonly string[]).includes(
+                connection.provider,
+              ),
+          )
+          .map((connection) => connection.id),
+      );
+    } catch {
+      // O aviso é informativo: a lista de conexões nunca falha por ele.
+    }
+    return listed.map((connection) => ({
+      ...this.toDto(connection),
+      ...(alerts.has(connection.id)
+        ? { disconnectAlert: alerts.get(connection.id) }
+        : {}),
+    }));
+  }
+
+  /**
+   * Fase 6.3b (porte do SaaS #125, adaptado): atividade de uma conexão Uazapi
+   * BYO ou WAHA do workspace. Lead.whatsappInstanceId é a conexão atual do
+   * lead (não o histórico das mensagens): a atividade segue a conexão gravada
+   * em cada lead de anúncio (CTWA). Só leitura: vale com a licença bloqueada
+   * e para conexões removidas (o histórico continua).
+   */
+  async getActivity(
+    workspaceId: string,
+    id: string,
+    now = new Date(),
+  ): Promise<WhatsappInstanceActivityDto> {
+    let connection: WhatsappConnectionRecord;
+    try {
+      connection = await this.findForWorkspace(workspaceId, id);
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw error;
+      }
+
+      throw new InternalServerErrorException(ACTIVITY_QUERY_ERROR);
+    }
+
+    const source =
+      ACTIVITY_LEAD_SOURCE[connection.provider as WhatsappProviderId];
+
+    if (!source) {
+      throw new ForbiddenException(
+        "Atividade disponível apenas para conexões Uazapi e WAHA",
+      );
+    }
+
+    const since24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const since7d = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const leadScope = {
+      workspaceId,
+      whatsappInstanceId: connection.id,
+      source,
+      ctwaClid: { not: null },
+    };
+    const window = (since: Date) => ({
+      OR: [
+        { firstMessageAt: { gte: since, lte: now } },
+        { firstMessageAt: null, createdAt: { gte: since, lte: now } },
+      ],
+    });
+
+    try {
+      const [
+        leads24h,
+        leads7d,
+        leadsTotal,
+        lastFirstMessageLead,
+        lastCreatedLead,
+        lastWebhook,
+      ] = await Promise.all([
+        this.prisma.lead.count({ where: { ...leadScope, ...window(since24h) } }),
+        this.prisma.lead.count({ where: { ...leadScope, ...window(since7d) } }),
+        this.prisma.lead.count({ where: leadScope }),
+        this.prisma.lead.findFirst({
+          where: { ...leadScope, firstMessageAt: { not: null } },
+          orderBy: { firstMessageAt: "desc" },
+          select: { firstMessageAt: true },
+        }),
+        this.prisma.lead.findFirst({
+          where: { ...leadScope, firstMessageAt: null },
+          orderBy: { createdAt: "desc" },
+          select: { createdAt: true },
+        }),
+        this.prisma.webhookLog.findFirst({
+          where: {
+            workspaceId,
+            whatsappInstanceId: connection.id,
+            source: source as "uazapi" | "waha",
+          },
+          orderBy: { receivedAt: "desc" },
+          select: { receivedAt: true },
+        }),
+      ]);
+      const lastLeadAt = [
+        lastFirstMessageLead?.firstMessageAt ?? null,
+        lastCreatedLead?.createdAt ?? null,
+      ].reduce<Date | null>(
+        (latest, candidate) =>
+          !candidate || (latest && latest >= candidate) ? latest : candidate,
+        null,
+      );
+
+      return {
+        leads24h,
+        leads7d,
+        leadsTotal,
+        lastLeadAt: lastLeadAt?.toISOString() ?? null,
+        lastWebhookAt: lastWebhook?.receivedAt.toISOString() ?? null,
+      };
+    } catch {
+      throw new InternalServerErrorException(ACTIVITY_QUERY_ERROR);
+    }
   }
 
   async createConnection(
@@ -165,7 +318,7 @@ export class WhatsappConnectionsService {
     const existing = await this.findForWorkspace(actor.workspaceId, id);
     if (existing.provider !== input.provider) {
       throw new ConflictException(
-        "O provider da conexao nao pode ser alterado",
+        "O provider da conexão não pode ser alterado",
       );
     }
     if (
@@ -235,7 +388,7 @@ export class WhatsappConnectionsService {
     const existing = await this.findForWorkspace(actor.workspaceId, id);
     if (existing.provider !== input.provider) {
       throw new ConflictException(
-        "O provider da conexao nao pode ser alterado",
+        "O provider da conexão não pode ser alterado",
       );
     }
     const previousConfig = this.decryptConfig(existing);
@@ -283,6 +436,67 @@ export class WhatsappConnectionsService {
     });
   }
 
+  /**
+   * Label catalog of one Uazapi connection, read live from the student's own
+   * Uazapi server (URL + token saved with the connection). Scoped to the
+   * caller's workspace: a connection of another workspace answers 404, the
+   * same as a missing one. Returns only the label fields, never the token.
+   */
+  async listLabels(
+    workspaceId: string,
+    id: string,
+  ): Promise<WhatsappLabelDto[]> {
+    const connection = await this.findForWorkspace(workspaceId, id);
+    if (connection.provider !== "uazapi_byo" || !this.uazapiByo) {
+      throw new BadRequestException(
+        "Esta conexão não tem etiquetas: só a Uazapi lista etiquetas do WhatsApp.",
+      );
+    }
+    const config = this.decryptConfig(connection);
+    const saved = config?.provider === "uazapi_byo" ? config.config : null;
+    const result = await this.uazapiByo.listLabels(
+      connection.providerInstanceId ?? connection.id,
+      saved?.token?.trim() || null,
+      { baseUrl: saved?.baseUrl ?? null },
+    );
+    if (result.status !== "success") {
+      throw this.labelListError(result);
+    }
+    return result.labels.map((label) => ({
+      id: label.id,
+      name: label.name,
+      colorHex: label.colorHex ?? null,
+      labelId: label.labelId ?? null,
+    }));
+  }
+
+  private labelListError(result: WhatsappLabelListResult): Error {
+    switch (result.failureReason) {
+      case "not_configured":
+        return new BadRequestException(
+          "Esta conexão Uazapi não tem URL ou token salvos. Edite a conexão, salve a URL e o token da instância e recarregue as etiquetas.",
+        );
+      case "invalid_base_url":
+        return new BadRequestException(
+          "A URL da instância Uazapi salva nesta conexão é inválida. Corrija a URL na conexão e recarregue as etiquetas.",
+        );
+      case "http_error":
+        return new BadGatewayException(
+          result.httpStatus === 401 || result.httpStatus === 403
+            ? `A Uazapi recusou o token desta conexão (HTTP ${result.httpStatus}). Confira o token da instância na conexão e recarregue as etiquetas.`
+            : `A Uazapi respondeu com erro ao listar as etiquetas (HTTP ${result.httpStatus ?? "?"}). Confira a instância e tente de novo.`,
+        );
+      case "invalid_body":
+        return new BadGatewayException(
+          "A Uazapi respondeu, mas sem uma lista de etiquetas válida. Confira se a URL salva é a da sua instância Uazapi.",
+        );
+      default:
+        return new BadGatewayException(
+          "Não foi possível falar com o servidor da Uazapi desta conexão. Confira a URL da instância e se ela está no ar, e tente de novo.",
+        );
+    }
+  }
+
   async testConnection(
     actor: WorkspaceActor,
     id: string,
@@ -292,6 +506,7 @@ export class WhatsappConnectionsService {
     const checkedAt = new Date();
     let status = "error";
     let message: string | undefined;
+    let providerStatus: string | undefined;
     let uazapiIdentity:
       | { providerInstanceId: string | null; connectedPhone: string | null }
       | undefined;
@@ -310,11 +525,12 @@ export class WhatsappConnectionsService {
               .getHealth(config ?? undefined);
       status = health.status;
       message = health.message;
+      providerStatus = health.providerStatus;
     } catch (error) {
       message =
         error instanceof Error
           ? error.message
-          : "Erro ao testar conexao WhatsApp";
+          : "Erro ao testar conexão WhatsApp";
     }
 
     const providerInstanceId = uazapiIdentity?.providerInstanceId?.trim();
@@ -339,6 +555,29 @@ export class WhatsappConnectionsService {
         connectedPhone: uazapiIdentity.connectedPhone,
       });
     }
+    // WAHA: a working session bridges the number right away, so it shows in
+    // Conversões (phrase rules) and a "Todos os números" rule activates it
+    // before the first team message. Best-effort: the receiver bridges it on
+    // the first team message anyway.
+    if (
+      status === "connected" &&
+      connection.provider === "waha" &&
+      this.uazapiBridge
+    ) {
+      try {
+        await this.uazapiBridge.ensureBridge(
+          {
+            id: updated.id,
+            workspaceId: connection.workspaceId,
+            name: connection.name,
+            providerInstanceId: connection.providerInstanceId,
+          },
+          "waha",
+        );
+      } catch {
+        // see above
+      }
+    }
     await this.recordAudit({
       workspaceId: actor.workspaceId,
       actorUserId: actor.userId,
@@ -353,7 +592,158 @@ export class WhatsappConnectionsService {
       status,
       checkedAt: checkedAt.toISOString(),
       ...(message ? { message: this.redactMessage(message) } : {}),
+      ...(providerStatus && /^[A-Za-z_]{1,40}$/u.test(providerStatus)
+        ? { providerStatus }
+        : {}),
     };
+  }
+
+  /**
+   * Fase 6.1c (porte do SaaS #63): leitura do status de uma conexão Uazapi
+   * BYO ou WAHA para o alerta de desconexão, como ator de sistema. Só lê:
+   * não grava saúde, auditoria nem ponte. Usa a API de status do próprio
+   * provedor (Uazapi: status da instância; WAHA: sessão). Falha de leitura
+   * lança o erro (o alerta nunca dispara por erro de leitura).
+   */
+  async readConnectionStatusForAlert(
+    workspaceId: string,
+    id: string,
+  ): Promise<{
+    provider: WhatsappProviderId;
+    status: string;
+    providerStatus: string | null;
+  }> {
+    const connection = await this.findForWorkspace(workspaceId, id);
+    const provider = this.requireProvider(connection.provider);
+    const config = this.decryptConfig(connection);
+    if (!config) {
+      return { provider, status: "error", providerStatus: null };
+    }
+    if (provider === "uazapi_byo" && config.provider === "uazapi_byo") {
+      const result = this.uazapiByo
+        ? await this.uazapiByo.testSavedConnection(config)
+        : null;
+      if (result) {
+        return {
+          provider,
+          status: result.health.status,
+          providerStatus: this.safeSessionStatus(
+            result.providerStatusText ?? null,
+          ),
+        };
+      }
+    }
+    const health = await this.registry.require(provider).getHealth(config);
+    return {
+      provider,
+      status: health.status,
+      providerStatus: this.safeSessionStatus(health.providerStatus ?? null),
+    };
+  }
+
+  /**
+   * WAHA (motor GoWS): configura o webhook da sessão direto na WAHA do
+   * aluno. Gera um token novo, salva o webhook na WAHA (eventos message,
+   * message.any e session.status, token no cabeçalho
+   * X-Wpptrack-Webhook-Token) preservando o resto da configuração da
+   * sessão, e só então grava o hash do token. Se a WAHA recusar, nada muda
+   * no app: o token anterior continua valendo e a tela oferece o modo manual.
+   * Nunca cria sessão nem pede QR.
+   */
+  async configureWebhook(
+    actor: WorkspaceActor,
+    id: string,
+  ): Promise<WhatsappConnectionWebhookConfigureResultDto> {
+    this.assertCanManage(actor);
+    const existing = await this.findForWorkspace(actor.workspaceId, id);
+    if (existing.provider !== "waha") {
+      throw new BadRequestException(
+        "A configuração automática do webhook está disponível só para a WAHA",
+      );
+    }
+    const config = this.decryptConfig(existing);
+    const session = this.requireWahaSession(
+      this.extractConfigSession(config) ?? undefined,
+    );
+    const adapter = this.registry.require("waha");
+    if (!config || !adapter.configureWebhook) {
+      throw new BadRequestException(
+        "Informe a URL do servidor, a API key e a sessão da WAHA",
+      );
+    }
+    const webhookEndpoint = this.buildWebhookEndpoint(existing.id);
+    const webhookToken = randomBytes(32).toString("base64url");
+    let result: Awaited<
+      ReturnType<NonNullable<typeof adapter.configureWebhook>>
+    >;
+    try {
+      result = await adapter.configureWebhook(config, {
+        url: webhookEndpoint,
+        token: webhookToken,
+      });
+    } catch {
+      result = {
+        configured: false,
+        reason: "unreachable",
+        message: "Não foi possível falar com a WAHA. Confira a URL do servidor.",
+      };
+    }
+
+    if (!result.configured) {
+      await this.recordAudit({
+        workspaceId: actor.workspaceId,
+        actorUserId: actor.userId,
+        action: "whatsapp_connection.webhook_configure_failed",
+        targetId: existing.id,
+        afterSummary: { provider: existing.provider, reason: result.reason },
+      });
+      return {
+        connectionId: existing.id,
+        provider: "waha",
+        configured: false,
+        webhookEndpoint,
+        events: [...WAHA_GOWS_WEBHOOK_EVENTS],
+        sessionStatus: this.safeSessionStatus(result.sessionStatus),
+        reason: result.reason,
+        message: this.redactMessage(result.message),
+      };
+    }
+
+    const updated = (await this.prisma.whatsappInstance.update({
+      where: { id: existing.id },
+      data: {
+        providerInstanceId: session,
+        webhookTokenHash: createHash("sha256")
+          .update(webhookToken, "utf8")
+          .digest("hex"),
+        webhookUrl: webhookEndpoint,
+      },
+    })) as WhatsappConnectionRecord;
+    await this.recordAudit({
+      workspaceId: actor.workspaceId,
+      actorUserId: actor.userId,
+      action: "whatsapp_connection.webhook_configured",
+      targetId: updated.id,
+      beforeSummary: this.metadataSummary(existing),
+      afterSummary: {
+        ...this.metadataSummary(updated),
+        webhookTokenRotated: true,
+        mode: "automatic",
+      },
+    });
+
+    return {
+      connectionId: updated.id,
+      provider: "waha",
+      configured: true,
+      webhookEndpoint,
+      events: [...WAHA_GOWS_WEBHOOK_EVENTS],
+      sessionStatus: this.safeSessionStatus(result.sessionStatus),
+    };
+  }
+
+  private safeSessionStatus(value: string | null | undefined): string | null {
+    return value && /^[A-Za-z_]{1,40}$/u.test(value) ? value : null;
   }
 
   private async testUazapiConnection(
@@ -418,7 +808,26 @@ export class WhatsappConnectionsService {
       connection: this.toDto(updated),
       webhookEndpoint,
       webhookToken,
+      ...(existing.provider === "waha"
+        ? {
+            wahaManualSetup: {
+              webhookUrl: webhookEndpoint,
+              webhookUrlWithToken: this.withQueryToken(
+                webhookEndpoint,
+                webhookToken,
+              ),
+              events: [...WAHA_GOWS_WEBHOOK_EVENTS],
+              tokenHeaderName: WAHA_WEBHOOK_TOKEN_HEADER,
+            },
+          }
+        : {}),
     };
+  }
+
+  private withQueryToken(endpoint: string, token: string): string {
+    const url = new URL(endpoint);
+    url.searchParams.set("token", token);
+    return url.toString();
   }
 
   private async findForWorkspace(
@@ -429,7 +838,7 @@ export class WhatsappConnectionsService {
       where: { id, workspaceId },
     })) as WhatsappConnectionRecord | null;
     if (!connection || !this.isProvider(connection.provider))
-      throw new NotFoundException("Conexao WhatsApp nao encontrada");
+      throw new NotFoundException("Conexão WhatsApp não encontrada");
     return connection;
   }
 
@@ -486,7 +895,7 @@ export class WhatsappConnectionsService {
         config.provider === "zapi") &&
       !normalizeProviderBaseUrl(config.config.baseUrl)
     ) {
-      throw new BadRequestException("URL base do provider WhatsApp invalida");
+      throw new BadRequestException("URL base do provider WhatsApp inválida");
     }
 
     return config;
@@ -522,7 +931,7 @@ export class WhatsappConnectionsService {
       !connection.configTag
     ) {
       throw new BadRequestException(
-        "Configuracao cifrada da conexao esta incompleta",
+        "Configuração cifrada da conexão está incompleta",
       );
     }
     const value = JSON.parse(
@@ -537,7 +946,7 @@ export class WhatsappConnectionsService {
       value.provider !== connection.provider
     ) {
       throw new BadRequestException(
-        "Configuracao cifrada da conexao e invalida",
+        "Configuração cifrada da conexão é inválida",
       );
     }
     return value;
@@ -558,7 +967,7 @@ export class WhatsappConnectionsService {
         const token = input.credentials.token ?? prevConfig?.token;
         if (!token) {
           throw new BadRequestException(
-            "Token da conexao WhatsApp e obrigatorio",
+            "Token da conexão WhatsApp é obrigatório",
           );
         }
         return {
@@ -573,7 +982,7 @@ export class WhatsappConnectionsService {
         const apiKey = input.credentials.apiKey ?? prevConfig?.apiKey;
         if (!apiKey) {
           throw new BadRequestException(
-            "API key da conexao WhatsApp e obrigatoria",
+            "API key da conexão WhatsApp é obrigatória",
           );
         }
         return {
@@ -588,7 +997,7 @@ export class WhatsappConnectionsService {
         const token = input.credentials.token ?? prevConfig?.token;
         if (!token) {
           throw new BadRequestException(
-            "Token da conexao WhatsApp e obrigatorio",
+            "Token da conexão WhatsApp é obrigatório",
           );
         }
         return {
@@ -604,7 +1013,7 @@ export class WhatsappConnectionsService {
           input.credentials.instanceToken ?? prevConfig?.instanceToken;
         if (!instanceToken) {
           throw new BadRequestException(
-            "Instance token da conexao WhatsApp e obrigatorio",
+            "Instance token da conexão WhatsApp é obrigatório",
           );
         }
         return {
@@ -650,7 +1059,7 @@ export class WhatsappConnectionsService {
     const trimmed = session?.trim();
     if (!trimmed) {
       throw new BadRequestException(
-        "Sessao da conexao WhatsApp (WAHA) e obrigatoria",
+        "Sessão da conexão WhatsApp (WAHA) é obrigatória",
       );
     }
     return trimmed;
@@ -667,7 +1076,7 @@ export class WhatsappConnectionsService {
     const trimmed = value?.trim();
     if (!trimmed) {
       throw new BadRequestException(
-        `Instance ID da conexao WhatsApp (${label}) e obrigatorio`,
+        `Instance ID da conexão WhatsApp (${label}) é obrigatório`,
       );
     }
     return trimmed;
@@ -727,7 +1136,7 @@ export class WhatsappConnectionsService {
     const apiPublicUrl = this.env.API_PUBLIC_URL?.trim();
     if (!apiPublicUrl) {
       throw new BadRequestException(
-        "API_PUBLIC_URL precisa estar configurada para gerar o webhook",
+        "A URL pública da API precisa estar configurada para gerar o webhook",
       );
     }
 
@@ -735,11 +1144,11 @@ export class WhatsappConnectionsService {
     try {
       base = new URL(apiPublicUrl);
     } catch {
-      throw new BadRequestException("API_PUBLIC_URL invalida");
+      throw new BadRequestException("API_PUBLIC_URL inválida");
     }
 
     if (base.protocol !== "http:" && base.protocol !== "https:") {
-      throw new BadRequestException("API_PUBLIC_URL deve usar http ou https");
+      throw new BadRequestException("A URL pública da API deve usar http ou https");
     }
 
     return new URL(
@@ -753,13 +1162,13 @@ export class WhatsappConnectionsService {
       !this.accessPolicy.getPermissions(actor.role, actor.canManageMembers)
         .canManageIntegrations
     ) {
-      throw new NotFoundException("Conexao WhatsApp nao encontrada");
+      throw new NotFoundException("Conexão WhatsApp não encontrada");
     }
   }
 
   private requireProvider(provider: string): WhatsappProviderId {
     if (!this.isProvider(provider)) {
-      throw new NotFoundException("Conexao WhatsApp nao encontrada");
+      throw new NotFoundException("Conexão WhatsApp não encontrada");
     }
     return provider;
   }

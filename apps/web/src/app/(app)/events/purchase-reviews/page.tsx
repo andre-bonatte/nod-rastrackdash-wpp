@@ -1,14 +1,19 @@
 import type {
   CurrentWorkspaceDto,
   ProviderConversionRuleDto,
+  PurchaseReviewDto,
   PurchaseReviewListDto,
   PurchaseReviewStatusDto,
   PurchaseReviewViewDto,
 } from "@wpptrack/shared";
-import { Filter, ShoppingCart } from "lucide-react";
 import Link from "next/link";
+import { PageBar } from "../../../../components/page-bar";
 import { serverApiFetch } from "../../../../lib/server-api";
 import { PurchaseReviewPanel } from "./purchase-review-panel";
+import {
+  PurchaseReviewFilters,
+  type PurchaseReviewRuleOption,
+} from "./purchase-review-filters";
 
 type SearchParams = Record<string, string | string[] | undefined>;
 
@@ -39,6 +44,33 @@ function dateOnlyInSaoPaulo(date: Date): string {
   }).formatToParts(date);
   const values = new Map(parts.map((part) => [part.type, part.value]));
   return `${values.get("year")}-${values.get("month")}-${values.get("day")}`;
+}
+
+/**
+ * Regras de compra do workspace. A regra filtrada nunca some do select, senao
+ * o filtro parece limpo enquanto a lista continua filtrada; o nome vem da API
+ * (regras ou revisoes da pagina) e, sem ele, um rotulo neutro, nunca inventado.
+ */
+function ruleFilterOptions(
+  rules: ProviderConversionRuleDto[],
+  reviews: PurchaseReviewDto[],
+  selectedRuleId: string | undefined,
+): PurchaseReviewRuleOption[] {
+  const options = rules
+    .filter((rule) => rule.conversionRule.eventName === "Purchase")
+    .map((rule) => ({ id: rule.id, label: rule.conversionRule.name }));
+
+  if (selectedRuleId && !options.some((rule) => rule.id === selectedRuleId)) {
+    const label =
+      rules.find((rule) => rule.id === selectedRuleId)?.conversionRule.name ??
+      reviews.find((review) => review.providerRuleId === selectedRuleId)
+        ?.ruleName ??
+      "Regra indisponível";
+
+    options.push({ id: selectedRuleId, label });
+  }
+
+  return options;
 }
 
 export default async function PurchaseReviewsPage({
@@ -88,113 +120,47 @@ export default async function PurchaseReviewsPage({
 
   return (
     <section className="page-stack page-wide audit-page purchase-review-page">
-      <header className="page-header audit-page-header">
-        <div>
-          <span className="eyebrow">Eventos Meta</span>
-          <h1>Auditoria de conversoes</h1>
-          <p>
-            Revise compras reconhecidas antes do envio e corrija valores do
-            painel com historico.
-          </p>
-        </div>
+      <PageBar
+        className="audit-page-bar"
+        title="Eventos Meta"
+        helpLabel="Sobre a revisão de compras"
+        help="Auditoria de conversões: revise compras reconhecidas antes do envio e corrija valores do painel com histórico."
+      >
+        <nav
+          className="report-view-tabs audit-view-tabs"
+          aria-label="Visões de eventos Meta"
+        >
+          <Link href="/events">Conversões</Link>
+          <Link className="active" href="/events/purchase-reviews">
+            Revisão de compras
+          </Link>
+        </nav>
         <span
           className={data?.pendingCount ? "status-chip warn" : "status-chip"}
         >
           {data
-            ? `${data.pendingCount} aguardando decisao`
-            : "API indisponivel"}
+            ? `${data.pendingCount} aguardando decisão`
+            : "API indisponível"}
         </span>
-      </header>
-
-      <nav
-        className="report-view-tabs audit-view-tabs"
-        aria-label="Visoes de eventos Meta"
-      >
-        <Link href="/events">Conversoes</Link>
-        <Link className="active" href="/events/purchase-reviews">
-          Revisao de compras
-        </Link>
-      </nav>
+      </PageBar>
 
       <section className="surface-panel purchase-review-command-panel">
-        <form
-          action="/events/purchase-reviews"
-          className="purchase-review-filter-form"
-        >
-          <div className="purchase-review-filter-title">
-            <ShoppingCart aria-hidden="true" size={18} />
-            <span>
-              <strong>Fila operacional</strong>
-              <small>{pagination.totalItems} compra(s) no periodo</small>
-            </span>
-          </div>
-          <label className="filter-field">
-            <span>Inicio</span>
-            <input
-              className="input-field"
-              defaultValue={since}
-              name="since"
-              type="date"
-            />
-          </label>
-          <label className="filter-field">
-            <span>Fim</span>
-            <input
-              className="input-field"
-              defaultValue={until}
-              name="until"
-              type="date"
-            />
-          </label>
-          <label className="filter-field">
-            <span>Visualizacao</span>
-            <select className="filter-control" defaultValue={view} name="view">
-              <option value="actionable">Pendencias</option>
-              <option value="history">Historico concluido</option>
-              <option value="all">Todas</option>
-            </select>
-          </label>
-          <label className="filter-field">
-            <span>Estado</span>
-            <select
-              className="filter-control"
-              defaultValue={status ?? ""}
-              name="status"
-            >
-              <option value="">Todos</option>
-              <option value="review_required">Revisao necessaria</option>
-              <option value="awaiting_data">Aguardando dados</option>
-              <option value="recognized">Reconhecidas</option>
-              <option value="approved">Na fila</option>
-              <option value="sent">Enviadas</option>
-              <option value="failed">Falhas</option>
-              <option value="duplicate">Duplicadas</option>
-              <option value="rejected">Rejeitadas</option>
-              <option value="corrected_after_send">Corrigidas no painel</option>
-            </select>
-          </label>
-          <label className="filter-field">
-            <span>Regra</span>
-            <select
-              className="filter-control"
-              defaultValue={providerRuleId ?? ""}
-              name="providerRuleId"
-            >
-              <option value="">Todas as regras</option>
-              {rules
-                .filter((rule) => rule.conversionRule.eventName === "Purchase")
-                .map((rule) => (
-                  <option key={rule.id} value={rule.id}>
-                    {rule.conversionRule.name}
-                  </option>
-                ))}
-            </select>
-          </label>
-          <button className="button" type="submit">
-            <Filter aria-hidden="true" size={15} />
-            Aplicar
-          </button>
-        </form>
+        <PurchaseReviewFilters
+          applied={{
+            since,
+            until,
+            view,
+            status: status ?? "",
+            providerRuleId: providerRuleId ?? "",
+          }}
+          page={page}
+          ruleOptions={ruleFilterOptions(
+            rules,
+            data?.reviews ?? [],
+            providerRuleId,
+          )}
+          totalItems={pagination.totalItems}
+        />
       </section>
 
       {data ? (
@@ -205,19 +171,19 @@ export default async function PurchaseReviewsPage({
         />
       ) : (
         <div className="surface-panel purchase-review-empty">
-          <strong>Nao foi possivel carregar a revisao</strong>
+          <strong>Não foi possível carregar a revisão</strong>
           <span>
-            A API nao respondeu. Atualize a pagina depois de conferir o deploy.
+            A API não respondeu. Atualize a página depois de conferir o deploy.
           </span>
         </div>
       )}
 
       <nav
         className="report-pagination"
-        aria-label="Paginacao da revisao de compras"
+        aria-label="Paginação da revisão de compras"
       >
         <span>
-          Pagina {pagination.page} de {Math.max(pagination.totalPages, 1)} /{" "}
+          Página {pagination.page} de {Math.max(pagination.totalPages, 1)} /{" "}
           {pagination.totalItems} compras
         </span>
         <div>
@@ -236,10 +202,10 @@ export default async function PurchaseReviewsPage({
               className="button ghost"
               href={`/events/purchase-reviews?${new URLSearchParams({ ...Object.fromEntries(query), page: String(pagination.page + 1) })}`}
             >
-              Proxima
+              Próxima
             </Link>
           ) : (
-            <span className="button ghost disabled">Proxima</span>
+            <span className="button ghost disabled">Próxima</span>
           )}
         </div>
       </nav>

@@ -48,6 +48,44 @@ Leia **nesta ordem** antes de propor qualquer comando:
 - **Fail-closed**: se um comando falhar ou uma verificação não passar, pare e diagnostique (`docs/setup/troubleshooting.md`) antes de propor o próximo passo — nunca avance "torcendo para dar certo"
 - Antes do primeiro comando, pergunte ao aluno o alvo de deploy (Docker local, VPS/Dokploy ou outro) e as decisões não-secretas necessárias (workspaces/leads-dia, provedores de WhatsApp) — nunca assuma
 
+## Quando o aluno pedir para atualizar ou mudar algo
+
+Atualizar uma instância que já está no ar é **redeploy**, não instalação. Antes de propor qualquer passo:
+
+1. Siga [`docs/setup/update.md`](setup/update.md). Se algum passo pedir banco novo, segredo novo, administrador novo ou licença nova, **pare**: isso é instalação e apagaria o que está rodando.
+2. Leia o que mudou desde a versão instalada:
+   - a linha de notas de atualização no topo de `[Unreleased]` (ou da versão mais recente) do [`CHANGELOG.md`](../CHANGELOG.md);
+   - o guia de [`docs/releases/unreleased.json`](releases/unreleased.json) (ou da Release), com backup, migrations, variáveis, preservação de customizações, verificação e recuperação.
+3. Para **cada variável de ambiente nova ou com padrão alterado**, explique ao aluno:
+   - o que ela faz;
+   - se é obrigatória;
+   - o valor recomendado;
+   - onde preencher (painel de env do serviço da API no Dokploy, Vercel ou `.env` local; nunca em chat nem em arquivo commitado);
+   - o que acontece se ficar sem valor.
+
+   A fonte é [`docs/setup/environment.md`](setup/environment.md), comparado com o `.env` que o aluno já usa. Não apague nem regenere variáveis que já existem.
+   **Atenção ao atualizar para a 1.3.0 ou superior:** confira estas variáveis da API: `INBOUND_WEBHOOKS_ENABLED=true`, `INBOUND_CONVERSION_RULES_ENABLED=true`, `INBOUND_WEBHOOK_PRODUCTION_ENABLED=true` e `INBOUND_CONVERSION_PRODUCTION_ENABLED` vazia ou `true`. Se alguma estiver em `false` (o `.env.example` da 1.2.0 trazia `INBOUND_CONVERSION_PRODUCTION_ENABLED=false`), explique ao aluno o efeito (webhooks desligados, regras desligadas, envios fora de produção ou todo o envio desligado, inclusive Kommo e Pipedrive) e que, ao ligar, tudo o que estiver ativo passa a enviar; peça a confirmação; então ajuste a variável (para `INBOUND_CONVERSION_PRODUCTION_ENABLED`, apague a linha ou use `true`) e refaça o Deploy da API. Depois confirme que a tela Conversões não mostra mais "Envio desligado no servidor". Detalhe em `docs/setup/troubleshooting.md`.
+   **Login social PalmUP (toda instalação):** confira se a API tem `PALMUP_META_BROKER_URL=https://wpptrack-api.rastrack.app`. É obrigatória: sem ela o botão **Conectar Meta (PalmUP)** fica apagado e o aluno só consegue conectar a Meta colando token. Se faltar ou estiver vazia, peça para ele adicionar essa linha no env da API (Dokploy ou `.env`) e refazer o Deploy da API. É uma URL pública, não é segredo: pode mostrar o valor no chat. Nunca peça o App Secret do app Meta da PalmUP.
+   **App Secret do Meta WhatsApp (Cloud API), 1.3.2 ou superior:** o App ID e o App Secret do app Meta ficam **no painel, em cada conexão** (Integrações → abrir o cartão da conexão Meta Cloud → "App do Meta desta conexão"). Vale o segredo da conexão; sem ele, o `META_APP_SECRET` da API serve só de reserva. Quando o aluno usa mais de um app Meta (por exemplo, uma agência com um app por cliente), oriente a preencher App ID e App Secret em **todas** as conexões no painel e a deixar `META_APP_SECRET` vazia no Dokploy; não peça para colocar o segredo na variável de ambiente. Com um único app, a variável continua funcionando e nada precisa mudar. O aluno digita o segredo direto no painel: nunca peça que ele cole o segredo no chat e nunca use o segredo da PalmUP. Não troque a `INBOUND_WEBHOOK_ENCRYPTION_KEY` de uma instalação no ar: os segredos salvos nas conexões deixariam de ser lidos. Detalhe em `docs/setup/whatsapp-providers.md` e `docs/setup/environment.md`.
+
+   **Meta: token inválido e previews sem consulta repetida (após a 1.8.2):** quando a Meta responde token inválido/expirado (190/102), a API pausa só a sincronização de relatórios daquela conta (`MetaReportingAccount.reportingSyncBlockedAt`) e o painel pede para **reconectar** a conta Meta; conversões (CAPI) e roteamento de leads não são afetados. Reconectar ou revalidar limpa a pausa. Criativos que a Meta devolveu sem preview ficam marcados em `MetaAd.previewMissUntil` (ausente: 7 dias; falha: 24 h) e não são pedidos de novo antes disso; previews já salvos nunca são buscados de novo. Se o aluno reclamar de "conta pausada", oriente a reconectar a Meta em Integrações; não tente "forçar" o sync nem religue `META_VIDEO_THUMBNAILS_ENABLED` (consome o limite de chamadas do app compartilhado).
+   **App central da agência (Meta Cloud), depois da 1.8.0:** quando o aluno é uma agência com vários clientes no Meta WhatsApp (Cloud API), recomende **um único app Meta da agência** em vez de um app por cliente. O cliente compartilha a WABA com o BM da agência como parceiro; a agência assina o campo `messages` uma vez no app, põe `META_APP_ID` e `META_APP_SECRET` do app central no env da API (ou salva o mesmo par em "App do Meta desta conexão" em cada conexão) e dá a um usuário do sistema acesso a cada WABA. Em cada conexão: cartão → "Inscrição do app na sua WABA" → "App central da agência" → WABA ID + token do usuário do sistema + token de verificação da conexão → "Inscrever com a URL desta conexão". Confirme pelo quadro "Para onde a Meta entrega" ("As mensagens desta WABA chegam nesta conexão."). **Nunca** peça o App Secret, o token do usuário do sistema nem o token de verificação no chat: eles vão no env da API ou nos campos do painel. Guia: `docs/setup/whatsapp-providers.md`, seção "App central da agência".
+
+4. Se houver migration, peça um **backup do PostgreSQL antes** do redeploy. As migrations rodam sozinhas no boot da API.
+5. Depois do redeploy, faça a verificação descrita nas notas e em `update.md`. Se algo falhar, use `troubleshooting.md`. Nunca reinstale para "resolver".
+
+Se a mudança pedida pelo aluno não for uma atualização (trocar uma variável, ligar ou desligar um recurso, mudar um fluxo), use `environment.md` e o guia da integração em `docs/setup/`. Diga o efeito antes de qualquer alteração.
+
+**Quem altera este repositório** (manutenção ou porte do SaaS) tem uma obrigação: toda mudança que pede ação do aluno fica documentada **no mesmo commit**. Isso inclui variável nova ou com padrão alterado, passo diferente na atualização e fluxo de uso que mudou. Atualize:
+- `.env.example`, com comentário;
+- `docs/setup/environment.md`;
+- a linha de notas de atualização do `CHANGELOG.md`;
+- o guia de `docs/releases/unreleased.json`;
+- `docs/setup/update.md`, se o procedimento de atualização mudar;
+- o guia da integração afetada.
+
+Sem isso, a IA do aluno não tem como orientá-lo.
+
 ## Prompt de partida (aluno cola na IA)
 
 O prompt oficial e completo — com as perguntas obrigatórias antes de qualquer comando, as regras de segredo e o checklist final — vive em [`docs/AI_ONBOARDING_PROMPT.pt-BR.md`](AI_ONBOARDING_PROMPT.pt-BR.md). Use-o como a fonte da verdade; não crie uma versão resumida divergente. Ordem operacional resumida: ambiente → banco/Redis → migrations → `LICENSE_*` → primeiro admin → primeiro workspace → Meta manual → WhatsApp → marca opcional → deploy → verificação pós-deploy.

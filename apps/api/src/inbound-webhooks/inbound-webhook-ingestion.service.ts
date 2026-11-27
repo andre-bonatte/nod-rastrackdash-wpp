@@ -10,6 +10,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   PayloadTooLargeException,
   ServiceUnavailableException,
   UnsupportedMediaTypeException,
@@ -22,6 +23,7 @@ import {
   parseInboundWebhooksConfig,
 } from "../config/deployment-config";
 import { InboundWebhookPayloadEncryptionService } from "./inbound-webhook-payload-encryption.service";
+import { resolveMetaCloudAppSecret } from "./meta-cloud-app-secret";
 import { InboundWebhookQueueService } from "./inbound-webhook-queue.service";
 import {
   rawBodyDeliveryIdentity,
@@ -30,11 +32,15 @@ import {
 import { extractUmblerV1DeliveryIdentity } from "./providers/umbler/umbler-v1-delivery-identity";
 import { extractMetaCloudV1DeliveryIdentity } from "./providers/meta-cloud/meta-cloud-v1-delivery-identity";
 import { MAX_INBOUND_WEBHOOK_PAYLOAD_BYTES } from "./inbound-webhook-limits";
+import {
+  ROICHAT_PURCHASE_INGRESS,
+  type RoichatPurchaseIngressHandler,
+} from "./roichat-purchase-ingress.token";
 
 export { MAX_INBOUND_WEBHOOK_PAYLOAD_BYTES } from "./inbound-webhook-limits";
 
-const publicConnectionNotFoundMessage = "Webhook nao encontrado";
-const publicPersistenceFailureMessage = "Webhook temporariamente indisponivel";
+const publicConnectionNotFoundMessage = "Webhook não encontrado";
+const publicPersistenceFailureMessage = "Webhook temporariamente indisponível";
 const dummySecretHash = Buffer.alloc(32);
 const CONNECTION_TELEMETRY_INTERVAL_MS = 30_000;
 
@@ -126,6 +132,9 @@ export class InboundWebhookIngestionService {
     private readonly encryption: InboundWebhookPayloadEncryptionService,
     @Inject(InboundWebhookQueueService)
     private readonly queue: InboundWebhookQueueService,
+    @Optional()
+    @Inject(ROICHAT_PURCHASE_INGRESS)
+    private readonly roichatPurchases?: RoichatPurchaseIngressHandler,
   ) {}
 
   async ingest(
@@ -142,6 +151,25 @@ export class InboundWebhookIngestionService {
     const providerAttempt = parseInboundWebhookProviderAttempt(
       input.providerAttempt,
     );
+    // Fase 6.8 (porte do #183): the ROI Chat number URL also receives the
+    // purchase, which belongs to the rule "Compra no ROI Chat" of this number
+    // (never a lead entry). Without a rule it falls through and is stored as
+    // a delivery of the connection ("compra sem regra", never sent).
+    if (connection.provider === "roichat" && this.roichatPurchases) {
+      const purchase = await this.roichatPurchases.ingestPurchase({
+        connection: { id: connection.id, workspaceId: connection.workspaceId },
+        rawBody,
+        providerAttempt,
+      });
+      if (purchase) {
+        return {
+          status: "accepted",
+          deliveryId: purchase.deliveryId,
+          duplicate: purchase.duplicate,
+          queueStatus: purchase.duplicate ? "existing" : "queued",
+        };
+      }
+    }
     const identity = this.extractIdentity(connection, rawBody);
     const existing = await this.findExistingDelivery(connection.id, identity);
 
@@ -251,16 +279,35 @@ export class InboundWebhookIngestionService {
     }
 
     const isMetaCloud = connection?.provider === "meta_cloud";
-    const metaAppSecret = this.env.META_APP_SECRET;
+    // Segredo da conexão; sem ele, o META_APP_SECRET do ambiente. Um segredo
+    // de conexão que não decifra falha fechado (nunca cai para o do ambiente,
+    // que é de outro app).
+    const metaAppSecret =
+      isMetaCloud && connection
+        ? resolveMetaCloudAppSecret(connection, this.env)
+        : null;
     const authenticated = isMetaCloud
-      ? metaAppSecret && metaAppSecret.trim().length > 0
+      ? metaAppSecret && metaAppSecret.source !== "none"
         ? matchesMetaCloudSignature256(
-            metaAppSecret,
+            metaAppSecret.secret ?? undefined,
             rawBody,
             metaCloudSignature256,
           )
         : connection?.status === "observation"
       : matchesInboundWebhookSecret(connection?.secretHash, token);
+
+    if (
+      connection &&
+      metaAppSecret?.source === "connection" &&
+      metaAppSecret.secret === null
+    ) {
+      this.logger.warn(
+        JSON.stringify({
+          event: "inbound_webhook.meta_cloud_app_secret_unreadable",
+          connectionId: connection.id,
+        }),
+      );
+    }
 
     if (
       !connection ||
@@ -271,7 +318,7 @@ export class InboundWebhookIngestionService {
       throw new NotFoundException(publicConnectionNotFoundMessage);
     }
 
-    if (isMetaCloud && (!metaAppSecret || metaAppSecret.trim().length === 0)) {
+    if (isMetaCloud && (!metaAppSecret || metaAppSecret.source === "none")) {
       this.logger.warn(
         JSON.stringify({
           event: "inbound_webhook.meta_cloud_signature_unverified",
@@ -297,7 +344,7 @@ export class InboundWebhookIngestionService {
     }
 
     if (!rawBody || rawBody.length === 0) {
-      throw new BadRequestException("Payload JSON obrigatorio");
+      throw new BadRequestException("Payload JSON obrigatório");
     }
 
     if (rawBody.length > MAX_INBOUND_WEBHOOK_PAYLOAD_BYTES) {
@@ -307,7 +354,7 @@ export class InboundWebhookIngestionService {
     try {
       JSON.parse(rawBody.toString("utf8"));
     } catch {
-      throw new BadRequestException("Payload JSON invalido");
+      throw new BadRequestException("Payload JSON inválido");
     }
 
     return rawBody;

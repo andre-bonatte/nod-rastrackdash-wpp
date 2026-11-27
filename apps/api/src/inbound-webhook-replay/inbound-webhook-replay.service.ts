@@ -2,6 +2,7 @@ import {
   assertMetaCloudSigningConfigured,
   effectiveInboundParserStatus,
   inboundParserProductionEligible,
+  metaCloudSigningConfigured,
   missingMetaSigningSecretMessage,
 } from "../inbound-webhooks/inbound-webhook-parser-eligibility";
 import {
@@ -49,6 +50,7 @@ import { inboundWebhookParserContext } from "../inbound-webhooks/providers/inbou
 import type { ParsedInboundWebhookEvent } from "../inbound-webhooks/providers/inbound-webhook-parser";
 import { InboundWebhookParserRegistry } from "../inbound-webhooks/providers/inbound-webhook-parser.registry";
 import { LeadsService } from "../leads/leads.service";
+import { resolveLeadSubmittedRuleOverride } from "../conversion-rules/lead-submitted-rule-override";
 import { LicenseClientService } from "../licensing-client/license-client.service";
 import { InboundWebhookReplayQueueService } from "./inbound-webhook-replay-queue.service";
 
@@ -62,11 +64,22 @@ const replaySelectionLimits: Record<InboundWebhookReplaySelectionDto, number> =
     canary_10: 10,
     remaining: REPLAY_BATCH_LIMIT,
   };
-const transientReplayErrorCodes = [
-  "inbound_webhook_replay_disabled",
-  "inbound_webhook_replay_queue_unavailable",
-  "inbound_webhook_replay_unexpected",
-] as const;
+/**
+ * Porte do SaaS #91 (f7c61c07): uma falha pode ser reenviada enquanto o
+ * payload original continua retido (INBOUND_WEBHOOK_RAW_RETENTION_DAYS), seja
+ * qual for o código da falha. Sem payload, a falha é permanente.
+ */
+function retainedPayloadWhere(now: Date) {
+  return {
+    delivery: {
+      payloadExpiresAt: { gt: now },
+      encryptedPayload: { not: null },
+      payloadIv: { not: null },
+      payloadTag: { not: null },
+      encryptionKeyVersion: { not: null },
+    },
+  } satisfies Prisma.InboundWebhookEventWhereInput;
+}
 const terminalItemStatuses = new Set([
   "materialized",
   "duplicate",
@@ -170,7 +183,7 @@ export class InboundWebhookReplayService {
       channel.workspaceId !== actor.workspaceId ||
       channel.connectionId !== connectionId
     )
-      throw new NotFoundException("Canal nao encontrado nesta conexao");
+      throw new NotFoundException("Canal não encontrado nesta conexão");
     const context = await studentReplayContext(
       this.prisma,
       actor.workspaceId,
@@ -188,13 +201,13 @@ export class InboundWebhookReplayService {
       select: { id: true },
     });
     const unavailableReason = !this.replayEnabled()
-      ? "Recuperacao indisponivel. O operador precisa habilitar INBOUND_WEBHOOKS_ENABLED e INBOUND_WEBHOOK_REPLAY_ENABLED na API e reiniciar o servico."
-      : !this.env.META_APP_SECRET?.trim()
+      ? "Recuperação indisponível. Quem administra a instalação precisa ligar o recebimento de webhooks e a recuperação na configuração da API e reiniciar o serviço."
+      : !metaCloudSigningConfigured(connection, this.env)
         ? missingMetaSigningSecretMessage
         : !context
-          ? "Habilite o canal, valide a rota Meta e use a integracao Meta Cloud nativa v1 disponivel antes de recuperar."
+          ? "Habilite o canal, valide a rota Meta e use a integração Meta Cloud nativa v1 disponível antes de recuperar."
           : active
-            ? "Esta conexao ja possui uma recuperacao em andamento. Aguarde e atualize o resultado."
+            ? "Esta conexão já possui uma recuperação em andamento. Aguarde e atualize o resultado."
             : null;
     const { events, scanned } = await this.studentCandidates(
       actor,
@@ -284,7 +297,7 @@ export class InboundWebhookReplayService {
       ticket.channelId !== channelId
     )
       throw new BadRequestException(
-        "A previa nao pertence a este owner, conexao e canal",
+        "A prévia não pertence a este owner, conexão e canal",
       );
     const batch = await this.authorizeReplay(
       connectionId,
@@ -331,7 +344,7 @@ export class InboundWebhookReplayService {
       batch.connectionId !== connectionId ||
       batch.channelId !== channelId
     )
-      throw new NotFoundException("Recuperacao nao encontrada neste canal");
+      throw new NotFoundException("Recuperação não encontrada neste canal");
     return this.studentBatchResult(this.prisma, batch);
   }
 
@@ -403,6 +416,21 @@ export class InboundWebhookReplayService {
     );
     const count = (state: StudentInboundReplayResultDto["state"]) =>
       items.filter((i) => i.state === state).length;
+    // Porte do SaaS #91: falhas do lote que ainda podem ser reenviadas
+    // (payload retido e nenhum evento já gravado para o mesmo CTWA).
+    const retryableFailed = ["completed_with_failures", "failed"].includes(
+      batch.status,
+    )
+      ? await client.inboundWebhookReplayItem.count({
+          where: {
+            workspaceId: batch.workspaceId,
+            batchId: batch.id,
+            status: "failed",
+            conversionEventLogId: null,
+            event: retainedPayloadWhere(new Date()),
+          },
+        })
+      : 0;
     const delivered = count("delivered"),
       failed = count("failed"),
       unknown = count("delivery_unknown");
@@ -424,8 +452,253 @@ export class InboundWebhookReplayService {
       failed,
       unknown,
       pending: count("pending") + count("processing"),
+      retryableFailed,
       items,
     };
+  }
+
+  /**
+   * Fase 6.1c — porte do SaaS #91 (f7c61c07), adaptado à recuperação do
+   * aluno: reenvia os itens que falharam de um lote, enquanto o payload
+   * original continua retido. Só o owner do workspace, com a licença
+   * utilizável (escrita: 423 com a licença bloqueada) e digitando o nome da
+   * conexão. Cada item é reavaliado como numa autorização nova (canal ativo,
+   * rota Meta válida, identidade e janela de 7 dias); item cujo CTWA já
+   * gerou evento não é reenviado (nunca duplica um envio). A autorização do
+   * lote é renovada com a configuração atual; nada é enviado sem ela.
+   */
+  async retryStudentFailedItems(
+    actor: StudentReplayActor,
+    connectionId: string,
+    channelId: string,
+    batchId: string,
+    confirmation: string,
+  ): Promise<StudentInboundReplayResultDto> {
+    this.assertReplayEnabled();
+    await this.assertStudentReplayLicense();
+    await requireStudentReplayOwner(this.prisma, actor);
+    const connection = await this.loadConnection(
+      connectionId,
+      actor.workspaceId,
+    );
+    if (confirmation !== connection.displayName) {
+      throw new BadRequestException(
+        "Digite exatamente o nome da conexão para autorizar",
+      );
+    }
+    assertMetaCloudSigningConfigured(connection, this.env);
+    const now = new Date();
+
+    const reset = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "InboundWebhookConnection" WHERE "id" = ${connection.id} AND "workspaceId" = ${actor.workspaceId} FOR UPDATE`;
+      await requireStudentReplayOwner(tx, actor);
+      await this.assertStudentReplayLicense();
+      const batch = await tx.inboundWebhookReplayBatch.findFirst({
+        where: {
+          id: batchId,
+          workspaceId: actor.workspaceId,
+          connectionId: connection.id,
+          channelId,
+          status: { in: ["completed_with_failures", "failed"] },
+        },
+      });
+      if (!batch || batch.channelId !== channelId)
+        throw new ConflictException(
+          "Esta recuperação não tem itens com falha para reenviar",
+        );
+      const activeBatch = await tx.inboundWebhookReplayBatch.findFirst({
+        where: {
+          workspaceId: actor.workspaceId,
+          connectionId: connection.id,
+          id: { not: batch.id },
+          status: { in: ["queued", "processing"] },
+        },
+        select: { id: true },
+      });
+      if (
+        activeBatch ||
+        (await studentReplayDispatchUnsettled(
+          tx,
+          actor.workspaceId,
+          connection.id,
+        ))
+      )
+        throw new ConflictException(
+          "Esta conexão já possui um replay em andamento",
+        );
+      const context = await studentReplayContext(
+        tx,
+        actor.workspaceId,
+        connection.id,
+        channelId,
+      );
+      if (!context)
+        throw new ConflictException(
+          "Ative o canal e valide a rota Meta antes de reenviar",
+        );
+      const failed = await tx.inboundWebhookReplayItem.findMany({
+        where: {
+          workspaceId: actor.workspaceId,
+          batchId: batch.id,
+          status: "failed",
+          conversionEventLogId: null,
+          event: retainedPayloadWhere(now),
+        },
+        include: replayItemInclude,
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      });
+      const ads = await tx.metaAd.findMany({
+        where: {
+          workspaceId: actor.workspaceId,
+          adId: {
+            in: failed
+              .map((item) => item.event.adId)
+              .filter((adId): adId is string => adId !== null),
+          },
+        },
+        select: { adId: true, adAccountId: true },
+      });
+      const adAccountsByAd = new Map(ads.map((ad) => [ad.adId, ad.adAccountId]));
+      const retry: typeof failed = [];
+      for (const item of failed) {
+        const event = item.event;
+        // A mesma conferência do envio: exatamente uma rota ativa e válida
+        // que corresponde ao destino resolvido do evento.
+        const routeStillActive =
+          event.channel.routes.filter(
+            (route) =>
+              route.workspaceId === event.workspaceId &&
+              route.active &&
+              route.validationStatus === "valid" &&
+              inboundMetaRouteMatches(route, {
+                businessConnectionId: event.resolvedBusinessConnectionId,
+                reportingAccountId: event.resolvedReportingAccountId,
+                conversionDestinationId: event.resolvedConversionDestinationId,
+              }),
+          ).length === 1;
+        if (
+          !routeStillActive ||
+          event.workspaceId !== actor.workspaceId ||
+          event.connectionId !== connection.id ||
+          event.channelId !== channelId ||
+          !this.studentIdentityReady(event) ||
+          !this.replayWindowEligible(event, connection) ||
+          !this.routeReady(
+            event,
+            event.adId ? (adAccountsByAd.get(event.adId) ?? null) : null,
+          ) ||
+          !(await this.currentRouteReady(tx, actor.workspaceId, event))
+        )
+          continue;
+        if (
+          await tx.conversionEventLog.findFirst({
+            where: {
+              workspaceId: actor.workspaceId,
+              dedupeKey: `inbound-webhook:${connection.id}:${event.dedupeKey}`,
+            },
+            select: { id: true },
+          })
+        )
+          continue;
+        retry.push(item);
+      }
+      if (retry.length === 0)
+        throw new BadRequestException(
+          "Nenhuma falha possui payload disponível para reenviar",
+        );
+      const itemIds = retry.map((item) => item.id);
+      await tx.inboundWebhookReplayItem.updateMany({
+        where: {
+          workspaceId: actor.workspaceId,
+          batchId: batch.id,
+          id: { in: itemIds },
+          status: "failed",
+        },
+        data: { status: "queued", errorCode: null, processedAt: null },
+      });
+      const updated = await tx.inboundWebhookReplayBatch.update({
+        where: { id: batch.id },
+        data: {
+          status: "queued",
+          failedCount: { decrement: retry.length },
+          retryableFailedCount: 0,
+          retryCount: { increment: 1 },
+          completedAt: null,
+          lastRetriedAt: now,
+        },
+      });
+      // Autorização renovada com a configuração atual: é ela que cada item
+      // confere antes de gravar e antes de enfileirar o envio (e o envio à
+      // Meta confere de novo). Os itens já gravados do lote continuam
+      // cobertos: as impressões deles passam para a autorização nova (cada
+      // uma só vale enquanto o evento continuar idêntico).
+      const previous = await tx.auditLog.findFirst({
+        where: {
+          workspaceId: actor.workspaceId,
+          targetId: batch.id,
+          action: "inbound_webhook.replay.authorize",
+          actorUserId: { not: null },
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        select: { afterSummary: true },
+      });
+      const previousHashes =
+        (
+          previous?.afterSummary as {
+            studentEventHashes?: Record<string, string>;
+          } | null
+        )?.studentEventHashes ?? {};
+      await tx.auditLog.create({
+        data: {
+          workspaceId: actor.workspaceId,
+          actorUserId: actor.id,
+          actorType: actor.role,
+          action: "inbound_webhook.replay.authorize",
+          targetType: "inbound_webhook_replay_batch",
+          targetId: batch.id,
+          sourceIp: null,
+          resultStatus: "retry_queued",
+          afterSummary: {
+            connectionId: connection.id,
+            channelId,
+            parserReleaseId: connection.parserRelease.id,
+            selection: batch.selection,
+            retryOfFailedItems: true,
+            retryItemCount: retry.length,
+            retryCount: updated.retryCount,
+            studentContext: context,
+            studentEventHashes: {
+              ...previousHashes,
+              ...Object.fromEntries(
+                retry.map((item) => [
+                  item.event.id,
+                  studentReplayEventHash(item.event),
+                ]),
+              ),
+            },
+          },
+        },
+      });
+      return { batch: updated, itemIds };
+    });
+
+    try {
+      await this.replayQueue.enqueueBatch({
+        workspaceId: reset.batch.workspaceId,
+        batchId: reset.batch.id,
+      });
+    } catch {
+      await this.markRetryQueueUnavailable(reset.batch, reset.itemIds);
+      throw new ServiceUnavailableException(
+        "Não foi possível reenviar agora; tente novamente",
+      );
+    }
+    return this.getStudentReplayResult(
+      actor,
+      connectionId,
+      channelId,
+      reset.batch.id,
+    );
   }
 
   private async studentCanarySucceeded(
@@ -449,12 +722,14 @@ export class InboundWebhookReplayService {
       take: REPLAY_HISTORY_LIMIT,
     });
     for (const canary of canaries) {
+      // Fase 6.1c: um reenvio renova a autorização; vale a mais recente.
       const audit = await client.auditLog.findFirst({
         where: {
           workspaceId: actor.workspaceId,
           targetId: canary.id,
           action: "inbound_webhook.replay.authorize",
         },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         select: { afterSummary: true },
       });
       if (
@@ -586,7 +861,7 @@ export class InboundWebhookReplayService {
     const key = this.env.INBOUND_WEBHOOK_ENCRYPTION_KEY;
     if (!key)
       throw new ServiceUnavailableException(
-        "Criptografia de webhooks indisponivel",
+        "Criptografia de webhooks indisponível",
       );
     const body = Buffer.from(JSON.stringify(ticket)).toString("base64url");
     return `${body}.${createHmac("sha256", key).update(`student-replay-v1:${body}`).digest("base64url")}`;
@@ -628,7 +903,7 @@ export class InboundWebhookReplayService {
       return ticket;
     } catch {
       throw new BadRequestException(
-        "A previa expirou ou mudou. Atualize a previa antes de enviar",
+        "A prévia expirou ou mudou. Atualize a prévia antes de enviar",
       );
     }
   }
@@ -740,18 +1015,7 @@ export class InboundWebhookReplayService {
           items: {
             where: {
               status: "failed",
-              errorCode: {
-                in: [...transientReplayErrorCodes],
-              },
-              event: {
-                delivery: {
-                  payloadExpiresAt: { gt: now },
-                  encryptedPayload: { not: null },
-                  payloadIv: { not: null },
-                  payloadTag: { not: null },
-                  encryptionKeyVersion: { not: null },
-                },
-              },
+              event: retainedPayloadWhere(now),
             },
             select: { id: true },
           },
@@ -924,9 +1188,9 @@ export class InboundWebhookReplayService {
     );
     if (!proof || !["canary_1", "remaining"].includes(selection))
       throw new BadRequestException(
-        "Revise a previa antes de confirmar o envio",
+        "Revise a prévia antes de confirmar o envio",
       );
-    assertMetaCloudSigningConfigured(connection.provider, this.env);
+    assertMetaCloudSigningConfigured(connection, this.env);
     const requestedLimit = this.replaySelectionLimit(selection);
     const replayChannelId = channelId.trim();
 
@@ -938,13 +1202,13 @@ export class InboundWebhookReplayService {
 
     if (confirmation !== connection.displayName) {
       throw new BadRequestException(
-        "Digite exatamente o nome da conexao para autorizar",
+        "Digite exatamente o nome da conexão para autorizar",
       );
     }
 
     if (!["observation", "production"].includes(connection.status)) {
       throw new ConflictException(
-        "A conexao precisa estar em observacao ou producao para o replay controlado",
+        "A conexão precisa estar em observação ou produção para o replay controlado",
       );
     }
 
@@ -968,7 +1232,7 @@ export class InboundWebhookReplayService {
     });
 
     if (channelExists !== 1) {
-      throw new BadRequestException("Canal invalido para esta conexao");
+      throw new BadRequestException("Canal inválido para esta conexão");
     }
 
     const now = new Date();
@@ -983,7 +1247,7 @@ export class InboundWebhookReplayService {
         await this.assertStudentReplayLicense();
         if (proof.expires <= Date.now())
           throw new BadRequestException(
-            "A previa expirou ou mudou. Atualize a previa antes de enviar",
+            "A prévia expirou ou mudou. Atualize a prévia antes de enviar",
           );
         const currentContext = await studentReplayContext(
           tx,
@@ -993,7 +1257,7 @@ export class InboundWebhookReplayService {
         );
         if (!currentContext || currentContext !== proof.context)
           throw new ConflictException(
-            "A conexao ou a rota mudou. Atualize a previa antes de enviar",
+            "A conexão ou a rota mudou. Atualize a prévia antes de enviar",
           );
         if (
           selection === "remaining" &&
@@ -1006,7 +1270,7 @@ export class InboundWebhookReplayService {
           ))
         )
           throw new ConflictException(
-            "Envie um de teste e aguarde a confirmacao de entrega antes de recuperar os demais",
+            "Envie um de teste e aguarde a confirmação de entrega antes de recuperar os demais",
           );
         if (
           await studentReplayDispatchUnsettled(
@@ -1016,7 +1280,7 @@ export class InboundWebhookReplayService {
           )
         )
           throw new ConflictException(
-            "Esta conexao ja possui um replay em andamento",
+            "Esta conexão já possui um replay em andamento",
           );
         const activeBatch = await tx.inboundWebhookReplayBatch.findFirst({
           where: {
@@ -1031,7 +1295,7 @@ export class InboundWebhookReplayService {
 
         if (activeBatch) {
           throw new ConflictException(
-            "Esta conexao ja possui um replay em andamento",
+            "Esta conexão já possui um replay em andamento",
           );
         }
 
@@ -1111,7 +1375,7 @@ export class InboundWebhookReplayService {
 
         if (events.length === 0) {
           throw new BadRequestException(
-            "Nenhum evento possui rota completa e payload disponivel",
+            "Nenhum evento possui rota completa e payload disponível",
           );
         }
 
@@ -1140,7 +1404,7 @@ export class InboundWebhookReplayService {
 
         if (inserted.count === 0) {
           throw new ConflictException(
-            "Os eventos elegiveis ja pertencem a outro replay",
+            "Os eventos elegíveis já pertencem a outro replay",
           );
         }
 
@@ -1181,7 +1445,7 @@ export class InboundWebhookReplayService {
     } catch (error) {
       if (this.prismaErrorCode(error) === "P2002") {
         throw new ConflictException(
-          "Esta conexao ja possui um replay em andamento",
+          "Esta conexão já possui um replay em andamento",
         );
       }
 
@@ -1196,7 +1460,7 @@ export class InboundWebhookReplayService {
     } catch {
       await this.removeUnqueuedBatch(batch.id, batch.workspaceId);
       throw new ServiceUnavailableException(
-        "Nao foi possivel iniciar o replay; tente novamente",
+        "Não foi possível iniciar o replay; tente novamente",
       );
     }
 
@@ -1409,7 +1673,7 @@ export class InboundWebhookReplayService {
       throw new ReplayItemFailure("inbound_webhook_replay_payload_unavailable");
     }
 
-    assertMetaCloudSigningConfigured(connection.provider, this.env);
+    assertMetaCloudSigningConfigured(connection, this.env);
     const parsedEvent = this.reparseEvent(item);
     const phone = normalizePhoneIdentity(parsedEvent.contact.phoneNumber);
     const phoneHash = hashPhoneIdentity(parsedEvent.contact.phoneNumber);
@@ -1496,6 +1760,22 @@ export class InboundWebhookReplayService {
       throw new ReplayItemFailure(
         "inbound_webhook_replay_authorization_changed",
       );
+    // An active production LeadSubmitted provider rule covering this number
+    // sends the LeadSubmitted instead of the entry (porte do SaaS #155); the
+    // rule send resolves the lead's ad route (previewRoute).
+    const deferToProviderRule = await resolveLeadSubmittedRuleOverride(
+      this.prisma,
+      {
+        workspaceId: event.workspaceId,
+        channel: {
+          id: event.channelId,
+          connectionId: connection.id,
+          provider: event.provider,
+        },
+        destination: event.adId ? { kind: "ad_route", adId: event.adId } : null,
+      },
+      { env: this.env, license: this.licenseClient ?? null },
+    );
     const conversion = await this.conversions.recordExternalConversion({
       workspaceId: event.workspaceId,
       externalConnectorId: null,
@@ -1523,6 +1803,15 @@ export class InboundWebhookReplayService {
         classification: event.classification,
         hasCtwa: true,
         adId: event.adId,
+      },
+      deferToProviderRule,
+      // Once per lead and Meta destination across numbers and rules (same
+      // rule as the live entry, including Meta Cloud). Not in a caller
+      // transaction: recordExternalConversion opens one for the lock.
+      leadLifetimeGuard: {
+        channelId: event.channelId,
+        pipeline: "ctwa_entry",
+        inTransaction: false,
       },
     });
 
@@ -1585,7 +1874,18 @@ export class InboundWebhookReplayService {
     });
     const result = parser.parse(
       payload,
-      inboundWebhookParserContext(delivery.workspaceId),
+      inboundWebhookParserContext(
+        delivery.workspaceId,
+        // Fase 6.8: ROI Chat binds the number to the connection (one URL per
+        // number): the re-parse needs the same bound phone and arrival time
+        // as the observation. GoHighLevel too: its parser refuses a call
+        // without the bound number of the location's channel.
+        connection.provider === "roichat" ||
+          connection.provider === "gohighlevel"
+          ? item.event.channel?.connectedPhone
+          : null,
+        connection.provider === "roichat" ? delivery.firstReceivedAt : null,
+      ),
     );
     const parsedEvent = result.events.find(
       (candidate) => candidate.dedupeKey === item.event.dedupeKey,
@@ -1627,9 +1927,7 @@ export class InboundWebhookReplayService {
           batchId,
           workspaceId,
           status: "failed",
-          errorCode: {
-            in: [...transientReplayErrorCodes],
-          },
+          event: retainedPayloadWhere(new Date()),
         },
       }),
     ]);
@@ -1719,9 +2017,7 @@ export class InboundWebhookReplayService {
           workspaceId: batch.workspaceId,
           batchId: batch.id,
           status: "failed",
-          errorCode: {
-            in: [...transientReplayErrorCodes],
-          },
+          event: retainedPayloadWhere(new Date()),
         },
       });
 
@@ -1808,9 +2104,7 @@ export class InboundWebhookReplayService {
           workspaceId: batch.workspaceId,
           batchId: batch.id,
           status: "failed",
-          errorCode: {
-            in: [...transientReplayErrorCodes],
-          },
+          event: retainedPayloadWhere(new Date()),
         },
       });
 
@@ -2096,7 +2390,7 @@ export class InboundWebhookReplayService {
     const decision = await this.licenseClient?.getLockState();
     if (!decision || (!decision.inert && decision.locked))
       throw new ConflictException(
-        "A licenca precisa estar utilizavel antes de recuperar CTWAs",
+        "A licença precisa estar utilizável antes de recuperar CTWAs",
       );
   }
 

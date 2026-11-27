@@ -4,7 +4,10 @@ import type {
   AdSetReportOverviewDto,
   AdSetReportRowDto,
   CampaignReportRowDto,
+  CurrencyCode,
   CurrentWorkspaceDto,
+  ReportCurrencyGroupDto,
+  UnconvertedRevenueDto,
   MetaAssetsDto,
   MetaStructureReportDto,
   ReportOverviewDto,
@@ -12,24 +15,62 @@ import type {
   ReportPaginationDto,
   ReportSortDto,
   ReportSortKeyDto,
+  WhatsappConnectionDto,
 } from "@wpptrack/shared";
-import { BarChart3, CalendarRange, Download, RefreshCcw } from "lucide-react";
+import { CalendarRange, Download, RefreshCcw } from "lucide-react";
 import Link from "next/link";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import type { CSSProperties, ReactNode } from "react";
 import type { BackofficeActionState } from "../../../components/backoffice-action-form";
+import {
+  CurrencyKpiGroups,
+  ExchangeRateMissingNote,
+} from "../../../components/currency-kpi-groups";
+import { HelpTip } from "../../../components/help-tip";
+import { MetaSyncCoverageNotice } from "../../../components/meta-sync-coverage-notice";
+import { PageBar } from "../../../components/page-bar";
 import { PresentationMask } from "../../../components/presentation-mask";
 import { SubmitButton } from "../../../components/submit-button";
+import {
+  joinAdAccountIds,
+  parseAdAccountIdsParam,
+  setAdAccountParams,
+  splitAdAccountIds,
+} from "../../../lib/ad-account-params";
+import {
+  adAccountCurrencyMap,
+  getAdAccountCurrencies,
+} from "../../../lib/currency-settings";
+import {
+  currencyKpiGroup,
+  exchangeRateMissingHint,
+  exchangeRateMissingLabel,
+  formatReportMoney,
+  mixedCurrencyGroups,
+  reportCurrency,
+  rowCurrency,
+  singleCurrencyRateGap,
+  unconvertedRevenueLabel,
+} from "../../../lib/report-currency";
 import { isApiRequestError, serverApiFetch } from "../../../lib/server-api";
+import {
+  toWhatsappNumberOptions,
+  type WhatsappNumberOption,
+} from "../../../lib/whatsapp-number-options";
 import { getCurrentWorkspace } from "../../../lib/current-workspace";
 import { MetaEntityControls } from "./meta-entity-controls";
 import { MetaReportFilters } from "./meta-report-filters";
+import { ReportFiltersProvider } from "./report-filter-state";
+import { ReportPeriodFilter } from "./report-period-filter";
+import { logMetaReportingSyncEnqueueFailure } from "./reports-error-logging";
 import { ReportAdPreview } from "./report-ad-preview";
 import {
   REPORT_INSIGHT_FETCH_SIZE,
   parseReportInsightObjective,
   reportInsightObjectiveKeys,
   reportInsightSorts,
+  type ReportInsightMetrics,
   type ReportInsightObjective,
 } from "./report-insights";
 import {
@@ -148,6 +189,7 @@ type WorkspaceFetchResult = {
   state: "real" | "error";
 };
 type ReportFilters = {
+  /** Contas de anúncio juntas por "," (`adAccountId` ou `adAccountIds` na URL). */
   adAccountId?: string;
   adId?: string;
   adSetId?: string;
@@ -169,21 +211,52 @@ type ReportFilters = {
   status?: string;
   until?: string;
   whatsappClassification?: string;
+  whatsappInstanceId?: string;
 };
 type ReportSortColumn = {
   cost: ReportSortAction;
   count: ReportSortAction;
 };
 
-function money(cents: number | null) {
-  if (cents === null) {
-    return "-";
-  }
+/** Dinheiro na moeda da linha ou do recorte (BRL quando tudo é em real). */
+function money(cents: number | null, currency: CurrencyCode = "BRL") {
+  return formatReportMoney(cents, currency);
+}
 
-  return (cents / 100).toLocaleString("pt-BR", {
-    currency: "BRL",
-    style: "currency",
-  });
+type RateGap = {
+  exchangeRateMissing: boolean;
+  unconvertedRevenue: UnconvertedRevenueDto[];
+};
+
+const noRateGap: RateGap = {
+  exchangeRateMissing: false,
+  unconvertedRevenue: [],
+};
+
+/** ROAS, ou "sem cotação" quando parte da receita não pôde ser convertida. */
+function roasOrMissing(value: number | null, rateMissing: boolean): ReactNode {
+  return rateMissing ? (
+    <span className="report-rate-missing" title={exchangeRateMissingHint}>
+      {exchangeRateMissingLabel}
+    </span>
+  ) : (
+    roas(value)
+  );
+}
+
+/** Receita que ficou fora por falta de cotação, na moeda original. */
+function UnconvertedRevenueSpan({
+  unconverted,
+}: {
+  unconverted: readonly UnconvertedRevenueDto[] | undefined;
+}) {
+  const label = unconvertedRevenueLabel(unconverted);
+
+  return label ? (
+    <span className="report-unconverted" title={exchangeRateMissingHint}>
+      + {label} sem cotação
+    </span>
+  ) : null;
 }
 
 function roas(value: number | null) {
@@ -196,6 +269,7 @@ function roas(value: number | null) {
     minimumFractionDigits: 0,
   })}x`;
 }
+
 
 function percent(value: number | null) {
   if (value === null) {
@@ -213,7 +287,7 @@ function metaStatusLabel(status: string | null | undefined) {
   const labels: Record<string, string> = {
     ACTIVE: "Ativo",
     PAUSED: "Pausado",
-    DELETED: "Excluido",
+    DELETED: "Excluído",
     ARCHIVED: "Arquivado",
     IN_PROCESS: "Em processamento",
     WITH_ISSUES: "Com problemas",
@@ -244,11 +318,32 @@ async function getCampaignReports(
       report,
       state: report.campaigns.length > 0 ? "real" : "empty",
     };
-  } catch {
+  } catch (error) {
+    // Fase 6.3b: the API now answers 404 for a drill-down campaign outside
+    // the current BM/accounts (or of an inactive account). That is an empty
+    // cut, as before the campaign check, never "API indisponível".
+    if (
+      filters.campaignId &&
+      isApiRequestError(error) &&
+      error.status === 404
+    ) {
+      return {
+        report: {
+          workspaceId: "unavailable",
+          rangeLabel:
+            filters.since && filters.until
+              ? periodLabel(filters.since, filters.until)
+              : "Período selecionado",
+          campaigns: [],
+        },
+        state: "empty",
+      };
+    }
+
     return {
       report: {
         workspaceId: "unavailable",
-        rangeLabel: "API indisponivel",
+        rangeLabel: "API indisponível",
         campaigns: [],
       },
       state: "error",
@@ -273,7 +368,7 @@ async function getAdSetReports(
     return {
       report: {
         workspaceId: "unavailable",
-        rangeLabel: "API indisponivel",
+        rangeLabel: "API indisponível",
         adSets: [],
       },
       state: "error",
@@ -296,7 +391,7 @@ async function getAdReports(filters: ReportFilters): Promise<AdReportsResult> {
     return {
       report: {
         workspaceId: "unavailable",
-        rangeLabel: "API indisponivel",
+        rangeLabel: "API indisponível",
         ads: [],
       },
       state: "error",
@@ -304,9 +399,30 @@ async function getAdReports(filters: ReportFilters): Promise<AdReportsResult> {
   }
 }
 
+/**
+ * Totais do filtro para os rankings de insights, com a moeda do relatório
+ * (`null` quando o filtro mistura moedas: o custo nunca é comparado).
+ */
+function insightTotals(
+  report: Parameters<typeof reportCurrency>[0] & {
+    totals?: ReportInsightMetrics;
+  },
+): ReportInsightMetrics | undefined {
+  return report.totals
+    ? {
+        ...report.totals,
+        currency:
+          mixedCurrencyGroups(report).length > 0
+            ? null
+            : reportCurrency(report),
+      }
+    : undefined;
+}
+
 type ReportInsightsResult = {
   cost: ReportInsightFetch;
-  report: ReportOverviewDto | AdSetReportOverviewDto | AdReportOverviewDto | null;
+  report:
+    ReportOverviewDto | AdSetReportOverviewDto | AdReportOverviewDto | null;
   volume: ReportInsightFetch;
 };
 
@@ -316,7 +432,8 @@ async function getReportInsightRanking(
   sort: ReportSortDto,
 ): Promise<{
   fetch: ReportInsightFetch;
-  report: ReportOverviewDto | AdSetReportOverviewDto | AdReportOverviewDto | null;
+  report:
+    ReportOverviewDto | AdSetReportOverviewDto | AdReportOverviewDto | null;
 }> {
   // Rankings read the head of the API ordering, which is applied to the whole
   // filtered population before pagination; the table page is never reused.
@@ -338,7 +455,7 @@ async function getReportInsightRanking(
           state: "real",
           pagination: report.pagination,
           rows: report.adSets,
-          totals: report.totals,
+          totals: insightTotals(report),
         },
         report,
       };
@@ -354,7 +471,7 @@ async function getReportInsightRanking(
           state: "real",
           pagination: report.pagination,
           rows: report.ads,
-          totals: report.totals,
+          totals: insightTotals(report),
         },
         report,
       };
@@ -369,7 +486,7 @@ async function getReportInsightRanking(
         state: "real",
         pagination: report.pagination,
         rows: report.campaigns,
-        totals: report.totals,
+        totals: insightTotals(report),
       },
       report,
     };
@@ -428,6 +545,24 @@ async function getMetaAssets(): Promise<MetaAssetsDto | null> {
   }
 }
 
+/**
+ * Números WhatsApp ativos do workspace (as conexões do nod). Uma conexão
+ * removida sai da lista, mas a URL com o id dela continua valendo.
+ */
+async function getWhatsappInstances(): Promise<WhatsappNumberOption[]> {
+  try {
+    const connections = await serverApiFetch<WhatsappConnectionDto[]>(
+      "/integrations/whatsapp-connections",
+    );
+
+    return toWhatsappNumberOptions(connections).filter(
+      (number) => number.active,
+    );
+  } catch {
+    return [];
+  }
+}
+
 function reportQuery(
   filters: ReportFilters,
   includeComparison = false,
@@ -455,8 +590,10 @@ function reportQuery(
     params.set("businessId", filters.businessId);
   }
 
-  if (filters.adAccountId) {
-    params.set("adAccountId", filters.adAccountId);
+  setAdAccountParams(params, splitAdAccountIds(filters.adAccountId));
+
+  if (filters.whatsappInstanceId) {
+    params.set("whatsappInstanceId", filters.whatsappInstanceId);
   }
 
   if (filters.campaignId) {
@@ -521,7 +658,6 @@ async function syncMetaReports(formData: FormData) {
     "compareSince",
     "compareUntil",
     "businessId",
-    "adAccountId",
     "campaignId",
     "adSetId",
     "adId",
@@ -531,6 +667,7 @@ async function syncMetaReports(formData: FormData) {
     "delivery",
     "selectedIds",
     "whatsappClassification",
+    "whatsappInstanceId",
     "view",
     "metrics",
     "mode",
@@ -545,6 +682,14 @@ async function syncMetaReports(formData: FormData) {
       redirectParams.set(key, value);
     }
   }
+
+  setAdAccountParams(
+    redirectParams,
+    parseAdAccountIdsParam(
+      formText(formData, "adAccountId"),
+      formText(formData, "adAccountIds"),
+    ),
+  );
 
   try {
     const params = new URLSearchParams();
@@ -567,7 +712,9 @@ async function syncMetaReports(formData: FormData) {
     );
     revalidatePath("/reports");
     redirectParams.set("notice", "meta-sync-queued");
-  } catch {
+  } catch (error) {
+    // Keep operational context without serializing the error or form values.
+    logMetaReportingSyncEnqueueFailure(error);
     redirectParams.set("notice", "meta-sync-error");
   }
 
@@ -592,7 +739,7 @@ async function saveWhatsappClassification(
   if (!["campaign", "adset", "ad"].includes(level) || !id) {
     return {
       status: "error",
-      message: "Item do relatorio nao identificado.",
+      message: "Item do relatório não identificado.",
       nonce,
     };
   }
@@ -610,10 +757,10 @@ async function saveWhatsappClassification(
       status: "success",
       message:
         override === "manual_include"
-          ? "Item incluido nos relatorios de WhatsApp."
+          ? "Item incluído nos relatórios de WhatsApp."
           : override === "manual_exclude"
-            ? "Item marcado como excluido. Ele continua disponivel no filtro Excluidas."
-            : "Classificacao automatica restaurada.",
+            ? "Item marcado como excluído. Ele continua disponível no filtro Excluídas."
+            : "Classificação automática restaurada.",
       nonce,
       ...resolveWhatsappReviewActionState(
         override,
@@ -623,7 +770,7 @@ async function saveWhatsappClassification(
   } catch {
     return {
       status: "error",
-      message: "Nao foi possivel salvar a revisao. Tente novamente.",
+      message: "Não foi possível salvar a revisão. Tente novamente.",
       nonce,
     };
   }
@@ -643,7 +790,7 @@ async function updateMetaEntity(
   if (!id || !["campaign", "adset", "ad"].includes(level)) {
     return {
       status: "error",
-      message: "Item Meta nao identificado.",
+      message: "Item Meta não identificado.",
       nonce,
     };
   }
@@ -659,7 +806,7 @@ async function updateMetaEntity(
       ) {
         return {
           status: "error",
-          message: "Status Meta invalido.",
+          message: "Status Meta inválido.",
           nonce,
         };
       }
@@ -696,7 +843,7 @@ async function updateMetaEntity(
       ) {
         return {
           status: "error",
-          message: "Informe um orcamento valido.",
+          message: "Informe um orçamento válido.",
           nonce,
         };
       }
@@ -715,14 +862,14 @@ async function updateMetaEntity(
 
       return {
         status: "success",
-        message: "Orcamento atualizado na Meta.",
+        message: "Orçamento atualizado na Meta.",
         nonce,
       };
     }
 
     return {
       status: "error",
-      message: "Alteracao Meta invalida.",
+      message: "Alteração Meta inválida.",
       nonce,
     };
   } catch (error) {
@@ -730,7 +877,7 @@ async function updateMetaEntity(
       status: "error",
       message: isApiRequestError(error)
         ? error.message
-        : "Nao foi possivel concluir a alteracao na Meta.",
+        : "Não foi possível concluir a alteração na Meta.",
       nonce,
     };
   }
@@ -807,15 +954,15 @@ function reportsNotice(notice?: string): ReportNotice | null {
   const notices: Record<string, ReportNotice> = {
     "meta-sync-queued": {
       tone: "success",
-      title: "Sincronizacao iniciada",
+      title: "Sincronização iniciada",
       message:
         "A leitura dos dados Meta foi enviada para a fila. Atualize em alguns segundos para ver as campanhas.",
     },
     "meta-sync-error": {
       tone: "warn",
-      title: "Sincronizacao nao iniciada",
+      title: "Sincronização não iniciada",
       message:
-        "Nao foi possivel iniciar a leitura dos dados Meta agora. Confira as contas ativas e os diagnosticos.",
+        "Não foi possível iniciar a leitura dos dados Meta agora. Confira as contas ativas e os diagnósticos.",
     },
   };
 
@@ -833,6 +980,7 @@ function leadsHref(filters: {
   since?: string;
   until?: string;
   whatsappClassification?: string;
+  whatsappInstanceId?: string;
 }): string {
   const params = new URLSearchParams();
 
@@ -868,12 +1016,14 @@ function leadsHref(filters: {
     params.set("businessId", filters.businessId);
   }
 
-  if (filters.adAccountId) {
-    params.set("adAccountId", filters.adAccountId);
-  }
+  setAdAccountParams(params, splitAdAccountIds(filters.adAccountId));
 
   if (filters.whatsappClassification) {
     params.set("whatsappClassification", filters.whatsappClassification);
+  }
+
+  if (filters.whatsappInstanceId) {
+    params.set("whatsappInstanceId", filters.whatsappInstanceId);
   }
 
   const query = params.toString();
@@ -995,6 +1145,22 @@ function reportSortColumn(
   };
 }
 
+/**
+ * Contas de anúncio num formulário: `adAccountId` com uma conta,
+ * `adAccountIds` com duas ou mais (mesmo formato da URL).
+ */
+function AdAccountHiddenInput({ value }: { value?: string }) {
+  const ids = splitAdAccountIds(value);
+
+  return (
+    <input
+      type="hidden"
+      name={ids.length > 1 ? "adAccountIds" : "adAccountId"}
+      value={ids.join(",")}
+    />
+  );
+}
+
 function ReportSortHiddenInputs({ sort }: { sort?: ReportSortDto }) {
   if (!sort) {
     return null;
@@ -1052,8 +1218,8 @@ const campaignSummaryCopy: ReportEntityCopy = {
   activePlural: "ativas",
   pausedSingular: "pausada",
   pausedPlural: "pausadas",
-  deletedSingular: "excluida",
-  deletedPlural: "excluidas",
+  deletedSingular: "excluída",
+  deletedPlural: "excluídas",
   unknownSingular: "sem status",
   unknownPlural: "sem status",
 };
@@ -1066,37 +1232,91 @@ const adSetSummaryCopy: ReportEntityCopy = {
   activePlural: "ativos",
   pausedSingular: "pausado",
   pausedPlural: "pausados",
-  deletedSingular: "excluido",
-  deletedPlural: "excluidos",
+  deletedSingular: "excluído",
+  deletedPlural: "excluídos",
   unknownSingular: "sem status",
   unknownPlural: "sem status",
 };
 
 const adSummaryCopy: ReportEntityCopy = {
-  title: "Resumo anuncios",
-  singular: "anuncio",
-  plural: "anuncios",
+  title: "Resumo anúncios",
+  singular: "anúncio",
+  plural: "anúncios",
   activeSingular: "ativo",
   activePlural: "ativos",
   pausedSingular: "pausado",
   pausedPlural: "pausados",
-  deletedSingular: "excluido",
-  deletedPlural: "excluidos",
+  deletedSingular: "excluído",
+  deletedPlural: "excluídos",
   unknownSingular: "sem status",
   unknownPlural: "sem status",
 };
 
+/** Highest ROAS of each ROAS column in the table (scale of the bars). */
+type ReportRoasScale = { acquisition: number; withRepurchase: number };
+
+function reportRoasScale(rows: PerformanceRow[]): ReportRoasScale {
+  const max = (select: (row: PerformanceRow) => number | null) =>
+    rows.reduce((top, row) => Math.max(top, select(row) ?? 0), 0);
+
+  return {
+    acquisition: max((row) => row.roasAcquisition),
+    withRepurchase: max((row) => row.roasWithRepurchase),
+  };
+}
+
+/**
+ * ROAS number with a small bar proportional to the table's highest ROAS, or
+ * "sem cotação" (no bar) when part of the revenue could not be converted.
+ */
+function RoasMeter({
+  max,
+  rateMissing,
+  value,
+}: {
+  max: number;
+  rateMissing: boolean;
+  value: number | null;
+}) {
+  if (rateMissing) {
+    return <>{roasOrMissing(value, true)}</>;
+  }
+
+  const share =
+    value !== null && value > 0 && max > 0 ? Math.min(1, value / max) : 0;
+
+  return (
+    <span className="report-roas">
+      <span
+        aria-hidden="true"
+        className="report-roas-bar"
+        style={{ "--roas-share": share.toFixed(3) } as CSSProperties}
+      />
+      <span className="report-roas-value">{roas(value)}</span>
+    </span>
+  );
+}
+
 function PerformanceMetricsCells({
+  currency: reportCurrencyCode,
   funnelSteps,
   metricGroup,
+  roasScale,
   row,
   realConversationsHref,
 }: {
+  /** Moeda do relatório, para linhas que não trazem a própria. */
+  currency: CurrencyCode;
   funnelSteps: ReportFunnelStepDto[];
   metricGroup: ReportMetricGroup;
+  roasScale: ReportRoasScale;
   row: PerformanceRow;
   realConversationsHref: string;
 }) {
+  // Cada linha mostra o dinheiro na moeda da própria conta de anúncio.
+  const currency = rowCurrency(row, reportCurrencyCode);
+  const money = (cents: number | null) => formatReportMoney(cents, currency);
+  const rateMissing = row.exchangeRateMissing === true;
   const rowSteps = new Map(row.funnelSteps.map((step) => [step.key, step]));
   const showOverview = metricGroup === "overview";
   const showTraffic = metricGroup === "traffic";
@@ -1143,8 +1363,9 @@ function PerformanceMetricsCells({
         </td>
       ) : null}
       {showOverview || showRevenue ? (
-        <td data-label="Receita de trafego">
+        <td data-label="Receita de tráfego">
           {money(row.trafficRevenueCents)}
+          <UnconvertedRevenueSpan unconverted={row.unconvertedRevenue} />
         </td>
       ) : null}
       {showRevenue ? (
@@ -1155,26 +1376,44 @@ function PerformanceMetricsCells({
           <td data-label="Receita de recompra">
             {money(row.repurchaseRevenueCents)}
           </td>
-          <td data-label="Receita total">{money(row.totalRevenueCents)}</td>
+          <td data-label="Receita total">
+            {money(row.totalRevenueCents)}
+            <UnconvertedRevenueSpan unconverted={row.unconvertedRevenue} />
+          </td>
         </>
       ) : null}
       {showOverview || showRevenue ? (
-        <td data-label="ROAS de aquisicao">{roas(row.roasAcquisition)}</td>
+        <td data-label="ROAS de aquisição">
+          <RoasMeter
+            max={roasScale.acquisition}
+            rateMissing={rateMissing}
+            value={row.roasAcquisition}
+          />
+        </td>
       ) : null}
       {showRevenue ? (
-        <td data-label="ROAS com recompra">{roas(row.roasWithRepurchase)}</td>
+        <td data-label="ROAS com recompra">
+          <RoasMeter
+            max={roasScale.withRepurchase}
+            rateMissing={rateMissing}
+            value={row.roasWithRepurchase}
+          />
+        </td>
       ) : null}
     </>
   );
 }
 
 function EmptyPerformanceCells({
+  currency,
   funnelSteps,
   metricGroup,
 }: {
+  currency: CurrencyCode;
   funnelSteps: ReportFunnelStepDto[];
   metricGroup: ReportMetricGroup;
 }) {
+  const money = (cents: number) => formatReportMoney(cents, currency);
   const showOverview = metricGroup === "overview";
   const showTraffic = metricGroup === "traffic";
   const showFunnel = metricGroup === "funnel";
@@ -1204,7 +1443,7 @@ function EmptyPerformanceCells({
         </td>
       ) : null}
       {showOverview || showRevenue ? (
-        <td data-label="Receita de trafego">{money(0)}</td>
+        <td data-label="Receita de tráfego">{money(0)}</td>
       ) : null}
       {showRevenue ? (
         <>
@@ -1214,7 +1453,7 @@ function EmptyPerformanceCells({
         </>
       ) : null}
       {showOverview || showRevenue ? (
-        <td data-label="ROAS de aquisicao">-</td>
+        <td data-label="ROAS de aquisição">-</td>
       ) : null}
       {showRevenue ? <td data-label="ROAS com recompra">-</td> : null}
     </>
@@ -1251,10 +1490,25 @@ function aggregateFunnelSteps(
   spendCents: number,
 ): ReportFunnelStepDto[] {
   const steps = new Map<string, ReportFunnelStepDto>();
+  const order: string[] = [];
 
   for (const row of rows) {
+    // Merge estavel: a API ja manda as etapas na ordem do funil, mas linhas sem
+    // compra omitem first_purchase/repurchase. Anexar no fim jogaria uma etapa
+    // do meio do funil para o final; inserimos logo apos a etapa anterior desta
+    // mesma linha.
+    let insertAt = 0;
+
     for (const step of row.funnelSteps) {
       const current = steps.get(step.key);
+      const known = order.indexOf(step.key);
+
+      if (known >= 0) {
+        insertAt = known + 1;
+      } else {
+        order.splice(insertAt, 0, step.key);
+        insertAt += 1;
+      }
 
       steps.set(step.key, {
         key: step.key,
@@ -1265,10 +1519,14 @@ function aggregateFunnelSteps(
     }
   }
 
-  return Array.from(steps.values()).map((step) => ({
-    ...step,
-    costCents: step.value > 0 ? Math.floor(spendCents / step.value) : null,
-  }));
+  return order.map((key) => {
+    const step = steps.get(key)!;
+
+    return {
+      ...step,
+      costCents: step.value > 0 ? Math.floor(spendCents / step.value) : null,
+    };
+  });
 }
 
 function reportTotals(rows: PerformanceRow[]): ReportTotals {
@@ -1371,7 +1629,9 @@ function metaSyncPeriodState(
 
   const ranges = accounts
     .map((account) =>
-      account.syncStatus === "synced" &&
+      // Only a completed or currently running import can use its persisted
+      // range. Unknown, pending, and error statuses remain fail-closed.
+      (account.syncStatus === "synced" || account.syncStatus === "syncing") &&
       account.lastSyncSince &&
       account.lastSyncUntil
         ? `${account.lastSyncSince}|${account.lastSyncUntil}`
@@ -1413,7 +1673,7 @@ function metaSyncCoversPeriod(
     accounts.length > 0 &&
     accounts.every(
       (account) =>
-        account.syncStatus === "synced" &&
+        (account.syncStatus === "synced" || account.syncStatus === "syncing") &&
         Boolean(account.lastSyncSince) &&
         Boolean(account.lastSyncUntil) &&
         account.lastSyncSince! <= since &&
@@ -1458,7 +1718,7 @@ function metaStructureRows(
 
       rows.push({
         adId: null,
-        adName: "Sem anuncios sincronizados",
+        adName: "Sem anúncios sincronizados",
         adSetId: adSet.id,
         adSetName: adSet.name,
         campaignName: campaign.name,
@@ -1533,7 +1793,7 @@ function syncDateLabel(value: string | null): string {
   const date = new Date(value);
 
   if (Number.isNaN(date.getTime())) {
-    return "data indisponivel";
+    return "data indisponível";
   }
 
   return new Intl.DateTimeFormat("pt-BR", {
@@ -1606,12 +1866,18 @@ function reportEntitySummary(
 }
 
 function SummaryMetricsCells({
+  currency,
   metricGroup,
+  rateGap = noRateGap,
   totals,
 }: {
+  currency: CurrencyCode;
   metricGroup: ReportMetricGroup;
+  /** Receita que ficou fora do total por falta de cotação (se houve). */
+  rateGap?: RateGap;
   totals: ReportTotals;
 }) {
+  const money = (cents: number | null) => formatReportMoney(cents, currency);
   const showOverview = metricGroup === "overview";
   const showTraffic = metricGroup === "traffic";
   const showFunnel = metricGroup === "funnel";
@@ -1640,8 +1906,9 @@ function SummaryMetricsCells({
         </td>
       ) : null}
       {showOverview || showRevenue ? (
-        <td data-label="Receita de trafego">
+        <td data-label="Receita de tráfego">
           {money(totals.trafficRevenueCents)}
+          <UnconvertedRevenueSpan unconverted={rateGap.unconvertedRevenue} />
         </td>
       ) : null}
       {showRevenue ? (
@@ -1652,15 +1919,23 @@ function SummaryMetricsCells({
           <td data-label="Receita de recompra">
             {money(totals.repurchaseRevenueCents)}
           </td>
-          <td data-label="Receita total">{money(totals.totalRevenueCents)}</td>
+          <td data-label="Receita total">
+            {money(totals.totalRevenueCents)}
+            <UnconvertedRevenueSpan unconverted={rateGap.unconvertedRevenue} />
+          </td>
         </>
       ) : null}
       {showOverview || showRevenue ? (
-        <td data-label="ROAS de aquisicao">{roas(totals.roasAcquisition)}</td>
+        <td data-label="ROAS de aquisição">
+          {roasOrMissing(totals.roasAcquisition, rateGap.exchangeRateMissing)}
+        </td>
       ) : null}
       {showRevenue ? (
         <td data-label="ROAS com recompra">
-          {roas(totals.roasWithRepurchase)}
+          {roasOrMissing(
+            totals.roasWithRepurchase,
+            rateGap.exchangeRateMissing,
+          )}
         </td>
       ) : null}
     </>
@@ -1718,7 +1993,7 @@ function PerformanceMetricHeaders({
         );
       })}
       {showTraffic ? <th>Total recebido</th> : null}
-      {showOverview || showRevenue ? <th>Receita trafego</th> : null}
+      {showOverview || showRevenue ? <th>Receita tráfego</th> : null}
       {showRevenue ? (
         <>
           <th>Receita primeira compra</th>
@@ -1726,51 +2001,125 @@ function PerformanceMetricHeaders({
           <th>Receita total</th>
         </>
       ) : null}
-      {showOverview || showRevenue ? <th>ROAS aquisicao</th> : null}
+      {showOverview || showRevenue ? <th>ROAS aquisição</th> : null}
       {showRevenue ? <th>ROAS com recompra</th> : null}
     </>
   );
 }
 
-function PerformanceSummaryFooter({
+/**
+ * Linhas da página agrupadas por moeda (subtotal quando a API não mandou
+ * totais): dinheiro de moedas diferentes nunca é somado.
+ */
+function rowsByCurrency(
+  rows: PerformanceRow[],
+  fallback: CurrencyCode,
+): Array<{ currency: CurrencyCode; rows: PerformanceRow[] }> {
+  const groups = new Map<CurrencyCode, PerformanceRow[]>();
+
+  for (const row of rows) {
+    const currency = rowCurrency(row, fallback);
+    groups.set(currency, [...(groups.get(currency) ?? []), row]);
+  }
+
+  return [...groups].map(([currency, groupRows]) => ({
+    currency,
+    rows: groupRows,
+  }));
+}
+
+/**
+ * Totals as the first, highlighted rows of the table (one per currency when
+ * the filter mixes currencies): same columns as the active metric group, so
+ * one print shows the result and the detail together.
+ */
+function PerformanceTotalRows({
   copy,
+  currency,
+  currencyGroups = [],
   metricGroup,
   pagination,
+  rateGap = noRateGap,
   rows,
   totals,
 }: {
   copy: ReportEntityCopy;
+  /** Moeda do relatório (recorte de uma moeda só). */
+  currency: CurrencyCode;
+  /** Um total por moeda quando o filtro mistura moedas. */
+  currencyGroups?: ReportCurrencyGroupDto[];
   metricGroup: ReportMetricGroup;
   pagination?: ReportPaginationDto;
+  /** Cotação que faltou no recorte de uma moeda só. */
+  rateGap?: RateGap;
   rows: PerformanceRow[];
   totals?: ReportTotals;
 }) {
-  const summaryTotals = totals ?? reportTotals(rows);
   const hasFilteredTotals = Boolean(totals);
+  const pageGroups = totals ? [] : rowsByCurrency(rows, currency);
+  const lines: Array<{
+    currency: CurrencyCode;
+    rateGap: RateGap;
+    totals: ReportTotals;
+  }> =
+    currencyGroups.length > 0
+      ? currencyGroups.map((group) => ({
+          currency: group.currency,
+          rateGap: {
+            exchangeRateMissing: group.exchangeRateMissing,
+            unconvertedRevenue: group.unconvertedRevenue,
+          },
+          totals: group,
+        }))
+      : pageGroups.length > 1
+        ? pageGroups.map((group) => ({
+            currency: group.currency,
+            rateGap: noRateGap,
+            totals: reportTotals(group.rows),
+          }))
+        : [{ currency, rateGap, totals: totals ?? reportTotals(rows) }];
+  const perCurrency = lines.length > 1;
 
   return (
-    <tfoot className="report-summary">
-      <tr>
-        <td className="performance-name-cell summary-name" data-label="Resumo">
-          <strong>
-            {hasFilteredTotals
-              ? "Total do filtro"
-              : pagination
-                ? `Subtotal da pagina ${pagination.page}`
-                : copy.title}
-          </strong>
-          <span>
-            {pagination
-              ? `${rows.length} nesta pagina de ${countLabel(pagination.totalItems, copy.singular, copy.plural)} no filtro`
-              : reportEntitySummary(rows, copy)}
-          </span>
-        </td>
-        <SummaryMetricsCells metricGroup={metricGroup} totals={summaryTotals} />
-        <td className="performance-review-cell" data-label="Revisao WhatsApp">
-          <span className="tag">Total</span>
-        </td>
-      </tr>
-    </tfoot>
+    <tbody className="report-total-body">
+      {lines.map((line) => (
+        <tr
+          className="report-total-row"
+          data-currency={perCurrency ? line.currency : undefined}
+          key={line.currency}
+        >
+          <td
+            className="performance-name-cell summary-name"
+            data-label="Resumo"
+          >
+            <strong>
+              {hasFilteredTotals
+                ? "Total do filtro"
+                : pagination
+                  ? `Subtotal da página ${pagination.page}`
+                  : copy.title}
+              {perCurrency ? ` · ${line.currency}` : ""}
+            </strong>
+            <span>
+              {perCurrency
+                ? "Contas nesta moeda; moedas diferentes não são somadas"
+                : pagination
+                  ? `${rows.length} nesta página de ${countLabel(pagination.totalItems, copy.singular, copy.plural)} no filtro`
+                  : reportEntitySummary(rows, copy)}
+            </span>
+          </td>
+          <SummaryMetricsCells
+            currency={line.currency}
+            metricGroup={metricGroup}
+            rateGap={line.rateGap}
+            totals={line.totals}
+          />
+          <td className="performance-review-cell" data-label="Revisão WhatsApp">
+            <span className="tag">{perCurrency ? line.currency : "Total"}</span>
+          </td>
+        </tr>
+      ))}
+    </tbody>
   );
 }
 
@@ -1792,10 +2141,10 @@ function ReportPagination({
   return (
     <nav
       className="report-pagination"
-      aria-label={`Paginacao de ${copy.plural}`}
+      aria-label={`Paginação de ${copy.plural}`}
     >
       <span>
-        Pagina {pagination.page} de {Math.max(pagination.totalPages, 1)} -{" "}
+        Página {pagination.page} de {Math.max(pagination.totalPages, 1)} -{" "}
         {pagination.totalItems} {copy.plural}
       </span>
       <div>
@@ -1816,11 +2165,11 @@ function ReportPagination({
             className="button ghost"
             href={reportPageHref(view, filters, pagination.page + 1)}
           >
-            Proxima
+            Próxima
           </Link>
         ) : (
           <span className="button ghost disabled" aria-disabled="true">
-            Proxima
+            Próxima
           </span>
         )}
       </div>
@@ -1869,7 +2218,7 @@ function ComparisonMetric({
       <span className="micro-label">{label}</span>
       <strong>{currentValue}</strong>
       <span>
-        Periodo comparado {previousValue} /{" "}
+        Período comparado {previousValue} /{" "}
         {comparisonDeltaLabel(current, previous)}
       </span>
     </div>
@@ -1877,14 +2226,34 @@ function ComparisonMetric({
 }
 
 function ReportComparisonMetrics({
-  current,
+  currency,
+  current: currentTotals,
   metricGroup,
-  previous,
+  mixedCurrency = false,
+  previous: previousTotals,
 }: {
+  currency: CurrencyCode;
   current: ReportTotals;
   metricGroup: ReportMetricGroup;
+  /** Um dos períodos mistura moedas: a comparação em dinheiro não aparece. */
+  mixedCurrency?: boolean;
   previous: ReportTotals;
 }) {
+  const money = (cents: number) => formatReportMoney(cents, currency);
+  const hideMoney = (totals: ReportTotals): ReportTotals =>
+    mixedCurrency
+      ? ({
+          ...totals,
+          spendCents: null,
+          trafficRevenueCents: null,
+          firstPurchaseRevenueCents: null,
+          repurchaseRevenueCents: null,
+          roasAcquisition: null,
+        } as unknown as ReportTotals)
+      : totals;
+  const current = hideMoney(currentTotals);
+  const previous = hideMoney(previousTotals);
+
   if (metricGroup === "traffic") {
     return (
       <>
@@ -1956,7 +2325,7 @@ function ReportComparisonMetrics({
           format={money}
         />
         <ComparisonMetric
-          label="Receita trafego"
+          label="Receita tráfego"
           current={current.trafficRevenueCents}
           previous={previous.trafficRevenueCents}
           format={money}
@@ -1974,7 +2343,7 @@ function ReportComparisonMetrics({
           format={money}
         />
         <ComparisonMetric
-          label="ROAS aquisicao"
+          label="ROAS aquisição"
           current={current.roasAcquisition}
           previous={previous.roasAcquisition}
           format={roas}
@@ -2002,122 +2371,19 @@ function ReportComparisonMetrics({
         previous={previous.realConversations}
       />
       <ComparisonMetric
-        label="Receita trafego"
+        label="Receita tráfego"
         current={current.trafficRevenueCents}
         previous={previous.trafficRevenueCents}
         format={money}
       />
       <ComparisonMetric
-        label="ROAS aquisicao"
+        label="ROAS aquisição"
         current={current.roasAcquisition}
         previous={previous.roasAcquisition}
         format={roas}
       />
     </>
   );
-}
-
-function reportSummaryMetrics(
-  metricGroup: ReportMetricGroup,
-  totals: ReportTotals,
-): Array<{ detail: string; label: string; value: string }> {
-  if (metricGroup === "traffic") {
-    return [
-      {
-        detail: "Periodo filtrado",
-        label: "Investimento",
-        value: money(totals.spendCents),
-      },
-      {
-        detail: "Registradas pela Meta",
-        label: "Conversas Meta",
-        value: String(totals.metaConversationsStarted),
-      },
-      {
-        detail: "1º contato no período",
-        label: "Leads novos",
-        value: String(totals.realConversations),
-      },
-      {
-        detail: `${totals.totalReceived} recebidas`,
-        label: "Cobertura",
-        value: percent(totals.trackingRate),
-      },
-    ];
-  }
-
-  if (metricGroup === "funnel") {
-    return [
-      {
-        detail: "1º contato no período",
-        label: "Leads novos",
-        value: String(totals.realConversations),
-      },
-      {
-        detail: "Avancaram no funil",
-        label: "Leads qualificados",
-        value: String(totals.qualifiedLead),
-      },
-      {
-        detail: "Conversoes registradas",
-        label: "Compras",
-        value: String(totals.purchases),
-      },
-      {
-        detail: `${totals.repurchases} recompra(s)`,
-        label: "Primeiras compras",
-        value: String(totals.firstPurchases),
-      },
-    ];
-  }
-
-  if (metricGroup === "revenue") {
-    return [
-      {
-        detail: "Midia no periodo",
-        label: "Investimento",
-        value: money(totals.spendCents),
-      },
-      {
-        detail: "Atribuida ao trafego",
-        label: "Receita",
-        value: money(totals.trafficRevenueCents),
-      },
-      {
-        detail: "Receita de aquisicao",
-        label: "Primeira compra",
-        value: money(totals.firstPurchaseRevenueCents),
-      },
-      {
-        detail: "Retorno de aquisicao",
-        label: "ROAS",
-        value: roas(totals.roasAcquisition),
-      },
-    ];
-  }
-
-  return [
-    {
-      detail: "Periodo filtrado",
-      label: "Investimento",
-      value: money(totals.spendCents),
-    },
-    {
-      detail: "Registradas pela Meta",
-      label: "Conversas Meta",
-      value: String(totals.metaConversationsStarted),
-    },
-    {
-      detail: "1º contato no período",
-      label: "Leads novos",
-      value: String(totals.realConversations),
-    },
-    {
-      detail: "Retorno de aquisicao",
-      label: "ROAS",
-      value: roas(totals.roasAcquisition),
-    },
-  ];
 }
 
 export default async function ReportsPage({
@@ -2131,7 +2397,16 @@ export default async function ReportsPage({
   const compareSince = asStringParam(resolvedSearchParams.compareSince);
   const compareUntil = asStringParam(resolvedSearchParams.compareUntil);
   const businessId = asStringParam(resolvedSearchParams.businessId);
-  const adAccountId = asStringParam(resolvedSearchParams.adAccountId);
+  const adAccountId =
+    joinAdAccountIds(
+      parseAdAccountIdsParam(
+        resolvedSearchParams.adAccountId,
+        resolvedSearchParams.adAccountIds,
+      ),
+    ) || undefined;
+  const whatsappInstanceId = asStringParam(
+    resolvedSearchParams.whatsappInstanceId,
+  );
   const campaignId = asStringParam(resolvedSearchParams.campaignId);
   const adSetId = asStringParam(resolvedSearchParams.adSetId);
   const adId = asStringParam(resolvedSearchParams.adId);
@@ -2189,6 +2464,7 @@ export default async function ReportsPage({
     compareUntil,
     businessId,
     adAccountId,
+    whatsappInstanceId,
     campaignId,
     adSetId,
     adId,
@@ -2226,7 +2502,9 @@ export default async function ReportsPage({
     currentWorkspaceResult,
     comparisonReports,
     metaAssets,
+    whatsappInstances,
     metaStructure,
+    adAccountCurrencies,
   ] = await Promise.all([
     showTable && activeView === "campaigns"
       ? getCampaignReports(requestedReportFilters)
@@ -2252,8 +2530,14 @@ export default async function ReportsPage({
         })
       : Promise.resolve(null),
     getMetaAssets(),
+    getWhatsappInstances(),
     shouldLoadMetaStructure ? getMetaStructureReport() : Promise.resolve(null),
+    getAdAccountCurrencies(),
   ]);
+  const accountCurrencies = adAccountCurrencyMap(
+    (metaAssets?.reportingAccounts ?? []).filter((account) => account.active),
+    adAccountCurrencies,
+  );
   const loadedReport =
     campaignReports?.report ??
     adSetReports?.report ??
@@ -2267,6 +2551,34 @@ export default async function ReportsPage({
     since,
     until,
   };
+  const hasWhatsappInstanceFilter = Boolean(whatsappInstanceId);
+  const appliedFilterValues = {
+    since: since ?? "",
+    until: until ?? "",
+    compareSince: compareSince ?? "",
+    compareUntil: compareUntil ?? "",
+    businessId: businessId ?? "",
+    adAccountId: adAccountId ?? "",
+    whatsappInstanceId: whatsappInstanceId ?? "",
+    campaignId: campaignId ?? "",
+    adSetId: adSetId ?? "",
+    adId: adId ?? "",
+    nameContains: nameContains ?? "",
+    nameScope: nameScope ?? "",
+    status: status ?? "",
+    delivery,
+    selectedIds: selectedIds ?? "",
+    whatsappClassification: whatsappClassification ?? "",
+    pageSize: String(pageSize),
+    metrics: activeMetricGroup,
+    view: activeView,
+    mode: activeMode === "insights" ? activeMode : "",
+    objective: activeMode === "insights" ? insightObjective : "",
+    sort: sort?.key ?? "",
+    dir: sort?.direction ?? "",
+  };
+  const metaMetricsAreCampaignExclusive =
+    campaignReports?.report.metaMetricsScope === "campaign";
   const rows = campaignReports?.report.campaigns ?? [];
   const adSetRows = adSetReports?.report.adSets ?? [];
   const adRows = adReports?.report.ads ?? [];
@@ -2285,7 +2597,7 @@ export default async function ReportsPage({
       ? { label: "Campanha", value: selectedCampaignName }
       : null,
     selectedAdSetName ? { label: "Conjunto", value: selectedAdSetName } : null,
-    selectedAdName ? { label: "Anuncio", value: selectedAdName } : null,
+    selectedAdName ? { label: "Anúncio", value: selectedAdName } : null,
   ].filter((item): item is { label: string; value: string } => Boolean(item));
   const clearHierarchyHref = reportViewHref("campaigns", {
     ...reportFilters,
@@ -2313,7 +2625,7 @@ export default async function ReportsPage({
     adSetReports?.report.rangeLabel ??
     adReports?.report.rangeLabel ??
     insightReports?.report?.rangeLabel ??
-    "API indisponivel";
+    "API indisponível";
   const pagination: ReportPaginationDto | undefined =
     campaignReports?.report.pagination ??
     adSetReports?.report.pagination ??
@@ -2325,7 +2637,18 @@ export default async function ReportsPage({
     adReports?.report.totals ??
     insightReports?.report?.totals ??
     reportTotals(activeRows);
-  const summaryMetrics = reportSummaryMetrics(activeMetricGroup, currentTotals);
+  // Uma moeda no filtro (tudo igual a antes) ou um grupo por moeda, nunca
+  // somados. As linhas sempre trazem a moeda da própria conta de anúncio.
+  const activeCurrency = reportCurrency(loadedReport);
+  const activeCurrencyGroups = mixedCurrencyGroups(loadedReport);
+  const mixedCurrency = activeCurrencyGroups.length > 0;
+  const activeRateGap = mixedCurrency
+    ? noRateGap
+    : singleCurrencyRateGap(loadedReport);
+  const roasScale = reportRoasScale(activeRows);
+  const currencyRateMissing = activeCurrencyGroups.some(
+    (group) => group.exchangeRateMissing,
+  );
   const metaSummary = metaStructureSummary(metaStructure, metaAssets);
   const metaSyncPeriod = metaSyncPeriodState(metaAssets);
   const requestedPeriodLabel =
@@ -2335,6 +2658,12 @@ export default async function ReportsPage({
     metaSyncPeriod.since === since &&
     metaSyncPeriod.until === until;
   const metaPeriodCoversReport = metaSyncCoversPeriod(metaAssets, since, until);
+  // Reporting-only breaker (API): sync paused until the Meta account is
+  // reconnected/validated. Conversions are not affected.
+  const metaReconnectAccounts = (metaAssets?.reportingAccounts ?? []).filter(
+    (account) =>
+      account.active && account.syncError?.startsWith("Reconecte a conta Meta"),
+  );
   const metaPeriodProvidesReport =
     activeView === "campaigns"
       ? metaPeriodCoversReport
@@ -2358,28 +2687,28 @@ export default async function ReportsPage({
   const syncCampaignHint = canSyncMetaReports
     ? "Use Sincronizar Meta para carregar campanhas reais."
     : workspacePermissionsUnavailable
-      ? "Nao foi possivel confirmar as permissoes agora."
-      : "A sincronizacao Meta depende de owner ou admin.";
+      ? "Não foi possível confirmar as permissões agora."
+      : "A sincronização Meta depende de owner ou admin.";
   const syncAdSetHint = canSyncMetaReports
     ? "Use Sincronizar Meta para carregar conjuntos reais."
     : workspacePermissionsUnavailable
-      ? "Nao foi possivel confirmar as permissoes agora."
-      : "A sincronizacao Meta depende de owner ou admin.";
+      ? "Não foi possível confirmar as permissões agora."
+      : "A sincronização Meta depende de owner ou admin.";
   const syncAdHint = canSyncMetaReports
-    ? "Use Sincronizar Meta para carregar anuncios reais."
+    ? "Use Sincronizar Meta para carregar anúncios reais."
     : workspacePermissionsUnavailable
-      ? "Nao foi possivel confirmar as permissoes agora."
-      : "A sincronizacao Meta depende de owner ou admin.";
+      ? "Não foi possível confirmar as permissões agora."
+      : "A sincronização Meta depende de owner ou admin.";
   const syncStructureHint = canSyncMetaReports
-    ? "Use o botao Sincronizar Meta para enfileirar a leitura."
+    ? "Use o botão Sincronizar Meta para enfileirar a leitura."
     : workspacePermissionsUnavailable
-      ? "Nao foi possivel confirmar as permissoes agora."
+      ? "Não foi possível confirmar as permissões agora."
       : "A leitura da estrutura Meta depende de owner ou admin.";
   const emptyStructureTitle = rawMetaStructureRows.length
     ? "Nenhuma estrutura encontrada"
     : "Nenhuma estrutura Meta sincronizada";
   const emptyStructureHint = rawMetaStructureRows.length
-    ? "Ajuste os filtros da estrutura tecnica para ver outros itens sincronizados."
+    ? "Ajuste os filtros da estrutura técnica para ver outros itens sincronizados."
     : syncStructureHint;
   const clearStructureParams = applyReportUiParams(
     new URLSearchParams(reportQuery(reportFilters, true)),
@@ -2390,17 +2719,17 @@ export default async function ReportsPage({
   const clearStructureHref = `/reports?${clearStructureParams.toString()}`;
   const diagnosticHref = clearStructureHref;
   const noReviewPermission = workspacePermissionsUnavailable
-    ? "Permissoes indisponiveis"
-    : "Sem permissao para revisar";
+    ? "Permissões indisponíveis"
+    : "Sem permissão para revisar";
   const reportTitle = (
     showTable
       ? {
-          ads: "Performance por anuncio",
+          ads: "Performance por anúncio",
           adsets: "Performance por conjunto",
           campaigns: "Performance por campanha",
         }
       : {
-          ads: "Insights por anuncio",
+          ads: "Insights por anúncio",
           adsets: "Insights por conjunto",
           campaigns: "Insights por campanha",
         }
@@ -2450,44 +2779,45 @@ export default async function ReportsPage({
 
     return column ? [column.count, column.cost] : [];
   });
-  const activeMetricLabel = {
-    funnel: "Funil",
-    overview: "Visao geral",
-    revenue: "Receita",
-    traffic: "Trafego",
-  }[activeMetricGroup];
   const metaPeriodWarning: ReportNotice | null =
     metaSyncPeriod.kind === "none" || metaPeriodProvidesReport
       ? null
       : metaSyncPeriod.kind === "single"
         ? {
             tone: "warn",
-            title: "Periodo Meta diferente do relatorio",
-            message: `O relatorio esta em ${requestedPeriodLabel}, mas o investimento salvo veio de ${periodLabel(metaSyncPeriod.since, metaSyncPeriod.until)}. Sincronize a Meta para alinhar os valores.`,
+            title: "Período Meta diferente do relatório",
+            message: `O relatório está em ${requestedPeriodLabel}, mas o investimento salvo veio de ${periodLabel(metaSyncPeriod.since, metaSyncPeriod.until)}. Sincronize a Meta para alinhar os valores.`,
           }
         : metaSyncPeriod.kind === "mixed"
           ? {
               tone: "warn",
-              title: "Contas Meta com periodos diferentes",
+              title: "Contas Meta com períodos diferentes",
               message:
-                "Sincronize a Meta neste periodo para alinhar todas as contas antes de comparar os totais.",
+                "Sincronize a Meta neste período para alinhar todas as contas antes de comparar os totais.",
             }
           : {
               tone: "warn",
-              title: "Periodo da ultima sincronizacao ainda nao registrado",
+              title: "Período da última sincronização ainda não registrado",
               message: `Sincronize a Meta para confirmar o investimento de ${requestedPeriodLabel}.`,
             };
 
   return (
     <section className="page-stack page-wide reports-page">
-      <header className="page-header reports-page-header">
-        <span className="eyebrow">Relatorios</span>
-        <h1>{reportTitle}</h1>
-        <p>
-          Metricas Meta Ads combinadas com leads reais e eventos de conversao.
-        </p>
+      <PageBar
+        className="reports-page-bar"
+        help={
+          <>
+            {reportTitle}: métricas Meta Ads combinadas com leads reais e
+            eventos de conversão. A primeira linha da tabela é o total do
+            filtro; a barra do ROAS compara cada linha com o maior ROAS da
+            tabela.
+          </>
+        }
+        helpLabel="Sobre os relatórios"
+        title="Relatórios"
+      >
         <nav
-          aria-label="Modo do relatorio"
+          aria-label="Modo do relatório"
           className="report-view-tabs report-mode-tabs"
         >
           {(
@@ -2506,209 +2836,95 @@ export default async function ReportsPage({
             </Link>
           ))}
         </nav>
-      </header>
+        <span className="tag report-scope-count">
+          {pagination?.totalItems ?? activeRows.length} {activeCopy.plural}
+        </span>
+      </PageBar>
 
       <section
-        className="surface-panel report-control-center"
-        aria-label="Controles do relatorio"
+        className="surface-panel report-control-center report-strip"
+        aria-label="Controles do relatório"
       >
-        <div className="report-command-body">
-          <form className="report-period-form" action="/reports">
-            <input type="hidden" name="view" value={activeView} />
-            <input type="hidden" name="metrics" value={activeMetricGroup} />
-            <input type="hidden" name="pageSize" value={pageSize} />
-            <input type="hidden" name="businessId" value={businessId ?? ""} />
-            <input type="hidden" name="adAccountId" value={adAccountId ?? ""} />
-            <input type="hidden" name="campaignId" value={campaignId ?? ""} />
-            <input type="hidden" name="adSetId" value={adSetId ?? ""} />
-            <input type="hidden" name="adId" value={adId ?? ""} />
-            <input type="hidden" name="nameScope" value={nameScope ?? ""} />
-            <input
-              type="hidden"
-              name="nameContains"
-              value={nameContains ?? ""}
-            />
-            <input type="hidden" name="status" value={status ?? ""} />
-            <input type="hidden" name="delivery" value={delivery} />
-            <input type="hidden" name="selectedIds" value={selectedIds ?? ""} />
-            <input
-              type="hidden"
-              name="whatsappClassification"
-              value={whatsappClassification ?? ""}
-            />
-            <input
-              type="hidden"
-              name="compareSince"
-              value={compareSince ?? ""}
-            />
-            <input
-              type="hidden"
-              name="compareUntil"
-              value={compareUntil ?? ""}
-            />
-            <ReportSortHiddenInputs sort={sort} />
-            <ReportModeHiddenInputs
-              mode={activeMode}
-              objective={insightObjective}
-            />
-            <div className="report-period-context">
-              <CalendarRange aria-hidden="true" size={17} />
-              <span>
-                <strong>Periodo de analise</strong>
-                <small>{requestedPeriodLabel}</small>
-              </span>
-            </div>
-            <label className="filter-field">
-              <span>Inicio</span>
-              <input type="date" name="since" defaultValue={since} />
-            </label>
-            <label className="filter-field">
-              <span>Fim</span>
-              <input type="date" name="until" defaultValue={until} />
-            </label>
-            <button className="button" type="submit">
-              Aplicar periodo
-            </button>
-          </form>
-
-          <div className="report-command-meta">
-            <div className="report-context-tags">
-              {metaSyncPeriod.kind === "single" ? (
-                <span className="tag">
-                  Meta:{" "}
-                  {periodLabel(metaSyncPeriod.since, metaSyncPeriod.until)}
-                </span>
-              ) : null}
-              {reportState === "error" ? (
-                <span className="tag">API indisponivel</span>
-              ) : null}
-            </div>
-            <div className="report-command-actions">
-              {/* Plain <a>: the target is a route handler (a CSV download),
-                  so a Next <Link> would prefetch it as a page and 404. */}
-              <a
-                className="button ghost"
-                href={reportExportHref(reportFilters, activeView)}
-              >
-                <Download aria-hidden="true" size={16} />
-                Exportar CSV
-              </a>
-              {canSyncMetaReports ? (
-                <form action={syncMetaReports}>
-                  <input type="hidden" name="view" value={activeView} />
-                  <input
-                    type="hidden"
-                    name="metrics"
-                    value={activeMetricGroup}
-                  />
-                  <input type="hidden" name="pageSize" value={pageSize} />
-                  <input type="hidden" name="since" value={since ?? ""} />
-                  <input type="hidden" name="until" value={until ?? ""} />
-                  <input
-                    type="hidden"
-                    name="compareSince"
-                    value={compareSince ?? ""}
-                  />
-                  <input
-                    type="hidden"
-                    name="compareUntil"
-                    value={compareUntil ?? ""}
-                  />
-                  <input
-                    type="hidden"
-                    name="businessId"
-                    value={businessId ?? ""}
-                  />
-                  <input
-                    type="hidden"
-                    name="adAccountId"
-                    value={adAccountId ?? ""}
-                  />
-                  <input
-                    type="hidden"
-                    name="campaignId"
-                    value={campaignId ?? ""}
-                  />
-                  <input type="hidden" name="adSetId" value={adSetId ?? ""} />
-                  <input type="hidden" name="adId" value={adId ?? ""} />
-                  <input
-                    type="hidden"
-                    name="nameScope"
-                    value={nameScope ?? ""}
-                  />
-                  <input
-                    type="hidden"
-                    name="nameContains"
-                    value={nameContains ?? ""}
-                  />
-                  <input type="hidden" name="status" value={status ?? ""} />
-                  <input type="hidden" name="delivery" value={delivery} />
-                  <input
-                    type="hidden"
-                    name="selectedIds"
-                    value={selectedIds ?? ""}
-                  />
-                  <input
-                    type="hidden"
-                    name="whatsappClassification"
-                    value={whatsappClassification ?? ""}
-                  />
-                  <ReportSortHiddenInputs sort={sort} />
-                  <ReportModeHiddenInputs
-                    mode={activeMode}
-                    objective={insightObjective}
-                  />
-                  <SubmitButton
-                    className="button ghost"
-                    pendingLabel="Sincronizando..."
-                    statusText="Enfileirando leitura dos dados Meta."
+        <ReportFiltersProvider applied={appliedFilterValues}>
+          <div className="report-strip-row">
+            <div
+              className="report-strip-group report-strip-scope"
+              role="group"
+              aria-label="Escopo"
+            >
+              <nav className="report-view-tabs" aria-label="Nível do relatório">
+                {(
+                  [
+                    ["campaigns", "Campanhas"],
+                    ["adsets", "Conjuntos"],
+                    ["ads", "Anúncios"],
+                  ] as const
+                ).map(([view, label]) => (
+                  <Link
+                    aria-current={activeView === view ? "page" : undefined}
+                    className={activeView === view ? "active" : ""}
+                    href={reportViewHref(view, {
+                      ...reportFilters,
+                      selectedIds:
+                        view === activeView
+                          ? reportFilters.selectedIds
+                          : undefined,
+                    })}
+                    key={view}
                   >
-                    <RefreshCcw aria-hidden="true" size={16} />
-                    Sincronizar Meta
-                  </SubmitButton>
-                </form>
-              ) : (
-                <span className="tag">
-                  {workspacePermissionsUnavailable
-                    ? "Permissoes indisponiveis"
-                    : "Sem permissao para sincronizar Meta"}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="report-analysis-controls">
-          <div className="report-analysis-switcher">
-            <nav className="report-view-tabs" aria-label="Nivel do relatorio">
-              {(
-                [
-                  ["campaigns", "Campanhas"],
-                  ["adsets", "Conjuntos"],
-                  ["ads", "Anuncios"],
-                ] as const
-              ).map(([view, label]) => (
-                <Link
-                  aria-current={activeView === view ? "page" : undefined}
-                  className={activeView === view ? "active" : ""}
-                  href={reportViewHref(view, {
-                    ...reportFilters,
-                    selectedIds:
-                      view === activeView
-                        ? reportFilters.selectedIds
-                        : undefined,
-                  })}
-                  key={view}
+                    {label}
+                  </Link>
+                ))}
+              </nav>
+              {showTable ? (
+                <nav
+                  className="report-metric-tabs"
+                  aria-label="Grupo de métricas"
                 >
-                  {label}
-                </Link>
-              ))}
-            </nav>
-            <div className="report-analysis-meta">
-              <span className="tag">
-                {pagination?.totalItems ?? activeRows.length}{" "}
-                {activeCopy.plural}
-              </span>
+                  {(
+                    [
+                      ["overview", "Visão geral"],
+                      ["traffic", "Tráfego"],
+                      ["funnel", "Funil"],
+                      ["revenue", "Receita"],
+                    ] as const
+                  ).map(([metricGroup, label]) => (
+                    <Link
+                      aria-current={
+                        activeMetricGroup === metricGroup ? "page" : undefined
+                      }
+                      className={
+                        activeMetricGroup === metricGroup ? "active" : ""
+                      }
+                      href={reportMetricGroupHref(
+                        metricGroup,
+                        activeView,
+                        reportFilters,
+                      )}
+                      key={metricGroup}
+                    >
+                      {label}
+                    </Link>
+                  ))}
+                </nav>
+              ) : null}
+            </div>
+
+            <div
+              className="report-strip-group report-strip-period"
+              role="group"
+              aria-label="Período"
+            >
+              <ReportPeriodFilter periodLabel={requestedPeriodLabel} />
+            </div>
+
+            <MetaReportFilters
+              accountCurrencies={accountCurrencies}
+              assets={metaAssets}
+              whatsappInstances={whatsappInstances}
+            />
+
+            <div className="report-strip-group report-strip-selection">
               <ReportSelectionToolbar
                 activeSelectedIds={activeSelectedIds}
                 filterActive={Boolean(selectedIds)}
@@ -2716,40 +2932,157 @@ export default async function ReportsPage({
                 workspaceId={currentWorkspaceId}
               />
             </div>
-          </div>
 
-          <MetaReportFilters
-            assets={metaAssets}
-            businessId={businessId}
-            adAccountId={adAccountId}
-            campaignId={campaignId}
-            adSetId={adSetId}
-            adId={adId}
-            metrics={activeMetricGroup}
-            nameScope={nameScope}
-            nameContains={nameContains}
-            delivery={delivery}
-            selectedIds={selectedIds}
-            status={status}
-            whatsappClassification={whatsappClassification}
-            since={since}
-            until={until}
-            compareSince={compareSince}
-            compareUntil={compareUntil}
-            view={activeView}
-            pageSize={pageSize}
-            sort={sort}
-            insightObjective={
-              activeMode === "insights" ? insightObjective : undefined
-            }
-          />
-        </div>
+            <div
+              className="report-strip-group report-strip-actions"
+              role="group"
+              aria-label="Ações"
+            >
+              <div className="report-command-actions">
+                {reportState === "error" ? (
+                  <span className="tag">API indisponível</span>
+                ) : null}
+                {/* Plain <a>: the target is a route handler (a CSV download),
+                    so a Next <Link> would prefetch it as a page and 404. */}
+                <a
+                  className="button ghost"
+                  href={reportExportHref(reportFilters, activeView)}
+                >
+                  <Download aria-hidden="true" size={16} />
+                  Exportar CSV
+                </a>
+                <div className="report-sync-action">
+                  {canSyncMetaReports ? (
+                    <form action={syncMetaReports}>
+                      <input type="hidden" name="view" value={activeView} />
+                      <input
+                        type="hidden"
+                        name="metrics"
+                        value={activeMetricGroup}
+                      />
+                      <input type="hidden" name="pageSize" value={pageSize} />
+                      <input type="hidden" name="since" value={since ?? ""} />
+                      <input type="hidden" name="until" value={until ?? ""} />
+                      <input
+                        type="hidden"
+                        name="compareSince"
+                        value={compareSince ?? ""}
+                      />
+                      <input
+                        type="hidden"
+                        name="compareUntil"
+                        value={compareUntil ?? ""}
+                      />
+                      <input
+                        type="hidden"
+                        name="businessId"
+                        value={businessId ?? ""}
+                      />
+                      <AdAccountHiddenInput value={adAccountId} />
+                      <input
+                        type="hidden"
+                        name="whatsappInstanceId"
+                        value={whatsappInstanceId ?? ""}
+                      />
+                      <input
+                        type="hidden"
+                        name="campaignId"
+                        value={campaignId ?? ""}
+                      />
+                      <input
+                        type="hidden"
+                        name="adSetId"
+                        value={adSetId ?? ""}
+                      />
+                      <input type="hidden" name="adId" value={adId ?? ""} />
+                      <input
+                        type="hidden"
+                        name="nameScope"
+                        value={nameScope ?? ""}
+                      />
+                      <input
+                        type="hidden"
+                        name="nameContains"
+                        value={nameContains ?? ""}
+                      />
+                      <input type="hidden" name="status" value={status ?? ""} />
+                      <input type="hidden" name="delivery" value={delivery} />
+                      <input
+                        type="hidden"
+                        name="selectedIds"
+                        value={selectedIds ?? ""}
+                      />
+                      <input
+                        type="hidden"
+                        name="whatsappClassification"
+                        value={whatsappClassification ?? ""}
+                      />
+                      <ReportSortHiddenInputs sort={sort} />
+                      <ReportModeHiddenInputs
+                        mode={activeMode}
+                        objective={insightObjective}
+                      />
+                      <SubmitButton
+                        className="button ghost"
+                        pendingLabel="Sincronizando..."
+                        statusText="Enfileirando leitura dos dados Meta."
+                      >
+                        <RefreshCcw aria-hidden="true" size={16} />
+                        Sincronizar Meta
+                      </SubmitButton>
+                    </form>
+                  ) : (
+                    <span className="tag">
+                      {workspacePermissionsUnavailable
+                        ? "Permissões indisponíveis"
+                        : "Sem permissão para sincronizar Meta"}
+                    </span>
+                  )}
+                  {metaSyncPeriod.kind === "single" ? (
+                    <small
+                      className="report-sync-hint"
+                      title={`Janela já sincronizada da Meta: ${periodLabel(metaSyncPeriod.since, metaSyncPeriod.until)}`}
+                    >
+                      Meta:{" "}
+                      {periodLabel(metaSyncPeriod.since, metaSyncPeriod.until)}
+                    </small>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          </div>
+        </ReportFiltersProvider>
       </section>
 
       {pageNotice ? (
         <div className={`feedback-banner ${pageNotice.tone}`} role="status">
           <strong>{pageNotice.title}</strong>
           <span>{pageNotice.message}</span>
+        </div>
+      ) : null}
+
+      {metaReconnectAccounts.length > 0 ? (
+        <div className="feedback-banner warn" role="status">
+          <strong>Reconecte a conta Meta</strong>
+          <span>
+            A sincronização de relatórios está pausada para{" "}
+            {metaReconnectAccounts.length === 1
+              ? metaReconnectAccounts[0].adAccountName
+              : `${metaReconnectAccounts.length} contas de anúncios`}
+            . Reconecte ou valide a conexão em Integrações; o envio de
+            conversões continua normalmente.
+          </span>
+        </div>
+      ) : null}
+
+      {hasWhatsappInstanceFilter ? (
+        <div className="feedback-banner warn" role="status">
+          <strong>Escopo do número WhatsApp</strong>
+          <span>
+            {metaMetricsAreCampaignExclusive
+              ? "Leads, conversas e métricas Meta correspondem ao número selecionado: a API confirmou campanha exclusiva."
+              : "Leads e conversas reais estão filtrados por este número. Investimento, impressões e demais métricas Meta continuam no escopo da campanha ou conta, não por número."}
+          </span>
         </div>
       ) : null}
 
@@ -2763,10 +3096,17 @@ export default async function ReportsPage({
         </div>
       ) : null}
 
+      {reportState !== "error" ? (
+        <MetaSyncCoverageNotice
+          action={canSyncMetaReports ? "Use Sincronizar Meta acima." : undefined}
+          coverage={loadedReport?.metaSyncCoverage}
+        />
+      ) : null}
+
       {hierarchySelection.length > 0 ? (
         <div className="report-scope-bar" aria-label="Hierarquia selecionada">
           <div>
-            <span className="micro-label">Selecao atual</span>
+            <span className="micro-label">Seleção atual</span>
             {hierarchySelection.map((item) => (
               <span className="report-scope-item" key={item.label}>
                 <small>{item.label}</small>
@@ -2777,7 +3117,7 @@ export default async function ReportsPage({
                         ? "Campanha oculta"
                         : item.label === "Conjunto"
                           ? "Conjunto oculto"
-                          : "Anuncio oculto"
+                          : "Anúncio oculto"
                     }
                   >
                     {item.value}
@@ -2787,7 +3127,7 @@ export default async function ReportsPage({
             ))}
           </div>
           <Link className="button ghost" href={clearHierarchyHref}>
-            Limpar selecao
+            Limpar seleção
           </Link>
         </div>
       ) : null}
@@ -2804,7 +3144,6 @@ export default async function ReportsPage({
           level={activeView}
           objective={insightObjective}
           objectiveLinks={insightObjectiveLinks}
-          periodLabel={requestedPeriodLabel}
           volume={insightReports.volume}
           volumeTableHref={reportInsightTableHref(
             activeView,
@@ -2814,77 +3153,19 @@ export default async function ReportsPage({
         />
       ) : null}
 
-      {showTable ? (
-        <section
-          className="report-results-overview"
-          aria-label="Resumo dos resultados filtrados"
-        >
-          <div className="report-results-heading">
-            <div className="report-results-title">
-              <BarChart3 aria-hidden="true" size={20} />
-              <div>
-                <span className="eyebrow">Resultados</span>
-                <h2>{activeMetricLabel}</h2>
-              </div>
-            </div>
-            <nav className="report-metric-tabs" aria-label="Grupo de metricas">
-              {(
-                [
-                  ["overview", "Visao geral"],
-                  ["traffic", "Trafego"],
-                  ["funnel", "Funil"],
-                  ["revenue", "Receita"],
-                ] as const
-              ).map(([metricGroup, label]) => (
-                <Link
-                  aria-current={
-                    activeMetricGroup === metricGroup ? "page" : undefined
-                  }
-                  className={activeMetricGroup === metricGroup ? "active" : ""}
-                  href={reportMetricGroupHref(
-                    metricGroup,
-                    activeView,
-                    reportFilters,
-                  )}
-                  key={metricGroup}
-                >
-                  {label}
-                </Link>
-              ))}
-            </nav>
-          </div>
-
-          <div className="report-summary-strip">
-            {summaryMetrics.map((metric) => (
-              <article key={metric.label}>
-                <span>{metric.label}</span>
-                <strong>{metric.value}</strong>
-                <small>{metric.detail}</small>
-              </article>
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      {comparisonReports && comparisonTotals ? (
-        <details className="surface-panel report-comparison-panel">
-          <summary>
-            <span>
-              <span className="eyebrow">Comparacao entre periodos</span>
-              <strong>
-                Periodo atual vs. {comparisonReports.report.rangeLabel}
-              </strong>
-            </span>
-            <span className="tag">Abrir comparacao</span>
-          </summary>
-          <div className="metric-grid compact report-comparison-grid">
-            <ReportComparisonMetrics
-              current={currentTotals}
-              metricGroup={activeMetricGroup}
-              previous={comparisonTotals}
-            />
-          </div>
-        </details>
+      {showTable && mixedCurrency ? (
+        <p className="report-inline-note" role="note">
+          <strong>Por moeda:</strong> as contas de anúncio usam moedas
+          diferentes, então a tabela tem uma linha de total por moeda e os
+          valores nunca são somados.
+          {currencyRateMissing
+            ? " Alguma venda ficou sem cotação PTAX: veja Totais por moeda abaixo da tabela."
+            : null}
+        </p>
+      ) : showTable && activeRateGap.exchangeRateMissing ? (
+        <ExchangeRateMissingNote
+          unconvertedRevenue={activeRateGap.unconvertedRevenue}
+        />
       ) : null}
 
       {activeRows.length > 0 ? (
@@ -2917,9 +3198,19 @@ export default async function ReportsPage({
                   metricGroup={activeMetricGroup}
                   sortColumn={sortColumn}
                 />
-                <th className="performance-review-column">Revisao WhatsApp</th>
+                <th className="performance-review-column">Revisão WhatsApp</th>
               </tr>
             </thead>
+            <PerformanceTotalRows
+              currency={activeCurrency}
+              currencyGroups={activeCurrencyGroups}
+              rateGap={activeRateGap}
+              copy={campaignSummaryCopy}
+              metricGroup={activeMetricGroup}
+              pagination={pagination}
+              rows={rows}
+              totals={campaignReports?.report.totals}
+            />
             <tbody>
               {rows.length > 0 ? (
                 rows.map((row) => (
@@ -2957,6 +3248,7 @@ export default async function ReportsPage({
                         </strong>
                       </div>
                       <MetaEntityControls
+                        currency={rowCurrency(row, activeCurrency)}
                         action={updateMetaEntity}
                         budget={row.budget}
                         canManage={canSyncMetaReports}
@@ -2968,8 +3260,10 @@ export default async function ReportsPage({
                       />
                     </td>
                     <PerformanceMetricsCells
+                      currency={activeCurrency}
                       funnelSteps={currentTotals.funnelSteps}
                       metricGroup={activeMetricGroup}
+                      roasScale={roasScale}
                       row={row}
                       realConversationsHref={leadsHref({
                         campaignId: row.id,
@@ -2984,7 +3278,7 @@ export default async function ReportsPage({
                     />
                     <td
                       className="performance-review-cell"
-                      data-label="Revisao WhatsApp"
+                      data-label="Revisão WhatsApp"
                     >
                       {canSyncMetaReports ? (
                         <WhatsappReviewActions
@@ -3004,7 +3298,7 @@ export default async function ReportsPage({
                   <td className="performance-name-cell" data-label="Campanha">
                     <strong>
                       {reportState === "error"
-                        ? "Nao foi possivel carregar campanhas"
+                        ? "Não foi possível carregar campanhas"
                         : "Nenhuma campanha sincronizada"}
                     </strong>
                     <span>
@@ -3014,25 +3308,19 @@ export default async function ReportsPage({
                     </span>
                   </td>
                   <EmptyPerformanceCells
+                    currency={activeCurrency}
                     funnelSteps={currentTotals.funnelSteps}
                     metricGroup={activeMetricGroup}
                   />
                   <td
                     className="performance-review-cell"
-                    data-label="Revisao WhatsApp"
+                    data-label="Revisão WhatsApp"
                   >
                     -
                   </td>
                 </tr>
               )}
             </tbody>
-            <PerformanceSummaryFooter
-              copy={campaignSummaryCopy}
-              metricGroup={activeMetricGroup}
-              pagination={pagination}
-              rows={rows}
-              totals={campaignReports?.report.totals}
-            />
           </table>
         </div>
       ) : null}
@@ -3063,9 +3351,19 @@ export default async function ReportsPage({
                   metricGroup={activeMetricGroup}
                   sortColumn={sortColumn}
                 />
-                <th className="performance-review-column">Revisao WhatsApp</th>
+                <th className="performance-review-column">Revisão WhatsApp</th>
               </tr>
             </thead>
+            <PerformanceTotalRows
+              currency={activeCurrency}
+              currencyGroups={activeCurrencyGroups}
+              rateGap={activeRateGap}
+              copy={adSetSummaryCopy}
+              metricGroup={activeMetricGroup}
+              pagination={pagination}
+              rows={adSetRows}
+              totals={adSetReports?.report.totals}
+            />
             <tbody>
               {adSetRows.length > 0 ? (
                 adSetRows.map((row) => (
@@ -3106,6 +3404,7 @@ export default async function ReportsPage({
                         </PresentationMask>
                       </span>
                       <MetaEntityControls
+                        currency={rowCurrency(row, activeCurrency)}
                         action={updateMetaEntity}
                         budget={row.budget}
                         canManage={canSyncMetaReports}
@@ -3117,8 +3416,10 @@ export default async function ReportsPage({
                       />
                     </td>
                     <PerformanceMetricsCells
+                      currency={activeCurrency}
                       funnelSteps={currentTotals.funnelSteps}
                       metricGroup={activeMetricGroup}
+                      roasScale={roasScale}
                       row={row}
                       realConversationsHref={leadsHref({
                         campaignId: row.campaignId,
@@ -3134,7 +3435,7 @@ export default async function ReportsPage({
                     />
                     <td
                       className="performance-review-cell"
-                      data-label="Revisao WhatsApp"
+                      data-label="Revisão WhatsApp"
                     >
                       {canSyncMetaReports ? (
                         <WhatsappReviewActions
@@ -3154,7 +3455,7 @@ export default async function ReportsPage({
                   <td className="performance-name-cell" data-label="Conjunto">
                     <strong>
                       {adSetReports?.state === "error"
-                        ? "Nao foi possivel carregar conjuntos"
+                        ? "Não foi possível carregar conjuntos"
                         : "Nenhum conjunto sincronizado"}
                     </strong>
                     <span>
@@ -3164,25 +3465,19 @@ export default async function ReportsPage({
                     </span>
                   </td>
                   <EmptyPerformanceCells
+                    currency={activeCurrency}
                     funnelSteps={currentTotals.funnelSteps}
                     metricGroup={activeMetricGroup}
                   />
                   <td
                     className="performance-review-cell"
-                    data-label="Revisao WhatsApp"
+                    data-label="Revisão WhatsApp"
                   >
                     -
                   </td>
                 </tr>
               )}
             </tbody>
-            <PerformanceSummaryFooter
-              copy={adSetSummaryCopy}
-              metricGroup={activeMetricGroup}
-              pagination={pagination}
-              rows={adSetRows}
-              totals={adSetReports?.report.totals}
-            />
           </table>
         </div>
       ) : null}
@@ -3200,12 +3495,12 @@ export default async function ReportsPage({
                     <ReportPageSelectionCheckbox
                       activeSelectedIds={activeSelectedIds}
                       entityIds={adRows.map((row) => row.id)}
-                      entityLabel="anuncios"
+                      entityLabel="anúncios"
                       filterActive={Boolean(selectedIds)}
                       level="ad"
                       workspaceId={currentWorkspaceId}
                     />
-                    Anuncio
+                    Anúncio
                   </span>
                 </th>
                 <PerformanceMetricHeaders
@@ -3213,9 +3508,19 @@ export default async function ReportsPage({
                   metricGroup={activeMetricGroup}
                   sortColumn={sortColumn}
                 />
-                <th className="performance-review-column">Revisao WhatsApp</th>
+                <th className="performance-review-column">Revisão WhatsApp</th>
               </tr>
             </thead>
+            <PerformanceTotalRows
+              currency={activeCurrency}
+              currencyGroups={activeCurrencyGroups}
+              rateGap={activeRateGap}
+              copy={adSummaryCopy}
+              metricGroup={activeMetricGroup}
+              pagination={pagination}
+              rows={adRows}
+              totals={adReports?.report.totals}
+            />
             <tbody>
               {adRows.length > 0 ? (
                 adRows.map((row) => (
@@ -3223,7 +3528,7 @@ export default async function ReportsPage({
                     className={adId === row.id ? "is-selected" : undefined}
                     key={row.id}
                   >
-                    <td className="performance-name-cell" data-label="Anuncio">
+                    <td className="performance-name-cell" data-label="Anúncio">
                       <div className="report-ad-entity">
                         <ReportSelectionCheckbox
                           activeSelectedIds={activeSelectedIds}
@@ -3234,9 +3539,11 @@ export default async function ReportsPage({
                           workspaceId={currentWorkspaceId}
                         />
                         <ReportAdPreview
+                          adId={row.id}
                           adName={row.name}
                           previewUrl={row.previewUrl}
                           thumbnailUrl={row.thumbnailUrl}
+                          thumbnailVersion={row.thumbnailVersion}
                         />
                         <div className="report-entity-copy">
                           <strong>
@@ -3250,7 +3557,7 @@ export default async function ReportsPage({
                                 selectedIds: undefined,
                               })}
                             >
-                              <PresentationMask placeholder="Anuncio oculto">
+                              <PresentationMask placeholder="Anúncio oculto">
                                 {row.name}
                               </PresentationMask>
                             </Link>
@@ -3263,6 +3570,7 @@ export default async function ReportsPage({
                         </div>
                       </div>
                       <MetaEntityControls
+                        currency={rowCurrency(row, activeCurrency)}
                         action={updateMetaEntity}
                         canManage={canSyncMetaReports}
                         configuredStatus={row.configuredStatus}
@@ -3273,8 +3581,10 @@ export default async function ReportsPage({
                       />
                     </td>
                     <PerformanceMetricsCells
+                      currency={activeCurrency}
                       funnelSteps={currentTotals.funnelSteps}
                       metricGroup={activeMetricGroup}
+                      roasScale={roasScale}
                       row={row}
                       realConversationsHref={leadsHref({
                         campaignId: row.campaignId,
@@ -3291,7 +3601,7 @@ export default async function ReportsPage({
                     />
                     <td
                       className="performance-review-cell"
-                      data-label="Revisao WhatsApp"
+                      data-label="Revisão WhatsApp"
                     >
                       {canSyncMetaReports ? (
                         <WhatsappReviewActions
@@ -3308,38 +3618,32 @@ export default async function ReportsPage({
                 ))
               ) : (
                 <tr>
-                  <td className="performance-name-cell" data-label="Anuncio">
+                  <td className="performance-name-cell" data-label="Anúncio">
                     <strong>
                       {adReports?.state === "error"
-                        ? "Nao foi possivel carregar anuncios"
-                        : "Nenhum anuncio sincronizado"}
+                        ? "Não foi possível carregar anúncios"
+                        : "Nenhum anúncio sincronizado"}
                     </strong>
                     <span>
                       {adReports?.state === "error"
-                        ? "Confira a API antes de analisar anuncios."
+                        ? "Confira a API antes de analisar anúncios."
                         : syncAdHint}
                     </span>
                   </td>
                   <EmptyPerformanceCells
+                    currency={activeCurrency}
                     funnelSteps={currentTotals.funnelSteps}
                     metricGroup={activeMetricGroup}
                   />
                   <td
                     className="performance-review-cell"
-                    data-label="Revisao WhatsApp"
+                    data-label="Revisão WhatsApp"
                   >
                     -
                   </td>
                 </tr>
               )}
             </tbody>
-            <PerformanceSummaryFooter
-              copy={adSummaryCopy}
-              metricGroup={activeMetricGroup}
-              pagination={pagination}
-              rows={adRows}
-              totals={adReports?.report.totals}
-            />
           </table>
         </div>
       ) : null}
@@ -3353,20 +3657,56 @@ export default async function ReportsPage({
         />
       ) : null}
 
+      {showTable && mixedCurrency ? (
+        <details className="surface-panel report-below-panel report-currency-panel">
+          <summary>
+            <strong>Totais por moeda</strong>
+            <span className="tag">{activeCurrencyGroups.length} moedas</span>
+          </summary>
+          <CurrencyKpiGroups
+            groups={activeCurrencyGroups.map(currencyKpiGroup)}
+          />
+        </details>
+      ) : null}
+
+      {comparisonReports && comparisonTotals ? (
+        <details className="surface-panel report-comparison-panel report-below-panel">
+          <summary>
+            <span>
+              <strong>Comparação entre períodos</strong>
+              <small>
+                Período atual vs. {comparisonReports.report.rangeLabel}
+              </small>
+            </span>
+            <span className="tag">Abrir comparação</span>
+          </summary>
+          <div className="metric-grid compact report-comparison-grid">
+            <ReportComparisonMetrics
+              currency={activeCurrency}
+              current={currentTotals}
+              metricGroup={activeMetricGroup}
+              mixedCurrency={
+                mixedCurrency ||
+                mixedCurrencyGroups(comparisonReports.report).length > 0
+              }
+              previous={comparisonTotals}
+            />
+          </div>
+        </details>
+      ) : null}
+
       {shouldLoadMetaStructure ? (
         <details className="surface-panel meta-diagnostic-panel" open>
           <summary className="meta-diagnostic-summary">
             <span className="meta-diagnostic-copy">
-              <span className="eyebrow">Diagnostico da sincronizacao Meta</span>
-              <strong>Estrutura tecnica recolhida</strong>
+              <strong>Diagnóstico da sincronização Meta</strong>
               <span>
-                A hierarquia bruta da Meta fica aqui para conferencia tecnica.
-                Os relatorios principais acima continuam sendo a fonte de
-                analise.
+                Estrutura técnica recolhida: a hierarquia bruta da Meta, para
+                conferência. A tabela acima continua sendo a fonte de análise.
               </span>
             </span>
             <span className="button ghost meta-diagnostic-action">
-              Ver estrutura tecnica
+              Ver estrutura técnica
             </span>
           </summary>
 
@@ -3399,8 +3739,8 @@ export default async function ReportsPage({
               <small>
                 {syncedCountLabel(
                   metaSummary.ads,
-                  "anuncio sincronizado",
-                  "anuncios sincronizados",
+                  "anúncio sincronizado",
+                  "anúncios sincronizados",
                 )}
               </small>
             </span>
@@ -3416,13 +3756,13 @@ export default async function ReportsPage({
             </span>
             <span>
               <strong>{syncDateLabel(metaSummary.lastSyncedAt)}</strong>
-              <small>ultima sincronizacao</small>
+              <small>última sincronização</small>
             </span>
           </div>
 
           <form
             className="filter-bar meta-structure-filters"
-            aria-label="Filtros da estrutura tecnica Meta"
+            aria-label="Filtros da estrutura técnica Meta"
             action="/reports"
           >
             <input type="hidden" name="since" value={since ?? ""} />
@@ -3442,7 +3782,7 @@ export default async function ReportsPage({
               value={compareUntil ?? ""}
             />
             <input type="hidden" name="businessId" value={businessId ?? ""} />
-            <input type="hidden" name="adAccountId" value={adAccountId ?? ""} />
+            <AdAccountHiddenInput value={adAccountId} />
             <input type="hidden" name="campaignId" value={campaignId ?? ""} />
             <input type="hidden" name="adSetId" value={adSetId ?? ""} />
             <input type="hidden" name="adId" value={adId ?? ""} />
@@ -3466,12 +3806,12 @@ export default async function ReportsPage({
             <select
               className="filter-control"
               name="structureNameScope"
-              aria-label="Tipo de filtro da estrutura tecnica"
+              aria-label="Tipo de filtro da estrutura técnica"
               defaultValue={structureFilters.nameScope}
             >
-              <option value="campaign">Campanha contem</option>
-              <option value="adset">Conjunto contem</option>
-              <option value="ad">Anuncio contem</option>
+              <option value="campaign">Campanha contém</option>
+              <option value="adset">Conjunto contém</option>
+              <option value="ad">Anúncio contém</option>
             </select>
             <input
               className="filter-control"
@@ -3483,7 +3823,7 @@ export default async function ReportsPage({
             <select
               className="filter-control"
               name="structureStatus"
-              aria-label="Filtrar status da estrutura tecnica"
+              aria-label="Filtrar status da estrutura técnica"
               defaultValue={structureFilters.status}
             >
               <option value="all">Todos os status</option>
@@ -3506,7 +3846,7 @@ export default async function ReportsPage({
                 <tr>
                   <th>Campanha</th>
                   <th>Conjunto</th>
-                  <th>Anuncio</th>
+                  <th>Anúncio</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -3536,13 +3876,13 @@ export default async function ReportsPage({
                       </td>
                       <td>
                         <strong>
-                          <PresentationMask placeholder="Anuncio oculto">
+                          <PresentationMask placeholder="Anúncio oculto">
                             {row.adName}
                           </PresentationMask>
                         </strong>
                         <span>
                           <PresentationMask placeholder="ID oculto">
-                            {row.adId ?? "sem anuncio"}
+                            {row.adId ?? "sem anúncio"}
                           </PresentationMask>
                         </span>
                       </td>
@@ -3564,7 +3904,7 @@ export default async function ReportsPage({
                       <span>{emptyStructureHint}</span>
                     </td>
                     <td>sem conjunto</td>
-                    <td>sem anuncio</td>
+                    <td>sem anúncio</td>
                     <td>
                       <span className="event-chip warn">aguardando sync</span>
                     </td>
@@ -3577,15 +3917,17 @@ export default async function ReportsPage({
       ) : (
         <section className="surface-panel meta-diagnostic-collapsed">
           <div className="meta-diagnostic-copy">
-            <span className="eyebrow">Diagnostico da sincronizacao Meta</span>
-            <strong>Estrutura tecnica sob demanda</strong>
-            <span>
-              Carregue a hierarquia bruta somente quando precisar auditar a
-              sincronizacao. Ela nao bloqueia mais a abertura dos relatorios.
-            </span>
+            <strong>
+              Diagnóstico da sincronização Meta
+              <HelpTip label="Sobre o diagnóstico da sincronização Meta">
+                Estrutura técnica sob demanda: carregue a hierarquia bruta
+                somente quando precisar auditar a sincronização. Ela não
+                bloqueia a abertura dos relatórios.
+              </HelpTip>
+            </strong>
           </div>
           <Link className="button ghost" href={diagnosticHref}>
-            Carregar diagnostico
+            Carregar diagnóstico
           </Link>
         </section>
       )}

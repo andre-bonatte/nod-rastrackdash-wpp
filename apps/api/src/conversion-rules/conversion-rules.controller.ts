@@ -23,10 +23,13 @@ import {
   providerConversionRuleCreateInputSchema,
   providerConversionRuleExecutionAuditQuerySchema,
   providerConversionRuleIdempotentCreateInputSchema,
+  providerConversionRuleBulkRemoveInputSchema,
   providerConversionRuleUnifyInputSchema,
   providerConversionRuleUpdateInputSchema,
   providerRuleCreateRequestKeySchema,
   structuredCatalogTestMessageInputSchema,
+  RULE_CURRENCY_INVALID_MESSAGE,
+  hasRuleCurrencyIssue,
 } from "@wpptrack/shared";
 import { AuthToken } from "../auth/auth-user.decorator";
 import { AuthService } from "../auth/auth.service";
@@ -102,7 +105,11 @@ export class ConversionRulesController {
     ).safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException(parsed.error.flatten());
+      throw new BadRequestException(
+        hasRuleCurrencyIssue(parsed.error)
+          ? RULE_CURRENCY_INVALID_MESSAGE
+          : parsed.error.flatten(),
+      );
     }
 
     if (requestKey !== undefined) {
@@ -174,10 +181,39 @@ export class ConversionRulesController {
     const parsed = providerConversionRuleUnifyInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException(parsed.error.flatten());
+      throw new BadRequestException(
+        hasRuleCurrencyIssue(parsed.error)
+          ? RULE_CURRENCY_INVALID_MESSAGE
+          : parsed.error.flatten(),
+      );
     }
 
     return this.providerConversionRulesService.unifyRules(
+      context.workspaceId,
+      parsed.data,
+      context.userId,
+    );
+  }
+
+  /**
+   * Porte do #161: excluir várias regras da lista; resultado por regra
+   * (sucesso parcial). Escrita: com a licença bloqueada, o guard global
+   * responde 423 antes de chegar aqui.
+   */
+  @Post("providers/bulk-delete")
+  @HttpCode(200)
+  async removeProviderRules(
+    @AuthToken() refreshToken: string,
+    @Body() body: unknown,
+  ) {
+    const context = await this.requireIntegrationManager(refreshToken);
+    const parsed = providerConversionRuleBulkRemoveInputSchema.safeParse(body);
+
+    if (!parsed.success) {
+      throw new BadRequestException(parsed.error.flatten());
+    }
+
+    return this.providerConversionRulesService.removeRules(
       context.workspaceId,
       parsed.data,
       context.userId,
@@ -192,7 +228,7 @@ export class ConversionRulesController {
         statusCode: 400,
         error: "Bad Request",
         code: "provider_rule_create_key_invalid",
-        message: "Chave de tentativa invalida",
+        message: "Chave de tentativa inválida",
       });
     }
   }
@@ -207,7 +243,11 @@ export class ConversionRulesController {
     const parsed = providerConversionRuleAdaptInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException(parsed.error.flatten());
+      throw new BadRequestException(
+        hasRuleCurrencyIssue(parsed.error)
+          ? RULE_CURRENCY_INVALID_MESSAGE
+          : parsed.error.flatten(),
+      );
     }
 
     return this.providerConversionRulesService.adaptLegacyMessageRule(
@@ -228,13 +268,45 @@ export class ConversionRulesController {
     const parsed = providerConversionRuleUpdateInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException(parsed.error.flatten());
+      throw new BadRequestException(
+        hasRuleCurrencyIssue(parsed.error)
+          ? RULE_CURRENCY_INVALID_MESSAGE
+          : parsed.error.flatten(),
+      );
     }
 
     return this.providerConversionRulesService.updateRule(
       context.workspaceId,
       providerRuleId,
       parsed.data,
+      context.userId,
+    );
+  }
+
+  /**
+   * "Ativar envio neste número" (regra para todos os números): promove o
+   * número coberto pela mesma ativação de Integrações. Edição do aluno: sem
+   * vaga nem cobrança; a licença bloqueada responde 423 antes daqui.
+   */
+  @Post("providers/:id/numbers/:channelId/activate")
+  @HttpCode(200)
+  async activateProviderRuleNumber(
+    @AuthToken() refreshToken: string,
+    @Param("id") providerRuleId: string,
+    @Param("channelId") channelId: string,
+  ) {
+    const context = await this.requireIntegrationManager(refreshToken);
+    if (
+      typeof channelId !== "string" ||
+      !channelId.trim() ||
+      channelId.length > 255
+    ) {
+      throw new BadRequestException("Número inválido");
+    }
+    return this.providerConversionRulesService.activateGlobalRuleNumber(
+      context.workspaceId,
+      providerRuleId,
+      channelId.trim(),
       context.userId,
     );
   }
@@ -264,7 +336,11 @@ export class ConversionRulesController {
     const parsed = structuredCatalogTestMessageInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException(parsed.error.flatten());
+      throw new BadRequestException(
+        hasRuleCurrencyIssue(parsed.error)
+          ? RULE_CURRENCY_INVALID_MESSAGE
+          : parsed.error.flatten(),
+      );
     }
 
     return this.conversionCatalogService.testMessage(
@@ -284,7 +360,11 @@ export class ConversionRulesController {
     const parsed = providerConversionRuleExecutionAuditQuerySchema.safeParse(query);
 
     if (!parsed.success) {
-      throw new BadRequestException(parsed.error.flatten());
+      throw new BadRequestException(
+        hasRuleCurrencyIssue(parsed.error)
+          ? RULE_CURRENCY_INVALID_MESSAGE
+          : parsed.error.flatten(),
+      );
     }
 
     return this.providerConversionRulesService.listRuleExecutions(
@@ -316,7 +396,7 @@ export class ConversionRulesController {
     const parsed = funnelConfigurationUpdateInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException("Payload inválido");
     }
 
     const authenticated = await this.authService.getSession(refreshToken);
@@ -338,7 +418,7 @@ export class ConversionRulesController {
     const parsed = conversionRuleCreateInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException(hasRuleCurrencyIssue(parsed.error) ? RULE_CURRENCY_INVALID_MESSAGE : "Payload inválido");
     }
 
     const authenticated = await this.authService.getSession(refreshToken);
@@ -364,7 +444,7 @@ export class ConversionRulesController {
     const parsed = conversionRuleUpdateInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException(hasRuleCurrencyIssue(parsed.error) ? RULE_CURRENCY_INVALID_MESSAGE : "Payload inválido");
     }
 
     const authenticated = await this.authService.getSession(refreshToken);
@@ -387,7 +467,7 @@ export class ConversionRulesController {
     const parsed = conversionTriggerEvaluationInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException("Payload inválido");
     }
 
     const workspaceId = await this.getCurrentWorkspaceId(refreshToken);

@@ -1,5 +1,7 @@
+import { conversionEventDisplayLabel } from "@wpptrack/shared";
 import type {
   ConversionAuditDeliveryStateDto,
+  ConversionAuditEventOptionDto,
   ConversionAuditOverviewDto,
   ConversionAuditSourceDto,
 } from "@wpptrack/shared";
@@ -7,24 +9,25 @@ import {
   AlertTriangle,
   Archive,
   Ban,
-  CalendarRange,
   CheckCircle2,
   Clock3,
-  Filter,
   History,
   MoonStar,
   ShieldAlert,
-  SlidersHorizontal,
   Trash2,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
+import { HelpTip } from "../../../components/help-tip";
+import { PageBar } from "../../../components/page-bar";
 import { PresentationMask } from "../../../components/presentation-mask";
 import { getCurrentWorkspace } from "../../../lib/current-workspace";
 import { formatDateTime } from "../../../lib/date-time";
 import { serverApiFetch } from "../../../lib/server-api";
 import { EventAuditDetails } from "./event-audit-details";
+import { EventFilters } from "./event-filters";
 import { RetryBlockedEvents } from "./retry-blocked-events";
+import { RetryRejectedEvents } from "./retry-rejected-events";
 
 type EventsSearchParams = Record<string, string | string[] | undefined>;
 
@@ -54,6 +57,8 @@ const emptySummary = {
   shadowObserved: 0,
   historical: 0,
   discarded: 0,
+  metaAuthRetryable: 0,
+  metaRejectedRetryable: 0,
 };
 
 function asStringParam(
@@ -111,6 +116,42 @@ function auditQuery(filters: AuditFilters, page = filters.page): string {
   return params.toString();
 }
 
+/**
+ * Qualquer evento configurado no workspace tem que aparecer no filtro. A lista
+ * vem da API (mesma fonte do funil, ja escopada por workspace). Sem ela, cai nos
+ * eventos realmente presentes na pagina — nunca numa lista fabricada.
+ */
+function eventFilterOptions(
+  report: ConversionAuditOverviewDto | null,
+  selectedEventName: string | undefined,
+): ConversionAuditEventOptionDto[] {
+  const labelsByEvent = new Map<string, string>();
+
+  for (const option of report?.availableEvents ?? []) {
+    labelsByEvent.set(option.eventName, option.label);
+  }
+
+  for (const event of report?.events ?? []) {
+    if (!labelsByEvent.has(event.eventName)) {
+      labelsByEvent.set(event.eventName, event.eventLabel);
+    }
+  }
+
+  // O evento selecionado nunca some do select, senao o filtro se auto-limpa ao
+  // trocar de periodo.
+  if (selectedEventName && !labelsByEvent.has(selectedEventName)) {
+    labelsByEvent.set(
+      selectedEventName,
+      conversionEventDisplayLabel(selectedEventName),
+    );
+  }
+
+  return Array.from(labelsByEvent, ([eventName, label]) => ({
+    eventName,
+    label,
+  }));
+}
+
 async function getAudit(filters: AuditFilters): Promise<AuditResult> {
   try {
     const report = await serverApiFetch<ConversionAuditOverviewDto>(
@@ -139,6 +180,24 @@ async function canRetryMetaEvents(): Promise<boolean> {
     }
 
     return workspace.role === "owner";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * "Reenviar recusados" (1.3.1): owner ou admin do workspace, ou o
+ * platform_owner em modo suporte (mesma regra da API).
+ */
+async function canRetryRejectedMetaEvents(): Promise<boolean> {
+  try {
+    const workspace = await getCurrentWorkspace();
+
+    if (workspace.accessMode === "platform_support") {
+      return workspace.platformRole === "platform_owner";
+    }
+
+    return workspace.role === "owner" || workspace.role === "admin";
   } catch {
     return false;
   }
@@ -191,12 +250,12 @@ function AuditLead({ event }: { event: AuditEvent }) {
             </Link>
           </PresentationMask>
         ) : (
-          "Lead nao vinculado"
+          "Lead não vinculado"
         )}
       </strong>
       <span>
         <PresentationMask placeholder="(00) 00000-0000">
-          {event.phoneDisplay ?? "Telefone indisponivel"}
+          {event.phoneDisplay ?? "Telefone indisponível"}
         </PresentationMask>
       </span>
     </div>
@@ -209,17 +268,17 @@ function AuditCampaign({ event }: { event: AuditEvent }) {
       <span className="micro-label">Campanha</span>
       <strong>
         <PresentationMask placeholder="Campanha oculta">
-          {event.campaignName ?? "Campanha nao resolvida"}
+          {event.campaignName ?? "Campanha não resolvida"}
         </PresentationMask>
       </strong>
       <span>
         <PresentationMask placeholder="Conjunto oculto">
-          {event.adSetName ?? "Conjunto nao resolvido"}
+          {event.adSetName ?? "Conjunto não resolvido"}
         </PresentationMask>
       </span>
       <span>
-        <PresentationMask placeholder="Anuncio oculto">
-          {event.adName ?? "Anuncio nao resolvido"}
+        <PresentationMask placeholder="Anúncio oculto">
+          {event.adName ?? "Anúncio não resolvido"}
         </PresentationMask>
       </span>
     </div>
@@ -271,7 +330,7 @@ function AuditMobileEventCard({ event }: { event: AuditEvent }) {
           <span>
             {event.sentAt
               ? `Enviado ${auditDate(event.sentAt)}`
-              : "Ainda nao enviado"}
+              : "Ainda não enviado"}
           </span>
         </div>
         <AuditCampaign event={event} />
@@ -346,9 +405,10 @@ export default async function EventsPage({
     page,
     pageSize,
   };
-  const [result, canRetryBlocked] = await Promise.all([
+  const [result, canRetryBlocked, canRetryRejected] = await Promise.all([
     getAudit(filters),
     canRetryMetaEvents(),
+    canRetryRejectedMetaEvents(),
   ]);
   const report = result.report;
   const summary = report?.summary ?? emptySummary;
@@ -359,8 +419,7 @@ export default async function EventsPage({
     totalPages: 0,
   };
   const hasAttention = summary.blocked + summary.failed > 0;
-  const activeFilterCount = [eventName, status, source].filter(Boolean).length;
-  const clearFiltersHref = `/events?since=${since}&until=${until}&pageSize=${pageSize}`;
+  const eventOptions = eventFilterOptions(report, eventName);
   const primaryMetrics = [
     {
       detail: "Recebidos pela Meta",
@@ -377,14 +436,14 @@ export default async function EventsPage({
       value: summary.queued,
     },
     {
-      detail: "Dependem de configuracao",
+      detail: "Dependem de configuração",
       icon: ShieldAlert,
       label: "Bloqueados",
       tone: "blocked",
       value: summary.blocked,
     },
     {
-      detail: "Envio nao concluido",
+      detail: "Envio não concluído",
       icon: AlertTriangle,
       label: "Falhas",
       tone: "failed",
@@ -394,7 +453,7 @@ export default async function EventsPage({
   const classifiedMetrics = [
     {
       icon: Ban,
-      label: "Nao elegiveis",
+      label: "Não elegíveis",
       tone: "not_eligible",
       value: summary.notEligible,
     },
@@ -406,7 +465,7 @@ export default async function EventsPage({
     },
     {
       icon: Archive,
-      label: "Historicos",
+      label: "Históricos",
       tone: "historical",
       value: summary.historical,
     },
@@ -420,147 +479,47 @@ export default async function EventsPage({
 
   return (
     <section className="page-stack page-wide audit-page">
-      <header className="page-header audit-page-header">
-        <div>
-          <span className="eyebrow">Eventos Meta</span>
-          <h1>Auditoria de conversoes</h1>
-          <p>
-            Acompanhe o que foi enviado, o que esta aguardando e o que precisa
-            de atencao antes de chegar a Meta.
-          </p>
-        </div>
-        <div className="header-actions">
-          {result.state === "error" ? (
-            <span className="status-chip bad">API indisponivel</span>
-          ) : hasAttention ? (
-            <span className="status-chip warn">Requer atencao</span>
-          ) : (
-            <span className="status-chip">Fluxo acompanhado</span>
-          )}
-        </div>
-      </header>
-
-      <nav
-        className="report-view-tabs audit-view-tabs"
-        aria-label="Visoes de eventos Meta"
+      <PageBar
+        className="audit-page-bar"
+        title="Eventos Meta"
+        helpLabel="Sobre a auditoria de conversões"
+        help="Auditoria de conversões: acompanhe o que foi enviado, o que está aguardando e o que precisa de atenção antes de chegar a Meta."
       >
-        <Link className="active" href="/events">
-          Conversoes
-        </Link>
-        <Link href="/events/purchase-reviews">Revisao de compras</Link>
-      </nav>
+        <nav
+          className="report-view-tabs audit-view-tabs"
+          aria-label="Visões de eventos Meta"
+        >
+          <Link className="active" href="/events">
+            Conversões
+          </Link>
+          <Link href="/events/purchase-reviews">Revisão de compras</Link>
+        </nav>
+        {result.state === "error" ? (
+          <span className="status-chip bad">API indisponível</span>
+        ) : hasAttention ? (
+          <span className="status-chip warn">Requer atenção</span>
+        ) : (
+          <span className="status-chip">Fluxo acompanhado</span>
+        )}
+      </PageBar>
 
       <section
         className="surface-panel audit-command-panel"
         aria-label="Controles da auditoria Meta"
       >
-        <form
-          action="/events"
-          aria-label="Filtros da auditoria Meta"
-          className="audit-filter-form"
-        >
-          <input type="hidden" name="pageSize" value={pageSize} />
-          <div className="audit-period-context">
-            <CalendarRange aria-hidden="true" size={18} strokeWidth={2.1} />
-            <span>
-              <strong>Periodo da auditoria</strong>
-              <small>{report?.rangeLabel ?? `${since} a ${until}`}</small>
-            </span>
-          </div>
-          <label className="filter-field">
-            <span>Inicio</span>
-            <input type="date" name="since" defaultValue={since} />
-          </label>
-          <label className="filter-field">
-            <span>Fim</span>
-            <input type="date" name="until" defaultValue={until} />
-          </label>
-          <button className="button" type="submit">
-            <Filter aria-hidden="true" size={16} strokeWidth={2.1} />
-            Aplicar
-          </button>
-
-          <details
-            className="audit-advanced-filters"
-            open={activeFilterCount > 0}
-          >
-            <summary>
-              <span>
-                <SlidersHorizontal aria-hidden="true" size={15} />
-                Filtros
-              </span>
-              {activeFilterCount > 0 ? (
-                <span className="tag">{activeFilterCount} ativo(s)</span>
-              ) : (
-                <span className="muted">Opcional</span>
-              )}
-            </summary>
-            <div className="audit-filter-grid">
-              <label className="filter-field">
-                <span>Evento</span>
-                <select
-                  className="filter-control"
-                  name="eventName"
-                  defaultValue={eventName ?? ""}
-                >
-                  <option value="">Todos os eventos</option>
-                  <option value="LeadSubmitted">Conversa iniciada</option>
-                  <option value="QualifiedLead">Lead qualificado</option>
-                  <option value="Purchase">Compra</option>
-                </select>
-              </label>
-              <label className="filter-field">
-                <span>Estado da entrega</span>
-                <select
-                  className="filter-control"
-                  name="status"
-                  defaultValue={status ?? ""}
-                >
-                  <option value="">Todos os estados</option>
-                  <option value="sent">Enviados</option>
-                  <option value="queued">Aguardando envio</option>
-                  <option value="blocked">Bloqueados</option>
-                  <option value="failed">Falhas</option>
-                  <option value="not_eligible">Nao elegiveis</option>
-                  <option value="shadow">Observados em sombra</option>
-                  <option value="historical">Historicos</option>
-                  <option value="discarded">Descartados</option>
-                </select>
-              </label>
-              <label className="filter-field">
-                <span>Origem</span>
-                <select
-                  className="filter-control"
-                  name="source"
-                  defaultValue={source ?? ""}
-                >
-                  <option value="">Todas as origens</option>
-                  <option value="external_integration">
-                    Integracao externa
-                  </option>
-                  <option value="whatsapp_automation">
-                    Automacao do WhatsApp
-                  </option>
-                  <option value="system">Regra automatica</option>
-                  <option value="manual_test">Teste manual</option>
-                  <option value="other">Outra origem</option>
-                </select>
-              </label>
-            </div>
-            <footer className="audit-filter-footer">
-              <span>
-                {activeFilterCount > 0
-                  ? "A lista esta usando filtros personalizados."
-                  : "Todos os tipos, estados e origens estao incluidos."}
-              </span>
-              {activeFilterCount > 0 ? (
-                <Link className="button ghost" href={clearFiltersHref}>
-                  Limpar filtros
-                </Link>
-              ) : null}
-            </footer>
-          </details>
-        </form>
+        <EventFilters
+          applied={{
+            since,
+            until,
+            pageSize: String(pageSize),
+            eventName: eventName ?? "",
+            status: status ?? "",
+            source: source ?? "",
+          }}
+          eventOptions={eventOptions}
+          page={page}
+          rangeLabel={report?.rangeLabel ?? `${since} a ${until}`}
+        />
       </section>
 
       <section
@@ -572,14 +531,16 @@ export default async function EventsPage({
             <span className="audit-heading-icon" aria-hidden="true">
               <ShieldAlert size={18} strokeWidth={2.1} />
             </span>
-            <div>
-              <span className="eyebrow">Saude da entrega</span>
+            <div className="audit-heading-title">
               <h2 id="audit-health-title">Fluxo para a Meta</h2>
-              <p>Estados operacionais primeiro; classificacoes em seguida.</p>
+              <HelpTip label="Sobre o fluxo para a Meta">
+                Saúde da entrega: estados operacionais primeiro; classificações
+                em seguida.
+              </HelpTip>
             </div>
           </div>
           <span className="status-chip neutral">
-            {summary.total} eventos no periodo
+            {summary.total} eventos no período
           </span>
         </header>
 
@@ -617,9 +578,8 @@ export default async function EventsPage({
           <span className="audit-heading-icon" aria-hidden="true">
             <History size={18} strokeWidth={2.1} />
           </span>
-          <div>
-            <span className="eyebrow">Historico de entrega</span>
-            <h2>Eventos do periodo</h2>
+          <div className="audit-heading-title">
+            <h2>Eventos do período</h2>
           </div>
         </div>
         <div className="audit-history-context">
@@ -632,7 +592,9 @@ export default async function EventsPage({
           {canRetryBlocked && result.state !== "error" ? (
             <>
               <RetryBlockedEvents
-                blockedCount={summary.blocked}
+                blockedCount={
+                  summary.blocked + (summary.metaAuthRetryable ?? 0)
+                }
                 filters={{
                   since,
                   until,
@@ -641,17 +603,37 @@ export default async function EventsPage({
                   source: source ?? "",
                 }}
               />
-              <span className="muted">
-                Ate 500 por vez, com os filtros atuais. Eventos ja enviados nao
-                sao reenviados.
-              </span>
+              <HelpTip label="Sobre o reenvio em lote" align="end">
+                Até 500 por vez, com os filtros atuais. Eventos já enviados não
+                são reenviados; os com mais de 7 dias ficam de fora.
+              </HelpTip>
             </>
+          ) : null}
+          {canRetryRejected && result.state !== "error" ? (
+            <RetryRejectedEvents
+              rejectedCount={summary.metaRejectedRetryable ?? 0}
+              filters={{
+                since,
+                until,
+                eventName: eventName ?? "",
+                status: status ?? "",
+                source: source ?? "",
+              }}
+            />
           ) : null}
         </div>
       </div>
 
       <div className="table-wrap audit-table-scroll audit-desktop-history">
         <table className="audit-table">
+          {/* Fixed columns get a fixed width; "Lead e campanha" takes the rest. */}
+          <colgroup>
+            <col className="audit-col-event" />
+            <col className="audit-col-context" />
+            <col className="audit-col-delivery" />
+            <col className="audit-col-time" />
+            <col className="audit-col-actions" />
+          </colgroup>
           <thead>
             <tr>
               <th>Evento / origem</th>
@@ -684,7 +666,7 @@ export default async function EventsPage({
                     <span>
                       {event.sentAt
                         ? `Enviado ${auditDate(event.sentAt)}`
-                        : "Ainda nao enviado"}
+                        : "Ainda não enviado"}
                     </span>
                   </td>
                   <td>
@@ -702,13 +684,13 @@ export default async function EventsPage({
                 <td colSpan={5}>
                   <strong>
                     {result.state === "error"
-                      ? "Nao foi possivel carregar a auditoria"
+                      ? "Não foi possível carregar a auditoria"
                       : "Nenhum evento encontrado"}
                   </strong>
                   <span>
                     {result.state === "error"
                       ? "A leitura falhou. Tente novamente depois que a API responder."
-                      : "Ajuste o periodo ou aguarde a chegada de novos eventos."}
+                      : "Ajuste o período ou aguarde a chegada de novos eventos."}
                   </span>
                 </td>
               </tr>
@@ -726,21 +708,21 @@ export default async function EventsPage({
           <div className="audit-mobile-empty">
             <strong>
               {result.state === "error"
-                ? "Nao foi possivel carregar a auditoria"
+                ? "Não foi possível carregar a auditoria"
                 : "Nenhum evento encontrado"}
             </strong>
             <span>
               {result.state === "error"
                 ? "A leitura falhou. Tente novamente depois que a API responder."
-                : "Ajuste o periodo ou aguarde a chegada de novos eventos."}
+                : "Ajuste o período ou aguarde a chegada de novos eventos."}
             </span>
           </div>
         )}
       </div>
 
-      <nav className="report-pagination" aria-label="Paginacao de eventos Meta">
+      <nav className="report-pagination" aria-label="Paginação de eventos Meta">
         <span>
-          Pagina {pagination.page} de {Math.max(pagination.totalPages, 1)} /{" "}
+          Página {pagination.page} de {Math.max(pagination.totalPages, 1)} /{" "}
           {pagination.totalItems} eventos
         </span>
         <div>
@@ -761,11 +743,11 @@ export default async function EventsPage({
               className="button ghost"
               href={`/events?${auditQuery(filters, pagination.page + 1)}`}
             >
-              Proxima
+              Próxima
             </Link>
           ) : (
             <span className="button ghost disabled" aria-disabled="true">
-              Proxima
+              Próxima
             </span>
           )}
         </div>

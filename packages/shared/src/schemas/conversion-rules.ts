@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ruleCurrencyInputSchema } from "../currency";
 import {
   conversionEventCarriesValue,
   conversionEventRequiresValue,
@@ -61,13 +62,136 @@ export const providerConversionRuleModeSchema = z.enum(
 /**
  * Plataforma externa que chama a URL da automacao. Ausente (null) mantem o
  * comportamento original, em que o proprio provedor WhatsApp (Umbler) envia o
- * callback. "payt" marca uma regra de venda vinda da Payt (Fase 4a): o valor
- * de cada venda chega em centavos no payload.
+ * callback. "payt"/"braip" marcam uma regra de venda vinda da plataforma (Payt
+ * na Fase 4a, Braip na 6.5, Yampi na 6.7): o valor de cada venda chega no
+ * payload. "roichat" (Fase 6.8) marca a regra "Compra no ROI Chat".
  */
-export const providerConversionAutomationSources = ["payt"] as const;
+export const providerConversionAutomationSources = [
+  "payt",
+  "braip",
+  "roichat",
+  "yampi",
+  // Webhook / n8n (porte do SaaS #235): o n8n, o painel de atendimento ou o
+  // robo SDR chama a URL de UMA regra.
+  "webhook",
+  // XMAX CRM: a automacao de uma etapa da oportunidade chama a URL de UMA
+  // regra (mesmo modelo do Webhook / n8n, com o corpo da XMAX).
+  "xmax",
+] as const;
 export const providerConversionAutomationSourceSchema = z.enum(
   providerConversionAutomationSources,
 );
+
+/**
+ * Fase 6.8 (porte do #183): ROI Chat (WhatsApp API Oficial). A compra chega
+ * na MESMA URL do numero que recebe a entrada do lead, com
+ * `event_name: "Purchase"`, `valor_venda` e `moeda`. Nao e plataforma de
+ * venda. A regra "Compra no ROI Chat" envia so Purchase; o valor vem da venda
+ * e o valor da regra e apenas reserva (opcional) para uma compra que chegar
+ * sem `valor_venda`.
+ */
+export const ROICHAT_PROVIDER = "roichat" as const;
+export const roichatEventNames = ["Purchase"] as const;
+export function isRoichatProvider(
+  provider: string | null | undefined,
+): provider is typeof ROICHAT_PROVIDER {
+  return provider === ROICHAT_PROVIDER;
+}
+
+/**
+ * Webhook / n8n (porte do SaaS #235, integracao generica): o n8n, o painel de
+ * atendimento ou o robo SDR chama a URL de UMA regra (uma URL por regra; o
+ * segredo vai na URL). O evento vem da regra; o corpo so identifica o lead
+ * (`phone`) e, nos eventos com valor, pode trazer `value` + `currency`.
+ * Sempre para todos os numeros; so lead pago (anuncio) recebe a conversao,
+ * venha ele de qualquer conexao. Valor: "received" = o do corpo, com o valor
+ * da regra como reserva; "fixed" = sempre o valor da regra.
+ */
+export const WEBHOOK_PROVIDER = "webhook" as const;
+export const webhookEventNames = [
+  "QualifiedLead",
+  "Purchase",
+  "InitiateCheckout",
+  "AddToCart",
+  "ViewContent",
+  "CartAbandoned",
+  "OrderCreated",
+  "OrderShipped",
+  "OrderDelivered",
+  "OrderCanceled",
+  "OrderReturned",
+  "RatingProvided",
+  "ReviewProvided",
+] as const;
+export function isWebhookProvider(
+  provider: string | null | undefined,
+): provider is typeof WEBHOOK_PROVIDER {
+  return provider === WEBHOOK_PROVIDER;
+}
+/**
+ * XMAX CRM (porte do SaaS, docs/integrations/xmax-crm-opportunity.md): cada
+ * automacao "a oportunidade entrou na etapa X" do CRM da XMAX chama a URL de
+ * UMA regra (uma URL por evento). O evento vem da regra, nunca da etapa do
+ * corpo. O corpo so identifica a oportunidade (`ID_oportunidade`) e o lead
+ * (`Telefone_oportunidade` ou o primeiro contato). A XMAX nao cria lead: o
+ * lead pago vem da conexao de WhatsApp do aluno. Mesmo modelo do Webhook /
+ * n8n (todos os numeros, uma regra por evento, so lead pago), com o valor
+ * SEMPRE fixo na regra (por enquanto a XMAX nao manda valor).
+ */
+export const XMAX_PROVIDER = "xmax" as const;
+/** Todos os eventos do pixel de mensagem (vida inteira: Lead e Lead qualificado). */
+export const xmaxEventNames = conversionEventNameSchema.options;
+export function isXmaxProvider(
+  provider: string | null | undefined,
+): provider is typeof XMAX_PROVIDER {
+  return provider === XMAX_PROVIDER;
+}
+/**
+ * Origens que seguem o modelo do Webhook / n8n (URL da regra, todos os
+ * numeros, uma regra por evento, so lead pago de qualquer conexao).
+ */
+export const webhookFamilyProviders = [WEBHOOK_PROVIDER, XMAX_PROVIDER] as const;
+export type WebhookFamilyProvider = (typeof webhookFamilyProviders)[number];
+export function isWebhookFamilyProvider(
+  provider: string | null | undefined,
+): provider is WebhookFamilyProvider {
+  return (webhookFamilyProviders as readonly string[]).includes(provider ?? "");
+}
+export const webhookValueSources = ["received", "fixed"] as const;
+export const webhookValueSourceSchema = z.enum(webhookValueSources);
+export type WebhookValueSourceDto = z.infer<typeof webhookValueSourceSchema>;
+
+/**
+ * GoHighLevel (leitor automation-v2, oportunidade que muda de etapa): o valor
+ * do evento é SEMPRE o `lead_value` da oportunidade (em reais); não há valor
+ * fixo. Filtro opcional "Pipeline + etapa" da regra, escolhido numa lista que
+ * vem da API do GHL: a chamada de outra etapa é registrada como ignorada. A
+ * chamada traz `pipeline_id` e o NOME da etapa; o id da etapa fica guardado
+ * só para mostrar o nome atualizado quando ela for renomeada no GHL.
+ */
+export const ghlStageFilterSchema = z.object({
+  pipelineId: z.string().trim().min(1).max(255),
+  pipelineName: z.string().trim().min(1).max(255),
+  stageId: z.string().trim().min(1).max(255),
+  stageName: z.string().trim().min(1).max(255),
+});
+export type GhlStageFilterDto = z.infer<typeof ghlStageFilterSchema>;
+/** Lista de pipelines e etapas de uma localização (GHL, /opportunities/pipelines). */
+export const ghlPipelineOptionsSchema = z.object({
+  tokenConfigured: z.boolean(),
+  pipelines: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      stages: z.array(z.object({ id: z.string(), name: z.string() })),
+    }),
+  ),
+});
+export type GhlPipelineOptionsDto = z.infer<typeof ghlPipelineOptionsSchema>;
+export const ghlTokenUpdateInputSchema = z.object({
+  /** null = remove o token guardado. */
+  token: z.string().trim().min(20).max(512).nullable(),
+});
 
 /**
  * Fase 4a: eventos padrao que um postback da Payt pode virar. O evento vem do
@@ -81,6 +205,49 @@ export const paytSaleEventNames = [
 ] as const;
 /** Eventos ainda em beta na Payt (a tela mostra o selo "beta"). */
 export const paytBetaSaleEventNames = ["CartAbandoned"] as const;
+
+/**
+ * Plataformas de venda (checkout) com URL única por workspace: o evento vem
+ * do status de cada postback e a regra pode filtrar por produto. Fase 6.5:
+ * Braip e, na 6.7, Yampi, com o leitor `automation-v1` certificado (produção
+ * direta).
+ */
+export const salesPlatformProviders = ["payt", "braip", "yampi"] as const;
+export type SalesPlatformProviderDto = (typeof salesPlatformProviders)[number];
+export function isSalesPlatformProvider(
+  provider: string | null | undefined,
+): provider is SalesPlatformProviderDto {
+  return (salesPlatformProviders as readonly string[]).includes(
+    provider ?? "",
+  );
+}
+
+/** Nome exibido de cada plataforma de venda. */
+export const salesPlatformLabels: Record<SalesPlatformProviderDto, string> = {
+  payt: "Payt",
+  braip: "Braip",
+  yampi: "Yampi",
+};
+
+/** Mesmos eventos para toda plataforma de venda (Payt, Braip, Yampi). */
+export const salesPlatformEventNames = paytSaleEventNames;
+
+/** Fase 5.3: código de produto/oferta de uma plataforma de venda. */
+export const saleProductCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/u, "Código de produto inválido");
+
+/**
+ * Fase 5.3: filtro opcional de produto da regra (só Payt). Vazio = qualquer
+ * produto. Os códigos são comparados sem caixa (gravados em maiúsculas).
+ */
+export const saleProductFilterCodesSchema = z
+  .array(saleProductCodeSchema)
+  .max(50)
+  .transform((codes) => [
+    ...new Set(codes.map((code) => code.toLocaleUpperCase("en-US"))),
+  ]);
 
 /**
  * Alcance da regra. "specific_numbers" (padrao historico) usa os numeros
@@ -100,7 +267,10 @@ export const providerConversionRuleScopeSchema = z.enum(
  * Origem normalizada de uma regra (usada na precedencia e no "Unificar").
  * whatsapp_label = etiqueta do WhatsApp (Uazapi); automation_umbler = callback
  * assinado da automacao Umbler; automation_payt = postback de venda da Payt;
- * automation_unnichat = fluxo do Unnichat chamando a URL da regra (Fase 4b).
+ * automation_unnichat = fluxo do Unnichat chamando a URL da regra (Fase 4b);
+ * automation_braip = postback de venda da Braip (6.5); automation_yampi =
+ * webhook de pedido/carrinho da Yampi (6.7);
+ * automation_roichat = compra do ROI Chat na URL do numero (6.8).
  * As automacoes por URL ficam sempre ligadas a uma conexao.
  */
 export const providerConversionRuleOrigins = [
@@ -110,6 +280,15 @@ export const providerConversionRuleOrigins = [
   "automation_umbler",
   "automation_payt",
   "automation_unnichat",
+  "automation_braip",
+  "automation_roichat",
+  "automation_yampi",
+  // Webhook / n8n: o n8n ou o painel chama a URL da regra (uma URL por regra).
+  "automation_webhook",
+  // GoHighLevel: a ação Webhook de uma etapa do Workflow chama a URL do evento.
+  "automation_gohighlevel",
+  // XMAX CRM: a automacao de uma etapa da oportunidade chama a URL da regra.
+  "automation_xmax",
 ] as const;
 export const providerConversionRuleOriginSchema = z.enum(
   providerConversionRuleOrigins,
@@ -194,7 +373,8 @@ export const conversionRuleCreateInputSchema = z.object({
   // Legacy field. New conversion sending uses the workspace MetaConversionDestination.
   pixelId: z.string().trim().min(1).max(80).nullable().optional(),
   defaultValueCents: z.number().int().positive().nullable().optional(),
-  defaultCurrency: z.string().trim().min(3).max(3).nullable().optional(),
+  // Só BRL/USD/EUR; null = herdar a "Moeda das conversões" do workspace.
+  defaultCurrency: ruleCurrencyInputSchema.nullable().optional(),
   defaultContentName: z.string().trim().min(1).max(180).nullable().optional(),
   defaultItems: z.array(conversionEventItemSchema).nullable().optional(),
   active: z.boolean().default(true),
@@ -246,7 +426,7 @@ export const providerConversionCatalogInputSchema = z
   .object({
     name: z.string().trim().min(2).max(120),
     productName: catalogTextSchema,
-    currency: currencySchema.default("BRL"),
+    currency: ruleCurrencyInputSchema.default("BRL"),
     attributes: z
       .array(providerConversionCatalogAttributeInputSchema)
       .min(1)
@@ -263,7 +443,7 @@ export const providerConversionCatalogInputSchema = z
       if (attributeKeys.has(attribute.key)) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
-          message: "Cada atributo do catalogo deve ter uma chave unica",
+          message: "Cada atributo do catálogo deve ter uma chave única",
           path: ["attributes", index, "key"],
         });
       }
@@ -282,7 +462,7 @@ export const providerConversionCatalogInputSchema = z
       if (variant.aliases.length > catalog.attributes.length) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
-          message: "Os aliases devem acompanhar os atributos do catalogo",
+          message: "Os aliases devem acompanhar os atributos do catálogo",
           path: ["variants", index, "aliases"],
         });
       }
@@ -293,7 +473,7 @@ const uniqueChannelIdsSchema = z
   .array(idSchema)
   .max(100)
   .refine((channelIds) => new Set(channelIds).size === channelIds.length, {
-    message: "Cada canal deve ser informado uma unica vez",
+    message: "Cada canal deve ser informado uma única vez",
   });
 
 const providerConversionRuleBaseSchema = z.object({
@@ -306,7 +486,10 @@ const providerConversionRuleBaseSchema = z.object({
   scope: providerConversionRuleScopeSchema.optional(),
   // Vazio somente quando scope = "all_numbers".
   channelIds: uniqueChannelIdsSchema.default([]),
-  mode: providerConversionRuleModeSchema.default("observation"),
+  // Fase 6.1c (produção direta): ausente = a API decide. Regra de uma
+  // integração validada nasce enviando ("production"); só um leitor ainda
+  // não validado (ou o envio desligado no servidor) nasce em observação.
+  mode: providerConversionRuleModeSchema.optional(),
 });
 
 const providerConversionRuleBaseShape = providerConversionRuleBaseSchema.shape;
@@ -326,7 +509,7 @@ function refineRuleScopeChannels(
     if (channelCount > 0) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Regras para todos os numeros nao recebem canais",
+        message: "Regras para todos os números não recebem canais",
         path: ["channelIds"],
       });
     }
@@ -350,7 +533,7 @@ const providerConversionMessageRuleShape = {
       (phrases) =>
         new Set(phrases.map((phrase) => phrase.toLocaleLowerCase("pt-BR")))
           .size === phrases.length,
-      { message: "Cada frase gatilho deve ser informada uma unica vez" },
+      { message: "Cada frase gatilho deve ser informada uma única vez" },
     ),
   messageAuthorScope: providerConversionMessageAuthorScopeSchema,
 };
@@ -361,7 +544,7 @@ type ValuedRuleInput = {
   eventName: z.infer<typeof conversionEventNameSchema>;
   valueMode?: z.infer<typeof messagePhraseValueModeSchema>;
   defaultValueCents?: number | null;
-  defaultCurrency?: string;
+  defaultCurrency?: string | null;
   defaultContentName?: string | null;
 };
 
@@ -374,26 +557,28 @@ type ValuedRuleInput = {
 function refineEventValueFields(
   input: ValuedRuleInput,
   context: z.RefinementCtx,
+  /** ROI Chat: the sale carries its value; the rule's is only a fallback. */
+  options: { valueOptional?: boolean } = {},
 ): void {
   if (!conversionEventCarriesValue(input.eventName)) {
     if (input.defaultValueCents != null) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Este evento nao envia valor monetario",
+        message: "Este evento não envia valor monetário",
         path: ["defaultValueCents"],
       });
     }
     if (input.defaultContentName != null) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Este evento nao envia produto",
+        message: "Este evento não envia produto",
         path: ["defaultContentName"],
       });
     }
     if (input.valueMode === "message_extracted") {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Este evento nao extrai valor da mensagem",
+        message: "Este evento não extrai valor da mensagem",
         path: ["valueMode"],
       });
     }
@@ -401,22 +586,26 @@ function refineEventValueFields(
   }
 
   if (
+    !options.valueOptional &&
     conversionEventRequiresValue(input.eventName) &&
     input.valueMode !== "message_extracted" &&
     !input.defaultValueCents
   ) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "Informe o valor medio para regras com valor fixo",
+      message: "Informe o valor médio para regras com valor fixo",
       path: ["defaultValueCents"],
     });
   }
 }
 
 /**
- * Eventos sem valor saem do parse sem nenhuma chave monetaria; eventos com
- * valor ganham "BRL" como moeda padrao. Manter os campos ausentes (em vez de
- * nulos) e o que impede o servico de gravar valor fantasma.
+ * Eventos sem valor saem do parse sem nenhuma chave monetaria. Eventos com
+ * valor mantem a moeda informada; sem moeda (ausente ou null) a regra fica
+ * com moeda nula = "usar a Moeda das conversoes do workspace" (resolvida no
+ * envio: venda -> regra -> workspace -> BRL). Regras ja gravadas com moeda
+ * nao mudam. Manter os campos ausentes (em vez de nulos) em eventos sem valor
+ * e o que impede o servico de gravar valor fantasma.
  *
  * O transform nao mexe em valueMode: o refine acima ja recusa
  * "message_extracted" em evento sem valor, e o default do proprio campo
@@ -426,7 +615,7 @@ function normalizeEventValueFields<Input extends ValuedRuleInput>(
   input: Input,
 ): Input {
   if (conversionEventCarriesValue(input.eventName)) {
-    return { ...input, defaultCurrency: input.defaultCurrency ?? "BRL" };
+    return input;
   }
 
   const {
@@ -442,7 +631,8 @@ function normalizeEventValueFields<Input extends ValuedRuleInput>(
 const eventValueShape = {
   // Required when valueMode is "fixed"; optional fallback when extracting.
   defaultValueCents: z.number().int().positive().nullable().optional(),
-  defaultCurrency: currencySchema.optional(),
+  // Só BRL/USD/EUR; null/ausente = herdar a "Moeda das conversões" do workspace.
+  defaultCurrency: ruleCurrencyInputSchema.nullable().optional(),
   defaultContentName: catalogTextSchema.nullable().optional(),
 };
 
@@ -473,28 +663,134 @@ const providerAutomationCreateSchema = z
     ...eventValueShape,
     triggerType: z.literal("provider_automation"),
     eventName: conversionEventNameSchema,
-    // Fase 4a: "payt" = regra de venda da Payt (URL propria da regra).
+    // Fase 4a: "payt" = regra de venda da Payt (URL propria da regra);
+    // 6.5: "braip" = regra de venda da Braip (só pela URL única); 6.7: "yampi",
+    // idem.
     automationSource: providerConversionAutomationSourceSchema.optional(),
+    // Fase 5.3: só plataformas de venda (Payt, Braip, Yampi). Vazio = todos.
+    productFilterCodes: saleProductFilterCodesSchema.optional(),
+    // Fase 5.3: false = a regra recebe só pela URL única da integração (a URL
+    // própria da regra nasce desativada). Ausente = comportamento histórico.
+    perRuleUrl: z.boolean().optional(),
+    // Unnichat/Umbler: true = "Todos os numeros da <plataforma> (todas as
+    // conexoes)" (so com scope all_numbers). Ausente/false = numeros da
+    // conexao da regra (comportamento historico).
+    crossConnectionScope: z.boolean().optional(),
+    // Webhook / n8n: de onde vem o valor dos eventos com valor (padrao "received").
+    webhookValueSource: webhookValueSourceSchema.optional(),
+    // GoHighLevel (leitor automation-v2): o valor vem sempre do lead_value
+    // (a regra não pede valor) e o filtro "Pipeline + etapa" é opcional.
+    ghlOpportunityValue: z.literal(true).optional(),
+    ghlStage: ghlStageFilterSchema.optional(),
   })
   .superRefine((input, context) => {
     refineRuleScopeChannels(input, context);
-    if (input.automationSource !== "payt") {
-      refineEventValueFields(input, context);
-      return;
-    }
-    // A Payt traz o valor real de cada venda; o evento vem do status.
-    if (!(paytSaleEventNames as readonly string[]).includes(input.eventName)) {
+    if (isWebhookFamilyProvider(input.automationSource)) {
+      const xmax = isXmaxProvider(input.automationSource);
+      const allowed: readonly string[] = xmax
+        ? xmaxEventNames
+        : webhookEventNames;
+      if (!allowed.includes(input.eventName)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Este evento nao pode ser enviado por webhook",
+          path: ["eventName"],
+        });
+      }
+      // XMAX: o valor e sempre o fixo da regra (a XMAX nao manda valor).
+      if (xmax && input.webhookValueSource === "received") {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "A regra da XMAX usa sempre o valor fixo",
+          path: ["webhookValueSource"],
+        });
+      }
+      if (input.scope !== "all_numbers") {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "A regra de webhook vale para todos os numeros",
+          path: ["scope"],
+        });
+      }
+      if (input.triggerPhrases || input.triggerLabels) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "A regra de webhook nao usa frases nem etiquetas",
+          path: ["triggerPhrases"],
+        });
+      }
+      if (input.perRuleUrl === false || input.crossConnectionScope) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "A regra de webhook recebe pela propria URL",
+          path: ["perRuleUrl"],
+        });
+      }
+    } else if (input.webhookValueSource) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message:
-          "A Payt envia compra aprovada, Pix/boleto gerado ou carrinho abandonado",
+        message: "A origem do valor so existe nas regras de webhook",
+        path: ["webhookValueSource"],
+      });
+    }
+    if (isRoichatProvider(input.automationSource)) {
+      // ROI Chat: so compra; o valor vem da venda (valor da regra = reserva).
+      if (input.eventName !== "Purchase") {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "O ROI Chat envia somente compra",
+          path: ["eventName"],
+        });
+      }
+      if (input.triggerPhrases || input.triggerLabels) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "A compra do ROI Chat não usa etiquetas",
+          path: ["triggerPhrases"],
+        });
+      }
+    }
+    // O valor da oportunidade só existe na regra com pipeline + etapa.
+    if (input.ghlOpportunityValue === true && !input.ghlStage) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "O valor da oportunidade exige o pipeline e a etapa",
+        path: ["ghlOpportunityValue"],
+      });
+    }
+    if (!isSalesPlatformProvider(input.automationSource)) {
+      refineEventValueFields(input, context, {
+        valueOptional:
+          isRoichatProvider(input.automationSource) ||
+          // Webhook / n8n "valor recebido": o valor da regra e so reserva.
+          (isWebhookProvider(input.automationSource) &&
+            (input.webhookValueSource ?? "received") === "received") ||
+          input.ghlOpportunityValue === true,
+      });
+      if (input.productFilterCodes && input.productFilterCodes.length > 0) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Filtro de produto só existe para plataformas de venda",
+          path: ["productFilterCodes"],
+        });
+      }
+      return;
+    }
+    // A plataforma de venda traz o valor real; o evento vem do status.
+    const platform = salesPlatformLabels[input.automationSource];
+    if (
+      !(salesPlatformEventNames as readonly string[]).includes(input.eventName)
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `A ${platform} envia compra aprovada, Pix/boleto gerado ou carrinho abandonado`,
         path: ["eventName"],
       });
     }
     if (input.triggerPhrases || input.triggerLabels) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "A automação da Payt não usa etiquetas",
+        message: `A automação da ${platform} não usa etiquetas`,
         path: ["triggerPhrases"],
       });
     }
@@ -577,7 +873,7 @@ function rejectUnknownCreateFields(
       if (!Object.prototype.hasOwnProperty.call(schema.shape, key)) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
-          message: "Campo nao permitido",
+          message: "Campo não permitido",
           path: [...path, key],
         });
       } else {
@@ -622,7 +918,7 @@ export const providerConversionRuleUpdateInputSchema = z
       .optional(),
     mode: providerConversionRuleModeSchema.optional(),
     defaultValueCents: z.number().int().positive().nullable().optional(),
-    defaultCurrency: currencySchema.nullable().optional(),
+    defaultCurrency: ruleCurrencyInputSchema.nullable().optional(),
     defaultContentName: catalogTextSchema.nullable().optional(),
     valueMode: messagePhraseValueModeSchema.optional(),
     exampleMessage: messagePhraseExampleSchema.nullable().optional(),
@@ -644,14 +940,46 @@ export const providerConversionRuleUpdateInputSchema = z
     messageAuthorScope: providerConversionMessageAuthorScopeSchema.optional(),
     catalog: providerConversionCatalogInputSchema.optional(),
     active: z.boolean().optional(),
+    // Fase 5.3: só regras de plataforma de venda (Payt). [] = todos.
+    productFilterCodes: saleProductFilterCodesSchema.optional(),
+    // Fase 5.3, "Desativar URL antiga": true fecha a URL própria da regra
+    // (ela continua recebendo pela URL única); false reabre. Desativar exige
+    // confirmPublicUrlDisable: true, porque a plataforma pode ainda postar ali.
+    publicUrlDisabled: z.boolean().optional(),
+    confirmPublicUrlDisable: z.literal(true).optional(),
+    // Unnichat/Umbler: true = "Ampliar para todas as conexoes" (all_numbers).
+    crossConnectionScope: z.boolean().optional(),
+    // Webhook / n8n: troca a origem do valor (valor recebido ou valor fixo).
+    webhookValueSource: webhookValueSourceSchema.optional(),
+    // GoHighLevel: troca o filtro "Pipeline + etapa" (null limpa o filtro).
+    ghlStage: ghlStageFilterSchema.nullable().optional(),
   })
   .refine((input) => Object.keys(input).length > 0, {
     message: "Informe ao menos um campo para atualizar",
   })
   .refine((input) => !(input.scope === "all_numbers" && input.channelIds), {
-    message: "Regras para todos os numeros nao recebem canais",
+    message: "Regras para todos os números não recebem canais",
     path: ["channelIds"],
-  });
+  })
+  .refine(
+    (input) =>
+      input.publicUrlDisabled !== true ||
+      input.confirmPublicUrlDisable === true,
+    {
+      message:
+        "Confirme a desativação: o que a plataforma ainda mandar para a URL antiga deixa de ser recebido",
+      path: ["confirmPublicUrlDisable"],
+    },
+  )
+  .refine(
+    (input) =>
+      input.confirmPublicUrlDisable === undefined ||
+      input.publicUrlDisabled === true,
+    {
+      message: "A confirmação só acompanha a desativação da URL antiga",
+      path: ["confirmPublicUrlDisable"],
+    },
+  );
 
 export const providerConversionEndpointSchema = z.object({
   id: idSchema,
@@ -662,6 +990,8 @@ export const providerConversionEndpointSchema = z.object({
   lastSuccessfulParseAt: z.string().datetime().nullable(),
   rotatedAt: z.string().datetime().nullable(),
   removedAt: z.string().datetime().nullable(),
+  // Fase 5.3: "Desativar URL antiga" (opcional para respostas anteriores).
+  publicUrlDisabledAt: z.string().datetime().nullable().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });
@@ -791,6 +1121,44 @@ const observationCanonicalChannelsSchema = z.array(
   }),
 );
 
+/**
+ * Regra "Todos os números": por que um número coberto ainda não envia.
+ *  - whatsapp_connection_inactive: a conexão WhatsApp (QR) do número não está
+ *    ativa (suspensa/removida em Integrações ou status legado); a regra não a
+ *    reativa. Não usa o health check (lastHealthStatus), que pode estar velho;
+ *  - meta_route_missing: falta a rota Meta válida exigida pelo provedor;
+ *  - channel_not_active: o canal do número ainda não está ativo;
+ *  - connection_not_production: a conexão do número está em observação;
+ *  - connection_paused: a conexão foi pausada por alguém; só Integrações a
+ *    retoma (nem a regra nem "Ativar envio neste número" a reativam).
+ * Edição do aluno: não há vaga paga nem cobrança por número; a licença válida
+ * é exigida em toda escrita (423 quando bloqueada).
+ */
+export const providerConversionRulePendingNumberReasons = [
+  "whatsapp_connection_inactive",
+  "meta_route_missing",
+  "channel_not_active",
+  "connection_not_production",
+  "connection_paused",
+] as const;
+
+export const providerConversionRulePendingNumberReasonSchema = z.enum(
+  providerConversionRulePendingNumberReasons,
+);
+
+export const providerConversionRulePendingNumberSchema = z.object({
+  channelId: idSchema,
+  connectionId: idSchema,
+  provider: z.string().trim().min(1).max(40),
+  label: z.string().trim().min(1).max(160).nullable(),
+  phone: z.string().trim().min(1).max(40).nullable(),
+  reason: providerConversionRulePendingNumberReasonSchema,
+  channelStatus: z.enum(["discovered", "active", "paused"]),
+  connectionStatus: z.enum(["observation", "production", "paused"]),
+  // true: "Ativar envio neste número" promove o número por aqui.
+  activatable: z.boolean(),
+});
+
 export const providerConversionRuleSchema = z.object({
   id: idSchema,
   workspaceId: idSchema,
@@ -832,6 +1200,24 @@ export const providerConversionRuleSchema = z.object({
     .optional(),
   // Regra global que substituiu esta via "Unificar" (historico preservado).
   unifiedIntoRuleId: idSchema.nullable().optional(),
+  // O numero da regra foi removido (automacao: a conexao da URL foi
+  // removida; especifica: todos os numeros escolhidos foram removidos). A
+  // regra nao recebe mais nada; a tela mostra "Numero removido" com as
+  // acoes. Opcional para aceitar respostas anteriores ao campo.
+  numberRemoved: z.boolean().optional(),
+  // Unnichat/Umbler "Todos os numeros da <plataforma> (todas as conexoes)".
+  // Ausente/false em all_numbers = numeros da conexao da regra.
+  crossConnectionScope: z.boolean().optional(),
+  // Webhook / n8n: origem do valor (ausente nas outras origens).
+  webhookValueSource: webhookValueSourceSchema.optional(),
+  // GoHighLevel: filtro "Pipeline + etapa" (ausente nas outras origens).
+  ghlStage: ghlStageFilterSchema.nullable().optional(),
+  // GoHighLevel: true = regra no leitor de oportunidade (automation-v2), a única com filtro de etapa.
+  ghlOpportunityReader: z.boolean().optional(),
+  // Somente "all_numbers" ativa: numeros cobertos cuja conexao nao esta em
+  // producao ou cujo canal nao esta ativo, com o motivo. Opcional para
+  // aceitar respostas anteriores ao campo (ausente = nenhum pendente).
+  pendingNumbers: z.array(providerConversionRulePendingNumberSchema).optional(),
   triggerPhrases: z.array(messageTriggerPhraseSchema),
   messageAuthorScope: providerConversionMessageAuthorScopeSchema.nullable(),
   // message_phrase value pipeline; "fixed" for every other trigger type.
@@ -842,6 +1228,8 @@ export const providerConversionRuleSchema = z.object({
   automationSource: providerConversionAutomationSourceSchema
     .nullable()
     .optional(),
+  // Fase 5.3: códigos de produto aceitos pela regra (vazio = todos).
+  productFilterCodes: z.array(z.string()).optional(),
   endpoint: providerConversionEndpointSchema.nullable(),
   catalog: providerConversionCatalogSchema.nullable(),
   lastExecution: providerConversionExecutionSchema.nullable(),
@@ -913,7 +1301,9 @@ export const providerConversionRuleUnifyCandidateSchema = z.object({
   mode: providerConversionRuleModeSchema,
   name: z.string().min(1),
   triggerPhrases: z.array(z.string()),
-  ruleIds: z.array(idSchema).min(2),
+  // Automacoes Umbler/Unnichat: 1 regra basta quando ja existe a regra para
+  // todos os numeros (existingGlobalRuleId); as demais origens pedem 2+.
+  ruleIds: z.array(idSchema).min(1),
   // Numeros hoje cobertos pelas regras do grupo.
   channelIds: z.array(idSchema),
   // Numeros compativeis que passariam a ser cobertos pela regra global.
@@ -925,6 +1315,27 @@ export const providerConversionRuleUnifyCandidateSchema = z.object({
   observationCanonicalChannels: observationCanonicalChannelsSchema.optional(),
   // Regra global identica ja existente, que sera reaproveitada.
   existingGlobalRuleId: idSchema.nullable(),
+  // Automacoes Unnichat/Umbler (mesmo evento): cada regra com valor e modo,
+  // a regra cujos valores e modo vao valer e o que difere entre elas
+  // (com diferencas, "Unificar" exige acknowledgeDifferences).
+  members: z
+    .array(
+      z.object({
+        ruleId: idSchema,
+        name: z.string(),
+        connectionId: idSchema.nullable(),
+        scope: providerConversionRuleScopeSchema,
+        crossConnectionScope: z.boolean(),
+        mode: providerConversionRuleModeSchema,
+        defaultValueCents: z.number().int().nullable(),
+        defaultCurrency: z.string().nullable(),
+        defaultContentName: z.string().nullable(),
+        numberRemoved: z.boolean(),
+      }),
+    )
+    .optional(),
+  targetRuleId: idSchema.nullable().optional(),
+  differences: z.array(z.enum(["mode", "value", "currency", "contentName"])).optional(),
 });
 
 export const providerConversionRuleUnifyCandidatesSchema = z.object({
@@ -934,13 +1345,55 @@ export const providerConversionRuleUnifyCandidatesSchema = z.object({
 export const providerConversionRuleUnifyInputSchema = z.object({
   ruleIds: z
     .array(idSchema)
-    .min(2)
+    // A API exige 2+, exceto automacoes com regra para todos os numeros.
+    .min(1)
     .max(100)
     .refine((ids) => new Set(ids).size === ids.length, {
-      message: "Cada regra deve ser informada uma unica vez",
+      message: "Cada regra deve ser informada uma única vez",
     }),
   name: z.string().trim().min(2).max(120).optional(),
+  // Automacoes: confirma que os valores/modo da regra alvo vao valer.
+  acknowledgeDifferences: z.boolean().optional(),
 });
+
+/**
+ * Exclusão em lote de regras (lista de Conversões; Fase 6.1a, porte do #161).
+ * Uma regra que é o destino de outras unificadas só sai se estiver em
+ * confirmTargetRuleIds.
+ */
+export const providerConversionRuleBulkRemoveInputSchema = z.object({
+  ruleIds: z
+    .array(idSchema)
+    .min(1)
+    .max(100)
+    .refine((ids) => new Set(ids).size === ids.length, {
+      message: "Cada regra deve ser informada uma única vez",
+    }),
+  confirmTargetRuleIds: z.array(idSchema).max(100).optional(),
+});
+
+export const providerConversionRuleBulkRemoveResultSchema = z.object({
+  results: z.array(
+    z.object({
+      ruleId: idSchema,
+      status: z.enum([
+        "removed",
+        "not_found",
+        "needs_target_confirmation",
+        "failed",
+      ]),
+      message: z.string().max(300).nullable(),
+    }),
+  ),
+  removedCount: z.number().int().min(0),
+});
+
+export type ProviderConversionRuleBulkRemoveInputDto = z.infer<
+  typeof providerConversionRuleBulkRemoveInputSchema
+>;
+export type ProviderConversionRuleBulkRemoveResultDto = z.infer<
+  typeof providerConversionRuleBulkRemoveResultSchema
+>;
 
 export const providerConversionRuleUnifyResultSchema = z.object({
   // created: nova regra global; reused_existing: regra global identica ja
@@ -950,6 +1403,25 @@ export const providerConversionRuleUnifyResultSchema = z.object({
   deactivatedRuleIds: z.array(idSchema),
   newlyCoveredChannelIds: z.array(idSchema),
 });
+
+/** "Ativar envio neste número" de uma regra para todos os números. */
+export const providerConversionRuleNumberActivationResultSchema = z.object({
+  // promoted: conexão/canal promovidos agora; already_live: já enviava;
+  // pending: continua pendente pelo motivo informado.
+  outcome: z.enum(["promoted", "already_live", "pending"]),
+  reason: providerConversionRulePendingNumberReasonSchema.nullable(),
+  rule: providerConversionRuleSchema,
+});
+
+export type ProviderConversionRulePendingNumberReasonDto = z.infer<
+  typeof providerConversionRulePendingNumberReasonSchema
+>;
+export type ProviderConversionRulePendingNumberDto = z.infer<
+  typeof providerConversionRulePendingNumberSchema
+>;
+export type ProviderConversionRuleNumberActivationResultDto = z.infer<
+  typeof providerConversionRuleNumberActivationResultSchema
+>;
 
 /**
  * Provedores de numero (InboundWebhookConnection.provider) em que cada origem
@@ -991,7 +1463,41 @@ export const providerConversionRuleCapabilitiesSchema = z.object({
   globalPrecedence: z.literal(providerConversionRuleGlobalPrecedence),
   origins: z.array(providerConversionRuleOriginCapabilitySchema),
   unsupportedWhatsappProviders: z.array(z.string().min(1)),
+  /**
+   * Espelha LEAD_SUBMITTED_RULE_OVERRIDE_ENABLED (ligada por padrão nesta
+   * edição): uma regra "Lead recebido" ativa e enviando substitui o envio do
+   * Lead recebido na entrada da conversa nos números que ela cobre.
+   * Opcional: APIs anteriores não enviam (tratado como desligado).
+   */
+  leadSubmittedRuleOverrideEnabled: z.boolean().optional(),
+  /**
+   * INBOUND_CONVERSION_PRODUCTION_ENABLED=false na API: nenhuma regra envia
+   * (nem Kommo e Pipedrive), mesmo as que aparecem enviando. Opcional: APIs
+   * anteriores não enviam (tratado como ligado).
+   */
+  conversionSendingOff: z.boolean().optional(),
 });
+
+/** Código do recibo de entrada cujo Lead recebido foi adiado para a regra. */
+export const LEAD_SUBMITTED_DEFERRED_TO_RULE_CODE =
+  "lead_submitted_deferred_to_rule";
+
+/**
+ * A regra substitui o envio do Lead recebido na entrada: evento
+ * LeadSubmitted, ativa e enviando (produção). Mesma condição do selo
+ * "Substitui envio na entrada" da lista de regras.
+ */
+export function providerRuleReplacesEntryLeadSubmitted(rule: {
+  eventName: string;
+  active: boolean;
+  mode: string;
+}): boolean {
+  return (
+    rule.eventName === "LeadSubmitted" &&
+    rule.active &&
+    rule.mode === "production"
+  );
+}
 
 /**
  * Regra antiga (palavra-chave ou etiqueta sem configuracao de provedor),
@@ -1028,6 +1534,33 @@ export const providerConversionAutomationAuditStatusSchema = z.enum([
   "invalid_payload",
 ]);
 
+/**
+ * Por que um evento reconhecido ficou EM OBSERVAÇÃO (nada enviado à Meta),
+ * gravado no momento da decisão (porte do SaaS, #171: tudo aparecia só como
+ * "Reconhecido em observação"):
+ *  - rule_observation_at_receipt: a regra estava em observação quando o
+ *    evento chegou (reprocessar com a regra em envio ativo envia);
+ *  - production_sending_disabled: envio de conversões desligado no servidor;
+ *  - lead_number_legacy_engine: o número do lead ainda usa o motor antigo de
+ *    conversões (reprocessar não envia);
+ *  - rule_not_activated: a regra não tem data de ativação do envio;
+ *  - received_before_rule_activation: chegou antes do envio ativo da regra
+ *    (reprocessar envia);
+ *  - lead_number_not_production: o número do lead não está em produção na
+ *    própria conexão (ativar envio neste número e depois reprocessar);
+ *  - received_before_number_activation: chegou antes do envio ativo do
+ *    número do lead (reprocessar envia).
+ */
+export const providerConversionObservationDetailSchema = z.enum([
+  "rule_observation_at_receipt",
+  "production_sending_disabled",
+  "lead_number_legacy_engine",
+  "rule_not_activated",
+  "received_before_rule_activation",
+  "lead_number_not_production",
+  "received_before_number_activation",
+]);
+
 export const providerConversionAutomationAuditItemSchema = z.object({
   deliveryId: idSchema,
   executionId: idSchema.nullable(),
@@ -1051,6 +1584,10 @@ export const providerConversionAutomationAuditItemSchema = z.object({
   payloadAvailable: z.boolean(),
   payloadExpiresAt: z.string().datetime(),
   reprocessable: z.boolean(),
+  /** Motivo da observação (só para status observed; opcional: versões antigas). */
+  observationDetail: providerConversionObservationDetailSchema
+    .nullable()
+    .optional(),
 });
 
 export const providerConversionAutomationAuditSchema = z.object({
@@ -1138,6 +1675,62 @@ export const providerConversionRuleExecutionAuditSchema = z.object({
     totalItems: z.number().int().nonnegative(),
     totalPages: z.number().int().nonnegative(),
   }),
+  /**
+   * "Reprocessar bloqueadas": execuções desta regra paradas porque o número
+   * ainda não estava em produção (connection_not_production /
+   * channel_not_active, ou observadas antes da ativação). Opcional para
+   * aceitar respostas anteriores ao campo.
+   *  - ready: dentro da janela da Meta e com o número já em produção;
+   *  - stillBlocked: dentro da janela, mas o número continua sem produção;
+   *  - expired: mais antigas que a janela (a Meta recusa), não reenviadas.
+   */
+  blockedReprocess: z
+    .object({
+      windowDays: z.number().int().positive(),
+      ready: z.number().int().nonnegative(),
+      stillBlocked: z.number().int().nonnegative(),
+      expired: z.number().int().nonnegative(),
+      // Dentro da janela, mas o lead já converteu este evento "uma vez por
+      // lead" para o mesmo destino Meta em outro número ou pela entrada do
+      // anúncio: não é reenviada (fica como está). Opcional (respostas antigas).
+      alreadyConverted: z.number().int().nonnegative().optional(),
+      // false: a regra está pausada, em observação ou unificada; nada é
+      // reenviado (ready = 0) até o envio automático da regra ser ligado.
+      ruleSendsNow: z.boolean().optional(),
+    })
+    .optional(),
+  /**
+   * Tarefa 20 (LEAD_SUBMITTED_RULE_OVERRIDE_ENABLED): leads cuja entrada
+   * adiou o Lead recebido para esta regra ha mais de `olderThanDays` dias e
+   * que a regra ainda nao enviou ("N leads aguardando a regra"). So leitura:
+   * nada e enviado sozinho. capped: contagem limitada (ha pelo menos isso).
+   */
+  leadsAwaitingRule: z
+    .object({
+      count: z.number().int().nonnegative(),
+      olderThanDays: z.number().int().positive(),
+      capped: z.boolean(),
+    })
+    .optional(),
+});
+
+/** Resultado de "Reprocessar bloqueadas" (lote limitado, idempotente). */
+export const providerConversionRuleBlockedReprocessResultSchema = z.object({
+  windowDays: z.number().int().positive(),
+  // Execuções reenviadas para a fila de envio agora.
+  reprocessed: z.number().int().nonnegative(),
+  // Dentro da janela, mas o bloqueio continua (número ainda sem produção).
+  stillBlocked: z.number().int().nonnegative(),
+  // Mais antigas que a janela da Meta: mostradas como expiradas, nunca reenviadas.
+  expired: z.number().int().nonnegative(),
+  // Lead já convertido (evento "uma vez por lead", mesmo destino Meta) por
+  // outro número ou pela entrada do anúncio: não reenviadas.
+  alreadyConverted: z.number().int().nonnegative().optional(),
+  // Origem sem reprocessamento por aqui (ex.: não QR) ou erro técnico.
+  skipped: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  // Ficaram para o próximo lote.
+  remaining: z.number().int().nonnegative(),
 });
 
 export const providerConversionRuleExecutionAuditQuerySchema = z.object({
@@ -1404,6 +1997,9 @@ export type ProviderConversionAutomationAuditStatusDto = z.infer<
 export type ProviderConversionAutomationAuditItemDto = z.infer<
   typeof providerConversionAutomationAuditItemSchema
 >;
+export type ProviderConversionObservationDetailDto = z.infer<
+  typeof providerConversionObservationDetailSchema
+>;
 export type ProviderConversionAutomationAuditDto = z.infer<
   typeof providerConversionAutomationAuditSchema
 >;
@@ -1427,6 +2023,9 @@ export type ProviderConversionRuleExecutionAuditItemDto = z.infer<
 >;
 export type ProviderConversionRuleExecutionAuditDto = z.infer<
   typeof providerConversionRuleExecutionAuditSchema
+>;
+export type ProviderConversionRuleBlockedReprocessResultDto = z.infer<
+  typeof providerConversionRuleBlockedReprocessResultSchema
 >;
 export type ProviderConversionRuleExecutionAuditQueryDto = z.infer<
   typeof providerConversionRuleExecutionAuditQuerySchema

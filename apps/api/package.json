@@ -10,6 +10,7 @@
     "start": "node dist/src/main.js",
     "start:prod": "node dist/src/main.js",
     "gupshup:ctwa-audit": "node dist/apps/api/src/scripts/audit-gupshup-ctwa.js",
+    "payt:value-backfill": "node dist/src/scripts/backfill-payt-sale-value.js",
     "platform-admin:create": "node dist/src/scripts/create-platform-admin.js",
     "platform-owner:promote": "node dist/apps/api/src/scripts/promote-platform-owner.js",
     "create-user": "ts-node --project tsconfig.json src/scripts/create-user.ts",
@@ -38,6 +39,7 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.2.17",
     "@nestjs/cli": "^10.4.5",
     "@nestjs/testing": "^10.4.4",
     "@types/node": "^22.7.4",

@@ -34,8 +34,15 @@ import type {
   InboundWebhookOneTimeSecret,
 } from "./inbound-webhook-actions";
 import { InboundWebhookRouteEditor } from "./inbound-webhook-route-editor";
+import {
+  WhatsappInstanceActivitySummary,
+  type WhatsappInstanceActivities,
+} from "./whatsapp-instance-activity";
 import { InboundWebhookRoutingMode } from "./inbound-webhook-routing-mode";
 import { InboundRecoveryPanel } from "./inbound-recovery-panel";
+import { MetaCloudAppCredentialsPanel } from "./meta-cloud-app-credentials";
+import { MetaCloudWabaSubscriptionPanel } from "./meta-cloud-waba-subscription";
+import { GoHighLevelTokenSection } from "./gohighlevel-token-section";
 import {
   adUnavailableLabel,
   ctwaDestinationReasonLabel,
@@ -43,6 +50,7 @@ import {
   unnichatRoutingSourceLabel,
 } from "./inbound-webhook-labels";
 import { UnnichatEntrySetupPanel } from "./unnichat-setup";
+import { RoichatSetupPanel } from "./roichat-setup";
 
 type InboundWebhookAction = (
   formData: FormData,
@@ -52,6 +60,12 @@ export type InboundWebhookConnectionView = {
   overview: InboundWebhookConnectionOverviewDto;
   channels: InboundWebhookChannelDto[];
   detailState?: "real" | "error";
+  /**
+   * GET /channels of this connection failed (porte do #165): `channels` is
+   * empty because it could not be read, never because the connection has no
+   * number.
+   */
+  channelsState?: "real" | "error";
 };
 
 export type InboundWebhookPanelProps = {
@@ -69,6 +83,8 @@ export type InboundWebhookPanelProps = {
   createChannelAction: InboundWebhookAction;
   setChannelStatusAction: InboundWebhookAction;
   saveRoutesAction: InboundWebhookAction;
+  /** GoHighLevel: salva/remove o token opcional (só escrita) da conexão. */
+  updateGoHighLevelTokenAction?: InboundWebhookAction;
   /**
    * Scopes the panel to one platform (Integrations hub modal): only its
    * connections are listed and the create form is fixed to it.
@@ -76,6 +92,11 @@ export type InboundWebhookPanelProps = {
   provider?: InboundWebhookProviderDto;
   /** False hides the create form (e.g. connections bridged from Uazapi). */
   allowCreate?: boolean;
+  /**
+   * Fase 6.3b (porte do SaaS #126): atividade de cada conexão WhatsApp
+   * (Uazapi BYO ou WAHA) por id, mostrada nas pontes das regras de frase.
+   */
+  instanceActivities?: WhatsappInstanceActivities;
   /** Whether the create form starts open (default: when nothing exists). */
   defaultCreateOpen?: boolean;
   /** Replaces the scoped heading's helper text. */
@@ -99,6 +120,8 @@ export function inboundWebhookProviderLabel(provider: string): string {
     meta_cloud: "Meta WhatsApp (Cloud API)",
     umbler: "Umbler Talk",
     unnichat: "Unnichat",
+    roichat: "ROI Chat",
+    gohighlevel: "GoHighLevel",
     uazapi: "Uazapi",
   };
 
@@ -107,14 +130,39 @@ export function inboundWebhookProviderLabel(provider: string): string {
 
 const inboundPasteInstructions: Record<string, string> = {
   data_crazy:
-    "No Data Crazy, crie uma automacao de mensagem recebida com requisicao HTTP POST (JSON) e cole esta URL.",
+    "No Data Crazy, crie uma automação de mensagem recebida com requisição HTTP POST (JSON) e cole esta URL.",
   gupshup: "Cole esta URL no painel/webhook da Gupshup.",
   meta_cloud:
     "Cole URL e token em App Meta → Configurar webhooks → Verificar e salvar.",
   umbler: "Cole esta URL no painel/webhook da Umbler Talk.",
   unnichat:
     "Cole esta URL na chamada HTTP do fluxo do Unnichat que recebe a conversa do anúncio.",
+  roichat:
+    "Cole esta URL no webhook deste número no ROI Chat: ela recebe a entrada do lead que veio do anúncio e a compra.",
+  gohighlevel:
+    "No GoHighLevel, crie um Workflow da localização (gatilho de contato/conversa) com a ação Webhook (POST) e cole esta URL: ela recebe a entrada do lead que veio do anúncio.",
 };
+
+/**
+ * Regras que valem para esta conexão: as presas a ela e as de "Todos os
+ * números (todas as conexões)" do mesmo provedor ancoradas em outra conexão
+ * (Unnichat, Umbler e ROI Chat criam uma conexão por número).
+ */
+export function rulesCoveringConnection(
+  rules: readonly ProviderConversionRuleDto[],
+  connection: { id: string; provider: string },
+  connections: readonly { id: string; provider: string }[],
+): ProviderConversionRuleDto[] {
+  const providerOf = new Map(connections.map((item) => [item.id, item.provider]));
+  return rules.filter(
+    (rule) =>
+      rule.connectionId === connection.id ||
+      (rule.crossConnectionScope === true &&
+        rule.scope === "all_numbers" &&
+        rule.connectionId !== null &&
+        providerOf.get(rule.connectionId) === connection.provider),
+  );
+}
 
 export function inboundPasteInstruction(provider: string): string {
   return (
@@ -125,10 +173,15 @@ export function inboundPasteInstruction(provider: string): string {
 
 // Data Crazy nao aceita cadastro manual de numero: o canal nasce do primeiro
 // webhook recebido (a API bloqueia o canal provisorio para esse provider).
-// Unnichat tambem nao: o numero do cliente e informado ao criar a conexao.
+// Unnichat e ROI Chat tambem nao: o numero do cliente e informado ao criar a
+// conexao (uma conexao = um numero = uma URL).
 function allowsManualChannelRegistration(provider: string): boolean {
   return (
-    provider !== "uazapi" && provider !== "data_crazy" && provider !== "unnichat"
+    provider !== "uazapi" &&
+    provider !== "data_crazy" &&
+    provider !== "unnichat" &&
+    provider !== "roichat" &&
+    provider !== "gohighlevel"
   );
 }
 
@@ -136,6 +189,12 @@ function allowsManualChannelRegistration(provider: string): boolean {
 function createDescription(provider: string, allowCreate: boolean): string {
   if (provider === "unnichat") {
     return "Dê um nome e informe o número de WhatsApp atendido pelo Unnichat. A conexão já nasce presa a esse número; só conversas vindas de anúncio (CTWA) viram lead.";
+  }
+  if (provider === "roichat") {
+    return "Dê um nome e informe o número de WhatsApp atendido pelo ROI Chat. Cada número tem a própria URL, que recebe a entrada do lead que veio do anúncio e a compra.";
+  }
+  if (provider === "gohighlevel") {
+    return "Dê um nome e informe o ID da localização do GoHighLevel e o WhatsApp do cliente atendido nela. Uma conexão por localização; só contatos vindos de anúncio (CTWA) viram lead.";
   }
 
   return allowCreate
@@ -158,11 +217,13 @@ export function InboundWebhookPanel({
   createChannelAction,
   setChannelStatusAction,
   saveRoutesAction,
+  updateGoHighLevelTokenAction,
   provider: scopedProvider,
   allowCreate = true,
   defaultCreateOpen,
   scopeDescription,
   licenseLocked = false,
+  instanceActivities = {},
 }: InboundWebhookPanelProps) {
   const router = useRouter();
   const connections = scopedProvider
@@ -281,7 +342,7 @@ export function InboundWebhookPanel({
     } catch {
       setNotice({
         tone: "error",
-        message: "Nao foi possivel copiar automaticamente. Selecione a URL.",
+        message: "Não foi possível copiar automaticamente. Selecione a URL.",
       });
     }
   }
@@ -295,12 +356,12 @@ export function InboundWebhookPanel({
       await navigator.clipboard.writeText(oneTimeSecret.verifyToken ?? "");
       setNotice({
         tone: "success",
-        message: "Token de verificacao copiado.",
+        message: "Token de verificação copiado.",
       });
     } catch {
       setNotice({
         tone: "error",
-        message: "Nao foi possivel copiar automaticamente. Selecione o token.",
+        message: "Não foi possível copiar automaticamente. Selecione o token.",
       });
     }
   }
@@ -327,8 +388,8 @@ export function InboundWebhookPanel({
             <h2>Webhooks de entrada</h2>
             <p className="muted">
               Configure Umbler Talk, Gupshup, Data Crazy ou Meta WhatsApp (Cloud
-              API). Cada conexao gera uma URL propria; so mensagens vindas de
-              anuncio (CTWA) viram lead.
+              API). Cada conexão gera uma URL própria; só mensagens vindas de
+              anúncio (CTWA) viram lead.
             </p>
           </div>
         )}
@@ -353,7 +414,7 @@ export function InboundWebhookPanel({
         ) : canCreate ? null : (
           <span className="status-chip">
             {!capabilities.enabled
-              ? "Indisponivel"
+              ? "Indisponível"
               : canManage && !allowCreate
                 ? "Gerenciar"
                 : "Somente leitura"}
@@ -370,7 +431,7 @@ export function InboundWebhookPanel({
       ) : null}
       {createOpen && canCreate ? (
         <form
-          className={`inbound-webhook-create${selectedCreateProvider === "unnichat" ? " has-phone" : ""}`}
+          className={`inbound-webhook-create${selectedCreateProvider === "unnichat" || selectedCreateProvider === "roichat" || selectedCreateProvider === "gohighlevel" ? " has-phone" : ""}`}
           onSubmit={handleCreate}
         >
           {scopedProvider ? (
@@ -426,6 +487,70 @@ export function InboundWebhookPanel({
               </span>
             </label>
           ) : null}
+          {selectedCreateProvider === "roichat" ? (
+            <label>
+              <span className="field-label">Número de WhatsApp do cliente</span>
+              <input
+                name="connectedPhone"
+                type="tel"
+                inputMode="tel"
+                autoComplete="off"
+                minLength={8}
+                maxLength={32}
+                placeholder="Ex.: +55 11 99999-0001"
+                required
+                aria-describedby="roichat-whatsapp-help"
+                disabled={pendingAction === "create"}
+              />
+              <span id="roichat-whatsapp-help" className="field-help muted">
+                É o número atendido pelo ROI Chat (o seu), com DDI e DDD. Nunca
+                o telefone do lead. Um número por conexão: cada número recebe a
+                própria URL.
+              </span>
+            </label>
+          ) : null}
+          {selectedCreateProvider === "gohighlevel" ? (
+            <>
+              <label>
+                <span className="field-label">
+                  ID da localização (Location ID)
+                </span>
+                <input
+                  name="providerChannelId"
+                  autoComplete="off"
+                  minLength={1}
+                  maxLength={255}
+                  required
+                  aria-describedby="gohighlevel-location-help"
+                  disabled={pendingAction === "create"}
+                />
+                <span id="gohighlevel-location-help" className="field-help muted">
+                  No GoHighLevel, em Settings → Business Profile (Location
+                  ID). É o location.id que o Workflow envia.
+                </span>
+              </label>
+              <label>
+                <span className="field-label">Número de WhatsApp do cliente</span>
+                <input
+                  name="connectedPhone"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="off"
+                  minLength={8}
+                  maxLength={32}
+                  placeholder="Ex.: +55 11 99999-0001"
+                  required
+                  aria-describedby="gohighlevel-whatsapp-help"
+                  disabled={pendingAction === "create"}
+                />
+                <span id="gohighlevel-whatsapp-help" className="field-help muted">
+                  É o WhatsApp atendido nesta localização (o seu), com DDI e
+                  DDD. Nunca o telefone do lead. Para outra localização, crie
+                  outra conexão.
+                </span>
+              </label>
+            </>
+          ) : null}
           <button
             className="button primary"
             type="submit"
@@ -453,6 +578,7 @@ export function InboundWebhookPanel({
       {oneTimeSecret?.provider === "unnichat" ? (
         <UnnichatEntrySetupPanel />
       ) : null}
+      {oneTimeSecret?.provider === "roichat" ? <RoichatSetupPanel /> : null}
 
       {notice ? (
         <div
@@ -470,14 +596,31 @@ export function InboundWebhookPanel({
             <div>
               <strong>Nenhum webhook configurado</strong>
               <p className="muted">
-                Crie uma conexão para receber o primeiro payload de teste.
+                Crie uma conexão para começar a receber os eventos.
               </p>
             </div>
           </div>
         ) : (
-          connections.map(({ overview, channels, detailState }) => {
+          connections.map(({ overview, channels, detailState, channelsState }) => {
             const connection = overview.connection;
             const connectionPending = pendingAction?.includes(connection.id);
+            // Fase 6.3b (SaaS #126): a ponte da Uazapi/WAHA só leva as regras
+            // de frase; o lead de anúncio entra direto pela conexão WhatsApp,
+            // então os contadores de entrada desta conexão não são medidos.
+            const isBridged =
+              connection.provider === "uazapi" ||
+              connection.provider === "waha";
+            const bridgedInstanceIds = isBridged
+              ? [
+                  ...new Set(
+                    channels.flatMap((channel) =>
+                      channel.whatsappInstanceId
+                        ? [channel.whatsappInstanceId]
+                        : [],
+                    ),
+                  ),
+                ]
+              : [];
 
             return (
               <details className="inbound-connection" key={connection.id}>
@@ -489,7 +632,7 @@ export function InboundWebhookPanel({
                     />
                     <div>
                       <strong>
-                        <PresentationMask placeholder="Conexao WhatsApp">
+                        <PresentationMask placeholder="Conexão WhatsApp">
                           {connection.displayName}
                         </PresentationMask>
                       </strong>
@@ -521,14 +664,14 @@ export function InboundWebhookPanel({
                     <div className="feedback-banner success" role="status">
                       <Send size={16} aria-hidden="true" />
                       <span>
-                        Envio automatico ativo somente nos canais habilitados.
+                        Envio automático ativo somente nos canais habilitados.
                       </span>
                     </div>
                   ) : null}
                   {detailState === "error" ? (
                     <p className="action-note warn">
-                      Parte dos dados desta conexao esta temporariamente
-                      indisponivel.
+                      Parte dos dados desta conexão está temporariamente
+                      indisponível.
                     </p>
                   ) : null}
                   <div className="inbound-counter-grid">
@@ -539,25 +682,86 @@ export function InboundWebhookPanel({
                     />
                     <ObservationCounter
                       label="CTWA pendente"
-                      value={overview.counters.eligibleUnresolved}
+                      value={
+                        isBridged ? null : overview.counters.eligibleUnresolved
+                      }
                       tone="warn"
                     />
                     <ObservationCounter
                       label="Sem CTWA"
-                      value={overview.counters.ignoredNoCtwa}
+                      value={isBridged ? null : overview.counters.ignoredNoCtwa}
                     />
                     <ObservationCounter
                       label="Duplicados"
-                      value={overview.counters.duplicate}
+                      value={isBridged ? null : overview.counters.duplicate}
                     />
                     <ObservationCounter
-                      label="Invalidos"
-                      value={overview.counters.invalid}
+                      label="Inválidos"
+                      value={isBridged ? null : overview.counters.invalid}
                       tone="error"
                     />
                   </div>
+                  {isBridged ? (
+                    <p className="muted inbound-counter-note">
+                      O lead de anúncio entra pela conexão WhatsApp; pendentes,
+                      sem CTWA, duplicados e inválidos não são medidos nesta
+                      conexão.
+                    </p>
+                  ) : null}
+                  {bridgedInstanceIds.map((whatsappInstanceId) => (
+                    <section
+                      className="inbound-instance-activity"
+                      aria-label="Atividade do número WhatsApp"
+                      key={whatsappInstanceId}
+                    >
+                      <span className="micro-label">Atividade do número</span>
+                      <WhatsappInstanceActivitySummary
+                        view={instanceActivities[whatsappInstanceId]}
+                        whatsappInstanceId={whatsappInstanceId}
+                      />
+                    </section>
+                  ))}
 
-                  {connection.provider === "meta_cloud" ? <p>Canal habilitado recebe eventos; a conexao precisa de envios automaticos ativos para enviar novos CTWAs. CTWA roteado nao significa enviado. Ativar envios automaticos nao recupera o historico.</p> : null}
+                  {connection.provider === "meta_cloud" ? <p>Com a conexão enviando, cada novo CTWA de um canal ativo e com rota válida vai para a Meta. CTWA roteado não significa enviado. O histórico anterior não é reenviado automaticamente.</p> : null}
+                  {connection.provider === "meta_cloud" ? (
+                    <MetaCloudAppCredentialsPanel
+                      connectionId={connection.id}
+                      metaApp={connection.metaApp}
+                      canManage={canManage}
+                      licenseLocked={licenseLocked}
+                    />
+                  ) : null}
+                  {connection.provider === "meta_cloud" ? (
+                    <MetaCloudWabaSubscriptionPanel
+                      connectionId={connection.id}
+                      canManage={canManage}
+                      licenseLocked={licenseLocked}
+                    />
+                  ) : null}
+                  {connection.provider === "gohighlevel" &&
+                  updateGoHighLevelTokenAction ? (
+                    <GoHighLevelTokenSection
+                      configured={
+                        connection.goHighLevel?.tokenConfigured === true
+                      }
+                      canManage={canManage && !licenseLocked}
+                      pending={pendingAction === `ghl-token-${connection.id}`}
+                      onSave={(token) =>
+                        runConnectionAction(
+                          `ghl-token-${connection.id}`,
+                          updateGoHighLevelTokenAction,
+                          { connectionId: connection.id, token },
+                        )
+                      }
+                      onRemove={() =>
+                        runConnectionAction(
+                          `ghl-token-${connection.id}`,
+                          updateGoHighLevelTokenAction,
+                          { connectionId: connection.id, remove: "1" },
+                        )
+                      }
+                    />
+                  ) : null}
                   {canManage ? (
                     <div className="inbound-connection-actions">
                       {connection.status === "observation" &&
@@ -569,7 +773,7 @@ export function InboundWebhookPanel({
                           onClick={() => {
                             if (
                               window.confirm(
-                                "Ativar o envio automatico? Apenas canais habilitados e com rota valida enviarao novos eventos.",
+                                "Ativar o envio desta conexão? Apenas canais ativos e com rota válida enviarão novos eventos.",
                               )
                             ) {
                               void runConnectionAction(
@@ -584,35 +788,11 @@ export function InboundWebhookPanel({
                           }}
                         >
                           <Send size={15} aria-hidden="true" />
-                          Ativar envios automaticos
+                          Ativar envio
                         </button>
                       ) : null}
-                      {connection.status === "production" ? (
-                        <button
-                          className="button"
-                          type="button"
-                          disabled={Boolean(connectionPending)}
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                "Voltar para observacao? Novas mensagens continuarao registradas, mas nao gerarao conversoes automaticas.",
-                              )
-                            ) {
-                              void runConnectionAction(
-                                `observation-${connection.id}`,
-                                setConnectionStatusAction,
-                                {
-                                  connectionId: connection.id,
-                                  status: "observation",
-                                },
-                              );
-                            }
-                          }}
-                        >
-                          <Pause size={15} aria-hidden="true" />
-                          Voltar para observacao
-                        </button>
-                      ) : null}
+                      {/* Fase 6.1c (produção direta): sem "voltar para
+                          observação"; para parar o envio, Pausar conexão. */}
                       <button
                         className="button"
                         type="button"
@@ -623,9 +803,12 @@ export function InboundWebhookPanel({
                             setConnectionStatusAction,
                             {
                               connectionId: connection.id,
+                              // Fase 6.1c: retomar volta a enviar.
                               status:
                                 connection.status === "paused"
-                                  ? "observation"
+                                  ? capabilities.productionEnabled
+                                    ? "production"
+                                    : "observation"
                                   : "paused",
                             },
                           )
@@ -637,30 +820,40 @@ export function InboundWebhookPanel({
                           <Pause size={15} aria-hidden="true" />
                         )}
                         {connection.status === "paused"
-                          ? "Retomar observacao"
+                          ? "Retomar conexão"
                           : "Pausar conexão"}
                       </button>
-                      <button
-                        className="button"
-                        type="button"
-                        disabled={Boolean(connectionPending)}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              "Gerar uma nova URL invalida a URL atual. Continuar?",
-                            )
-                          ) {
-                            void runConnectionAction(
-                              `rotate-${connection.id}`,
-                              rotateSecretAction,
-                              { connectionId: connection.id },
-                            );
-                          }
-                        }}
-                      >
-                        <RefreshCw size={15} aria-hidden="true" />
-                        Gerar nova URL
-                      </button>
+                      {connection.provider === "uazapi" ||
+                      connection.provider === "waha" ? (
+                        // Porte do #105 do SaaS (com a ponte WAHA): a ponte
+                        // recebe pelo webhook da conexão WhatsApp.
+                        <span className="muted">
+                          Esta conexão recebe pelo webhook da conexão
+                          WhatsApp; gerar URL aqui não se aplica.
+                        </span>
+                      ) : (
+                        <button
+                          className="button"
+                          type="button"
+                          disabled={Boolean(connectionPending)}
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                "Gerar uma nova URL inválida a URL atual. Continuar?",
+                              )
+                            ) {
+                              void runConnectionAction(
+                                `rotate-${connection.id}`,
+                                rotateSecretAction,
+                                { connectionId: connection.id },
+                              );
+                            }
+                          }}
+                        >
+                          <RefreshCw size={15} aria-hidden="true" />
+                          Gerar nova URL
+                        </button>
+                      )}
                       <button
                         className="button danger"
                         type="button"
@@ -668,7 +861,7 @@ export function InboundWebhookPanel({
                         onClick={() => {
                           if (
                             window.confirm(
-                              "Remover a conexao? O historico observado sera preservado.",
+                              "Remover a conexão? O histórico observado será preservado.",
                             )
                           ) {
                             void runConnectionAction(
@@ -688,9 +881,9 @@ export function InboundWebhookPanel({
                   <div className="inbound-channel-list">
                     <div className="inbound-channel-heading">
                       <span>Canal</span>
-                      <span>Numero conectado</span>
-                      <span>Prontidao</span>
-                      <span>Ultimo evento</span>
+                      <span>Número conectado</span>
+                      <span>Prontidão</span>
+                      <span>Último evento</span>
                     </div>
                     {canManage &&
                     allowsManualChannelRegistration(connection.provider) ? (
@@ -708,13 +901,20 @@ export function InboundWebhookPanel({
                         }
                       />
                     ) : null}
-                    {channels.length === 0 ? (
+                    {channels.length === 0 && channelsState === "error" ? (
+                      <p className="action-note warn inbound-channel-empty">
+                        Não foi possível carregar os números desta conexão
+                        agora. Recarregue a página em instantes.
+                      </p>
+                    ) : channels.length === 0 ? (
                       <p className="muted inbound-channel-empty">
                         {connection.provider === "data_crazy"
-                          ? "O canal aparece sozinho quando o primeiro webhook do Data Crazy chegar. Envie uma mensagem de teste para liberar as regras."
+                          ? "O canal aparece sozinho quando o primeiro webhook do Data Crazy chegar; a partir daí ele já envia e pode receber regras."
                           : connection.provider === "unnichat"
                             ? "Esta conexão ainda não tem o número do cliente. Remova-a e crie de novo informando o número de WhatsApp atendido pelo Unnichat."
-                            : "Nenhum canal cadastrado ainda. Cadastre o número conectado para liberar as regras de conversão antes do primeiro lead chegar."}
+                            : connection.provider === "roichat"
+                              ? "Esta conexão ainda não tem o número do cliente. Remova-a e crie de novo informando o número de WhatsApp atendido pelo ROI Chat."
+                              : "Nenhum canal cadastrado ainda. Cadastre o número conectado para criar as regras de conversão antes do primeiro lead chegar."}
                       </p>
                     ) : (
                       channels.map((channel) => {
@@ -729,7 +929,7 @@ export function InboundWebhookPanel({
                                 </PresentationMask>
                               </strong>
                               <span>
-                                <PresentationMask placeholder="Numero oculto">
+                                <PresentationMask placeholder="Número oculto">
                                   {channel.connectedPhone}
                                 </PresentationMask>
                               </span>
@@ -763,7 +963,7 @@ export function InboundWebhookPanel({
                                         activating &&
                                         connection.status === "production" &&
                                         !window.confirm(
-                                          "Ativar o envio deste canal? Novos CTWA com rota valida poderao ser enviados automaticamente.",
+                                          "Ativar o envio deste canal? Novos CTWA com rota válida poderão ser enviados automaticamente.",
                                         )
                                       ) {
                                         return;
@@ -819,20 +1019,25 @@ export function InboundWebhookPanel({
                   </div>
 
                   {connection.provider === "umbler" ||
-                  connection.provider === "unnichat" ? (
+                  connection.provider === "unnichat" ||
+                  connection.provider === "roichat" ? (
                     <section className="provider-conversion-summary">
                       <div className="provider-conversion-summary-icon">
                         <Settings2 size={18} aria-hidden="true" />
                       </div>
                       <div className="provider-conversion-summary-copy">
-                        <span className="eyebrow">Gatilhos de conversao</span>
+                        <span className="eyebrow">Gatilhos de conversão</span>
                         <strong>
                           {
-                            providerRules.filter(
-                              (rule) => rule.connectionId === connection.id,
+                            rulesCoveringConnection(
+                              providerRules,
+                              connection,
+                              allConnections.map(
+                                (item) => item.overview.connection,
+                              ),
                             ).length
                           }{" "}
-                          regra(s) nesta conexao
+                          regra(s) nesta conexão
                         </strong>
                         <span>
                           Crie e revise as regras na tela Conversões.
@@ -845,7 +1050,7 @@ export function InboundWebhookPanel({
                       >
                         {providerRulesEnabled
                           ? "Regras disponíveis"
-                          : "Regras indisponiveis"}
+                          : "Regras indisponíveis"}
                       </span>
                       <Link
                         className="button"
@@ -881,7 +1086,11 @@ export function InboundWebhookOneTimeSecretPanel({
   onDismiss: () => void;
 }) {
   const providerLabel = inboundWebhookProviderLabel(secret.provider);
-  const providerPreposition = secret.provider === "data_crazy" || secret.provider === "unnichat" ? "no" : "na";
+  const providerPreposition = secret.provider === "data_crazy" ||
+    secret.provider === "unnichat" ||
+    secret.provider === "roichat"
+      ? "no"
+      : "na";
   const showVerifyToken = secret.provider === "meta_cloud";
 
   return (
@@ -935,13 +1144,13 @@ export function InboundWebhookOneTimeSecretPanel({
       {showVerifyToken ? (
         <div className="inbound-webhook-secret-field">
           <span className="micro-label">
-            Verify token (token de verificacao)
+            Verify token (token de verificação)
           </span>
           <div className="inbound-webhook-secret-field-row">
             <input
               readOnly
               value={secret.verifyToken ?? ""}
-              aria-label="Token de verificacao Meta"
+              aria-label="Token de verificação Meta"
               data-presentation-sensitive-field="true"
             />
             <button
@@ -980,7 +1189,7 @@ function ChannelCreateForm({
         onClick={() => setOpen(true)}
       >
         <Plus size={15} aria-hidden="true" />
-        Cadastrar canal/numero
+        Cadastrar canal/número
       </button>
     );
   }
@@ -997,7 +1206,7 @@ function ChannelCreateForm({
       }}
     >
       <label>
-        <span className="field-label">Numero conectado</span>
+        <span className="field-label">Número conectado</span>
         <input
           value={connectedPhone}
           onChange={(event) => setConnectedPhone(event.target.value)}
@@ -1042,8 +1251,18 @@ function ObservationCounter({
 }: {
   label: string;
   tone?: "" | "success" | "warn" | "error";
-  value: number;
+  /** `null` = the provider does not measure this counter. */
+  value: number | null;
 }) {
+  if (value === null) {
+    return (
+      <div className="inbound-counter unmeasured" data-measured="false">
+        <span>{label}</span>
+        <strong>Não medido</strong>
+      </div>
+    );
+  }
+
   return (
     <div className={`inbound-counter${tone ? ` ${tone}` : ""}`}>
       <span>{label}</span>
@@ -1065,7 +1284,7 @@ function ChannelReadiness({
   return (
     <section
       className="inbound-readiness"
-      aria-label="Prontidao operacional do canal"
+      aria-label="Prontidão operacional do canal"
     >
       <div className="inbound-readiness-heading">
         <div className="inbound-readiness-title">
@@ -1133,18 +1352,18 @@ function ChannelReadiness({
         </ul>
       ) : (
         <p className="inbound-readiness-clear">
-          Rota e payload preservado prontos para a revisao operacional.
+          Rota e payload preservado prontos para a revisão operacional.
         </p>
       )}
       <p className="muted">
-        A prontidão da rota não ativa envios: a conexão ainda exige parser
-        certificado e produção habilitada. CTWA anteriores à ativação não são
-        enviados automaticamente.
+        Com a conexão e o canal enviando, cada novo CTWA com rota pronta vai
+        para a Meta. CTWA anteriores à ativação não são enviados
+        automaticamente.
       </p>
 
       {readiness.alreadyMaterializedCtwa > 0 ? (
         <p className="muted inbound-readiness-materialized">
-          {readiness.alreadyMaterializedCtwa} CTWA ja materializado(s).
+          {readiness.alreadyMaterializedCtwa} CTWA já materializado(s).
         </p>
       ) : null}
     </section>
@@ -1174,9 +1393,9 @@ function readinessStateLabel(
   const labels = {
     waiting: "Aguardando CTWA",
     blocked: "Bloqueado",
-    partial: "Prontidao parcial",
+    partial: "Prontidão parcial",
     ready: "Rota pronta",
-    complete: "Concluido",
+    complete: "Concluído",
   } as const;
 
   return labels[state];
@@ -1197,8 +1416,8 @@ function readinessBlockerLabel(
   readiness: InboundWebhookChannelDto["readiness"],
 ) {
   const labels = {
-    connection_paused: "A conexao de webhook esta pausada.",
-    channel_paused: "Este canal esta pausado.",
+    connection_paused: "A conexão de webhook está pausada.",
+    channel_paused: "Este canal está pausado.",
     route_not_configured: readiness.routingSource
       ? unnichatRouteNotConfiguredLabel(readiness)
       : "Configure ao menos uma rota Meta para este canal.",
@@ -1210,7 +1429,11 @@ function readinessBlockerLabel(
     ctwa_ad_unavailable: adUnavailableLabel(readiness.adUnavailableCtwa ?? 0),
     payload_unavailable: `${readiness.payloadUnavailableCtwa} CTWA não possuem mais payload disponível.`,
     payload_expiring_soon:
-      "O payload preservado mais proximo expira em menos de 48 horas.",
+      "O payload preservado mais próximo expira em menos de 48 horas.",
+    // Porte do #179: "Bloqueado" sempre com motivo.
+    ctwa_send_failed: `${readiness.sendFailedCtwa ?? 0} CTWA falharam ou foram ignorados no envio e não entram em um novo envio automático.`,
+    ctwa_in_progress: `${readiness.inProgressCtwa ?? 0} CTWA estão sendo processados agora. Aguarde alguns minutos e atualize a página.`,
+    ctwa_not_eligible: `${readiness.notEligibleCtwa ?? 0} CTWA foram descartados pela triagem (por exemplo, mensagem enviada pelo próprio número ou lead fora do rastreamento) e não serão enviados à Meta. Nenhuma ação é necessária.`,
   } as const;
 
   return labels[blocker];
@@ -1232,11 +1455,11 @@ function connectionStatusLabel(
   status: InboundWebhookConnectionOverviewDto["connection"]["status"],
 ) {
   if (status === "production") {
-    return "Envio automatico";
+    return "Envio automático";
   }
 
   if (status === "observation") {
-    return "Observando";
+    return "Envio desligado";
   }
 
   return "Pausada";
@@ -1250,7 +1473,7 @@ function formatDateTime(value: string | null): string {
   const date = new Date(value);
 
   if (Number.isNaN(date.getTime())) {
-    return "Data indisponivel";
+    return "Data indisponível";
   }
 
   return date.toLocaleString("pt-BR", {

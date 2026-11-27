@@ -14,6 +14,33 @@ export const inboundWebhookProviders = [
   // Fase 4b: atendimento por WhatsApp. A conexao nasce presa ao numero do
   // cliente (connectedPhone): o webhook de entrada nao traz id de canal.
   "unnichat",
+  // WAHA (motor GoWS): so existe aqui como release de parser (waha v2,
+  // certificada por migration) usada pelo receptor da conexao de WhatsApp
+  // (POST /webhooks/whatsapp/:id). Nao tem conexao de webhook generica.
+  "waha",
+  // Fase 6.5: plataforma de venda (como a Payt): so existe como release de
+  // parser (braip automation-v1, certificada por migration) das regras de
+  // venda recebidas pela URL unica. Sem conexao propria.
+  "braip",
+  // Fase 6.8: ROI Chat (WhatsApp API Oficial). Uma conexao = um numero = uma
+  // URL; a mesma URL recebe a entrada (CTWA) e a compra do lead.
+  "roichat",
+  // Fase 6.7: Yampi, plataforma de venda como a Braip (yampi automation-v1,
+  // certificada por migration). Liberada para todos os workspaces.
+  "yampi",
+  // Webhook / n8n: so existe como release de parser (webhook automation-v1,
+  // certificada por migration) das regras chamadas por uma automacao. O lead
+  // pode ter chegado por qualquer conexao de WhatsApp do workspace.
+  "webhook",
+  // GoHighLevel (porte do SaaS #128-#133 e #189): uma conexao = uma
+  // localizacao (location.id) = o numero de WhatsApp do cliente. A URL da
+  // conexao recebe a entrada do lead (Workflow com o contato do anuncio); as
+  // etapas do Workflow chamam a URL de cada regra "Etapa no GoHighLevel".
+  "gohighlevel",
+  // XMAX CRM: so existe como release de parser (xmax automation-v1, nasce
+  // EM OBSERVACAO) das regras chamadas pelas etapas da oportunidade. Nao cria
+  // lead nem tem conexao propria: o lead pago vem da conexao de WhatsApp.
+  "xmax",
 ] as const;
 export const inboundWebhookParserReleaseStatuses = [
   "observation_only",
@@ -105,6 +132,12 @@ export const inboundWebhookChannelReadinessBlockers = [
   "ctwa_ad_unavailable",
   "payload_unavailable",
   "payload_expiring_soon",
+  /** CTWA already queued/processing in a replay or production run. */
+  "ctwa_in_progress",
+  /** CTWA whose replay/production attempt failed or was skipped. */
+  "ctwa_send_failed",
+  /** CTWA ignored by triage (not eligible): nothing is sent to Meta. */
+  "ctwa_not_eligible",
 ] as const;
 
 export const inboundWebhookProviderSchema = z.enum(inboundWebhookProviders);
@@ -168,7 +201,7 @@ export const inboundWebhookDisplayNameSchema = z
   .min(2)
   .max(120)
   .refine((value) => !/[\u0000-\u001f\u007f<>]/u.test(value), {
-    message: "Nome de conexao invalido",
+    message: "Nome de conexão inválido",
   });
 
 // Numero de WhatsApp do cliente (nunca o telefone do lead de um webhook).
@@ -192,19 +225,47 @@ export const inboundWebhookConnectionCreateInputSchema = z
   .object({
     provider: inboundWebhookProviderSchema,
     displayName: inboundWebhookDisplayNameSchema,
-    // Fase 4b: obrigatorio so para Unnichat, cujo webhook de entrada e por
-    // conexao/numero e nao traz id de canal.
+    // Fase 4b: obrigatorio so para Unnichat e (Fase 6.8) ROI Chat, cujo
+    // webhook de entrada e por conexao/numero e nao traz id de canal.
     connectedPhone: inboundWebhookConnectedPhoneSchema.optional(),
+    // GoHighLevel (porte do SaaS #131): o id da localizacao (location.id),
+    // gravado no numero da conexao. E por ele que a entrada e as etapas do
+    // Workflow acham o numero; nunca e lido de outro campo do webhook.
+    providerChannelId: idSchema.optional(),
   })
   .superRefine((input, context) => {
-    if (input.provider === "unnichat" && !input.connectedPhone) {
+    const gohighlevel = input.provider === "gohighlevel";
+    const bindsPhone =
+      input.provider === "unnichat" ||
+      input.provider === "roichat" ||
+      gohighlevel;
+    if (bindsPhone && !input.connectedPhone) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["connectedPhone"],
-        message: "Informe o número de WhatsApp conectado ao Unnichat",
+        message:
+          input.provider === "roichat"
+            ? "Informe o número de WhatsApp conectado ao ROI Chat"
+            : gohighlevel
+              ? "Informe o número de WhatsApp da localização do GoHighLevel"
+              : "Informe o número de WhatsApp conectado ao Unnichat",
       });
     }
-    if (input.provider !== "unnichat" && input.connectedPhone !== undefined) {
+    if (gohighlevel && !input.providerChannelId) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["providerChannelId"],
+        message: "Informe o ID da localização do GoHighLevel (Location ID)",
+      });
+    }
+    if (!gohighlevel && input.providerChannelId !== undefined) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["providerChannelId"],
+        message: "Só o GoHighLevel usa o ID da localização",
+      });
+    }
+    if (!bindsPhone && input.connectedPhone !== undefined) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["connectedPhone"],
@@ -232,7 +293,7 @@ export const inboundWebhookChannelCreateInputSchema = z.object({
     .min(1)
     .max(32)
     .refine((value) => /\d{8,}/u.test(value.replace(/\D/gu, "")), {
-      message: "Informe um numero de telefone valido",
+      message: "Informe um número de telefone válido",
     }),
   channelName: inboundWebhookDisplayNameSchema.nullable().optional(),
 });
@@ -270,6 +331,50 @@ export const inboundWebhookParserReleaseSchema = z.object({
   updatedAt: dateTimeSchema,
 });
 
+/**
+ * Meta Cloud: App ID e App Secret do app Meta por conexão (agências com um
+ * app por BM de cliente). O segredo nunca volta da API: a tela só vê se ele
+ * existe e de onde vem. Resolução: o segredo da conexão; senão, o
+ * META_APP_SECRET do ambiente da API; senão, nenhum.
+ */
+export const metaCloudAppSecretSourceSchema = z.enum([
+  "connection",
+  "environment",
+  "none",
+]);
+
+export const inboundWebhookMetaAppSchema = z.object({
+  /** App ID salvo nesta conexão (não é segredo); null = não salvo. */
+  appId: z.string().nullable(),
+  /** true = esta conexão tem App Secret próprio salvo. */
+  appSecretConfigured: z.boolean(),
+  /** Qual segredo confere as assinaturas desta conexão agora. */
+  appSecretSource: metaCloudAppSecretSourceSchema,
+  appSecretUpdatedAt: dateTimeSchema.nullable(),
+});
+
+export const metaCloudAppIdSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{5,25}$/, "Informe o App ID do app Meta (somente números).");
+
+export const metaCloudAppSecretSchema = z
+  .string()
+  .trim()
+  .min(16, "Cole o App Secret completo do app Meta (Configurações do app → Básico).")
+  .max(128, "App Secret longo demais.")
+  .regex(
+    /^[\x21-\x7e]+$/,
+    "O App Secret não pode ter espaços, quebras de linha ou acentos.",
+  );
+
+export const metaCloudAppCredentialsInputSchema = z
+  .object({
+    appId: metaCloudAppIdSchema,
+    appSecret: metaCloudAppSecretSchema,
+  })
+  .strict();
+
 export const inboundWebhookConnectionSchema = z.object({
   id: idSchema,
   workspaceId: idSchema,
@@ -281,8 +386,12 @@ export const inboundWebhookConnectionSchema = z.object({
   productionActivatedAt: dateTimeSchema.nullable(),
   lastDeliveryAt: dateTimeSchema.nullable(),
   lastSuccessfulParseAt: dateTimeSchema.nullable(),
+  /** GoHighLevel only: whether the optional API token is saved (never the token). */
+  goHighLevel: z.object({ tokenConfigured: z.boolean() }).optional(),
   createdAt: dateTimeSchema,
   updatedAt: dateTimeSchema,
+  /** Só em conexões Meta Cloud; ausente ou null nos demais provedores. */
+  metaApp: inboundWebhookMetaAppSchema.nullable().optional(),
 });
 
 export const inboundWebhookConnectionListSchema = z.array(
@@ -366,7 +475,7 @@ function validateBackofficeInboundWebhookPeriod(
     context.addIssue({
       code: z.ZodIssueCode.custom,
       path: ["receivedUntil"],
-      message: "O fim do periodo deve ser posterior ao inicio",
+      message: "O fim do período deve ser posterior ao início",
     });
   }
 }
@@ -598,7 +707,7 @@ export const backofficeProviderConversionRolloutQuerySchema = z
       context.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["createdUntil"],
-        message: "O fim do periodo deve ser igual ou posterior ao inicio",
+        message: "O fim do período deve ser igual ou posterior ao início",
       });
     }
   });
@@ -783,6 +892,9 @@ export const inboundWebhookChannelReadinessSchema = z.object({
   unresolvedCtwa: z.number().int().nonnegative(),
   retainedCtwa: z.number().int().nonnegative(),
   retainedRoutedCtwa: z.number().int().nonnegative(),
+  inProgressCtwa: z.number().int().nonnegative().optional(),
+  sendFailedCtwa: z.number().int().nonnegative().optional(),
+  notEligibleCtwa: z.number().int().nonnegative().optional(),
   payloadUnavailableCtwa: z.number().int().nonnegative(),
   alreadyMaterializedCtwa: z.number().int().nonnegative(),
   nextPayloadExpiresAt: dateTimeSchema.nullable(),
@@ -1075,6 +1187,15 @@ export type InboundWebhookParserReleaseDto = z.infer<
 >;
 export type InboundWebhookConnectionDto = z.infer<
   typeof inboundWebhookConnectionSchema
+>;
+export type MetaCloudAppSecretSourceDto = z.infer<
+  typeof metaCloudAppSecretSourceSchema
+>;
+export type InboundWebhookMetaAppDto = z.infer<
+  typeof inboundWebhookMetaAppSchema
+>;
+export type MetaCloudAppCredentialsInputDto = z.infer<
+  typeof metaCloudAppCredentialsInputSchema
 >;
 export type InboundWebhookConnectionListDto = z.infer<
   typeof inboundWebhookConnectionListSchema

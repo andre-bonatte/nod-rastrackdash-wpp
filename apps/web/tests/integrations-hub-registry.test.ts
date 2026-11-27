@@ -81,13 +81,22 @@ describe("integration registry", () => {
         "data_crazy",
         "unnichat",
         "payt",
+        // Fase 6.5: Braip (same base as Payt, always offered).
+        "braip",
+        // Fase 6.8: ROI Chat (WhatsApp API Oficial, one URL per number).
+        "roichat",
+        // GoHighLevel (porte do SaaS e279af76): one connection per location.
+        "gohighlevel",
+        // Fase 6.7: Yampi (same base as Braip, open to every workspace).
+        "yampi",
         "kommo",
         "pipedrive",
+        // XMAX CRM: rule origin in Conversões, always offered.
+        "xmax",
         "meta",
       ].sort(),
     );
     for (const later of [
-      "gohighlevel",
       "guimo",
     ]) {
       expect(integrationProviderIds as readonly string[]).not.toContain(later);
@@ -147,22 +156,31 @@ describe("integration registry", () => {
       "uazapi_byo",
       "meta_cloud",
       "waha",
+      // Fase 6.8: next to WAHA and Meta Cloud.
+      "roichat",
+      // GoHighLevel (porte do SaaS): next to ROI Chat.
+      "gohighlevel",
       "zapi",
       "nod_api",
     ]);
-    // Only Uazapi (instance) and Cloud API create new WhatsApp connections.
+    // Uazapi, WAHA (GoWS) and Cloud API create new WhatsApp connections.
     expect(
       integrationProviders.filter((p) => p.comingSoon).map((p) => p.id),
-    ).toEqual(["waha", "zapi", "nod_api"]);
+    ).toEqual(["zapi", "nod_api"]);
+    const waha = integrationProviders.find((p) => p.id === "waha");
+    expect(waha?.description).toContain("motor GoWS");
+    expect(waha?.description).not.toContain("Em breve");
     expect(inTab("attendance")).toEqual([
       "umbler",
       "gupshup",
       "data_crazy",
       "unnichat",
       "payt",
+      "braip",
+      "yampi",
     ]);
     expect(inTab("ads")).toEqual(["meta"]);
-    expect(inTab("crm")).toEqual(["kommo", "pipedrive"]);
+    expect(inTab("crm")).toEqual(["kommo", "pipedrive", "xmax"]);
     expect(integrationTabForCategory("crm")).toBe("crm");
   });
 
@@ -320,7 +338,12 @@ describe("buildIntegrationCards", () => {
 
     const conversions = cardsForTab(cards, "attendance");
     expect(ids(conversions.active)).toEqual(["umbler"]);
-    expect(ids(conversions.available)).toEqual(["gupshup", "payt"]);
+    expect(ids(conversions.available)).toEqual([
+      "gupshup",
+      "payt",
+      "braip",
+      "yampi",
+    ]);
     expect(ids(cardsForTab(cards, "ads").active)).toEqual(["meta"]);
     expect(
       conversions.active.find((card) => card.id === "umbler")?.status.label,
@@ -331,7 +354,7 @@ describe("buildIntegrationCards", () => {
 
     const crm = cardsForTab(cards, "crm");
     expect(ids(crm.active)).toEqual(["kommo"]);
-    expect(ids(crm.available)).toEqual(["pipedrive"]);
+    expect(ids(crm.available)).toEqual(["pipedrive", "xmax"]);
     expect(crm.active[0].status.label).toBe("Ativa");
   });
 
@@ -350,7 +373,7 @@ describe("buildIntegrationCards", () => {
     );
     expect(
       withExisting.find((card) => card.id === "data_crazy")?.status.label,
-    ).toBe("Em teste");
+    ).toBe("Envio desligado");
   });
 
   it("keeps inbound cards, flagged, when the connections could not be read", () => {
@@ -511,6 +534,54 @@ describe("buildIntegrationCards", () => {
     });
     // Offered even though the API never lists Payt as a connection provider.
     expect(ids(buildIntegrationCards(snapshot()))).toContain("payt");
+  });
+
+  it("shows the XMAX card in the CRM tab from its rules, never as a connection", () => {
+    const find = (patch?: IntegrationHubSnapshot["xmax"]) =>
+      buildIntegrationCards(snapshot(patch ? { xmax: patch } : {})).find(
+        (card) => card.id === "xmax",
+      );
+
+    // Offered with no data at all (no gate), as "Disponível".
+    const none = find();
+    expect(none?.tab).toBe("crm");
+    expect(none?.category).toBe("crm");
+    expect(none?.name).toBe("XMAX");
+    expect(none?.logo).toBe("/integrations/xmax.svg");
+    expect(none?.state).toBe("available");
+    expect(none?.status).toEqual({ label: "Disponível", tone: "neutral" });
+    expect(none?.detail).toBeNull();
+    expect(none?.comingSoon).toBe(false);
+    expect(none?.description).toContain("CRM da XMAX");
+    expect(
+      ids(cardsForTab(buildIntegrationCards(snapshot()), "crm").available),
+    ).toContain("xmax");
+
+    const active = find({ loaded: true, ruleCount: 2, activeRuleCount: 2 });
+    expect(active?.state).toBe("active");
+    expect(active?.status).toEqual({ label: "Ativa", tone: "ok" });
+    expect(active?.detail).toBe("2 regras");
+    expect(
+      ids(
+        cardsForTab(
+          buildIntegrationCards(
+            snapshot({ xmax: { loaded: true, ruleCount: 1, activeRuleCount: 1 } }),
+          ),
+          "crm",
+        ).active,
+      ),
+    ).toContain("xmax");
+
+    const one = find({ loaded: true, ruleCount: 1, activeRuleCount: 1 });
+    expect(one?.detail).toBe("1 regra");
+
+    const paused = find({ loaded: true, ruleCount: 1, activeRuleCount: 0 });
+    expect(paused?.state).toBe("active");
+    expect(paused?.status).toEqual({ label: "Regras pausadas", tone: "warn" });
+
+    const unknown = find({ loaded: false, ruleCount: 0, activeRuleCount: 0 });
+    expect(unknown?.state).toBe("available");
+    expect(unknown?.status.label).toBe("Não foi possível verificar");
   });
 
   it("reflects the Meta connection state", () => {

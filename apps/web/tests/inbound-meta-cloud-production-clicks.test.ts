@@ -65,7 +65,7 @@ function props(): InboundWebhookPanelProps {
             organizationId: "waba",
             providerChannelId: "number",
             connectedPhone: "15550000001",
-            channelName: "Numero",
+            channelName: "Número",
             whatsappInstanceId: null,
             status: "active",
             productionActivatedAt: null,
@@ -116,7 +116,7 @@ describe("Meta Cloud production UI actions", () => {
     const p = props();
     render(createElement(InboundWebhookPanel, p));
     const button = screen.getByRole("button", {
-      name: "Ativar envios automaticos",
+      name: "Ativar envio",
       hidden: true,
     });
     vi.spyOn(window, "confirm")
@@ -139,26 +139,29 @@ describe("Meta Cloud production UI actions", () => {
       expect.stringContaining("novos eventos"),
     );
     expect(refresh).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/CTWA roteado nao significa enviado/)).toBeTruthy();
+    expect(screen.getByText(/CTWA roteado não significa enviado/)).toBeTruthy();
   });
   it("shows the actionable signing-secret rejection without changing connection state", async () => {
     const p = props();
     p.setConnectionStatusAction = vi.fn(async () => ({
       ok: false,
       message:
-        "Configure META_APP_SECRET do seu proprio app Meta no ambiente da API antes de enviar.",
+        "Preencha o App Secret do seu próprio app Meta nesta conexão (Integrações → cartão da conexão → “App do Meta desta conexão”) ou, se a instalação usa um único app Meta, o META_APP_SECRET na configuração da API, antes de enviar. Não use o segredo PalmUP nem cole segredos no chat.",
     }));
     render(createElement(InboundWebhookPanel, p));
     vi.spyOn(window, "confirm").mockReturnValue(true);
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", {
-          name: "Ativar envios automaticos",
+          name: "Ativar envio",
           hidden: true,
         }),
       );
     });
-    expect(screen.getByRole("alert").textContent).toContain("META_APP_SECRET");
+    const alert = screen.getByRole("alert").textContent ?? "";
+    expect(alert).toContain("App do Meta desta conexão");
+    expect(alert).toContain("META_APP_SECRET");
+    expect(alert).toContain("PalmUP");
     expect(refresh).not.toHaveBeenCalled();
   });
   it("only exposes recovery to the owner capability while retaining the observation/production distinction", () => {
@@ -188,7 +191,7 @@ describe("Meta Cloud production UI actions", () => {
     );
     expect(
       screen.queryByRole("button", {
-        name: "Ativar envios automaticos",
+        name: "Ativar envio",
         hidden: true,
       }),
     ).toBeNull();

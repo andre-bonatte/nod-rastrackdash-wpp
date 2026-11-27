@@ -35,6 +35,7 @@ export class WhatsappConnectionsController {
     @Inject(AuthService) private readonly authService: AuthService,
     @Inject(WorkspacesService)
     private readonly workspacesService: WorkspacesService,
+    @Inject(WhatsappConnectionsService)
     private readonly connections: WhatsappConnectionsService,
   ) {}
 
@@ -52,6 +53,29 @@ export class WhatsappConnectionsController {
     const context = await this.getContext(refreshToken);
     const connectionId = this.parse(connectionIdSchema.safeParse(id));
     return this.connections.getEditableConnection(context, connectionId);
+  }
+
+  /**
+   * Fase 6.3b (porte do SaaS #125): atividade da conexão (Uazapi BYO e WAHA).
+   * Só leitura, então continua liberada com a licença bloqueada.
+   */
+  @Get(":id/activity")
+  async activity(@AuthToken() refreshToken: string, @Param("id") id: string) {
+    const context = await this.getContext(refreshToken);
+    const connectionId = this.parse(connectionIdSchema.safeParse(id));
+    return this.connections.getActivity(context.workspaceId, connectionId);
+  }
+
+  /**
+   * Etiquetas da conexão Uazapi, lidas do servidor Uazapi do aluno (URL +
+   * token salvos na conexão). Só leitura, então continua liberada com a
+   * licença bloqueada. Nunca devolve o token.
+   */
+  @Get(":id/labels")
+  async labels(@AuthToken() refreshToken: string, @Param("id") id: string) {
+    const context = await this.getContext(refreshToken);
+    const connectionId = this.parse(connectionIdSchema.safeParse(id));
+    return this.connections.listLabels(context.workspaceId, connectionId);
   }
 
   @Post()
@@ -128,6 +152,22 @@ export class WhatsappConnectionsController {
     return this.connections.rotateWebhookToken(context, connectionId);
   }
 
+  /**
+   * WAHA (GoWS): salva o webhook direto na sessão da WAHA do aluno, com um
+   * token novo. Resposta: whatsappConnectionWebhookConfigureResultSchema.
+   */
+  @Post(":id/configure-webhook")
+  @HttpCode(200)
+  async configureWebhook(
+    @AuthToken() refreshToken: string,
+    @Param("id") id: string,
+  ) {
+    const context = await this.getContext(refreshToken);
+    this.enforceMutationRateLimit(context.userId);
+    const connectionId = this.parse(connectionIdSchema.safeParse(id));
+    return this.connections.configureWebhook(context, connectionId);
+  }
+
   @Delete(":id")
   @HttpCode(204)
   async deactivate(
@@ -168,7 +208,7 @@ export class WhatsappConnectionsController {
     const previous = this.lastMutationAtByUser.get(userId) ?? 0;
     if (now - previous < CONNECTION_MUTATION_MIN_INTERVAL_MS) {
       throw new HttpException(
-        "Muitas alteracoes de conexao WhatsApp. Aguarde alguns segundos.",
+        "Muitas alterações de conexão WhatsApp. Aguarde alguns segundos.",
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }

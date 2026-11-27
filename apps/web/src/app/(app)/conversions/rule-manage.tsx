@@ -1,12 +1,19 @@
 "use client";
 
 import type {
+  IntegrationDetectedProductDto,
+  IntegrationEndpointDto,
   ProviderConversionRuleCapabilitiesDto,
   ProviderConversionRuleDto,
   ProviderConversionRuleOriginDto,
 } from "@wpptrack/shared";
+import { formatMoney } from "@wpptrack/shared";
 import { Plus, Trash2, X } from "lucide-react";
 import { useMemo, useState } from "react";
+import {
+  RuleCurrencySelect,
+  useWorkspaceCurrency,
+} from "../../../components/workspace-currency";
 import { ProviderCatalogTestConsole } from "../settings/provider-catalog-test-console";
 import { ruleEventLabelForOrigin } from "./event-copy";
 import type { ProviderConversionRuleActionResult } from "./actions";
@@ -15,7 +22,8 @@ import type { ConversionConnection, ConversionNumber } from "./conversion-rules-
 import type { ComingSoonNumber } from "./conversions-data";
 import { conversionsLicenseLockedNote } from "./license-lock";
 import { MessagePhraseFields } from "./message-phrase-fields";
-import { ScopeStep, ValueFields } from "./new-rule-flow";
+import { ruleCurrencyHint, ScopeStep, ValueFields } from "./new-rule-flow";
+import { ValueSourceFields } from "./value-source-fields";
 import { ReceivedEvents } from "./received-events";
 import {
   buildRuleUpdatePayload,
@@ -24,6 +32,13 @@ import {
   type RuleEditDraft,
 } from "./rule-edit";
 import { RuleEndpoint } from "./rule-endpoint";
+import { loadGhlPipelinesAction } from "./actions";
+import { GhlStagePicker, type LoadGhlPipelines } from "./ghl-stage-picker";
+import { LeadSubmittedOverrideNotice } from "./lead-submitted-override";
+import {
+  ProductFilterPicker,
+  type SingleUrlActions,
+} from "../integrations/single-url/single-url-panels";
 
 type RuleAction = (formData: FormData) => Promise<ProviderConversionRuleActionResult>;
 
@@ -43,6 +58,12 @@ const automationOrigins: readonly ProviderConversionRuleOriginDto[] = [
   "automation_umbler",
   "automation_unnichat",
   "automation_payt",
+  "automation_braip",
+  "automation_roichat",
+  "automation_yampi",
+  "automation_webhook",
+  "automation_gohighlevel",
+  "automation_xmax",
 ];
 
 /**
@@ -58,7 +79,11 @@ export function ruleManageTabs(
     { id: "edit", label: "Editar" },
   ];
   if (automationOrigins.includes(origin)) {
-    tabs.push({ id: "endpoint", label: "Endereço e configuração" });
+    // Fase 6.8: a compra do ROI Chat chega pela URL de cada número
+    // (Integrações); a regra não tem endereço próprio para mostrar.
+    if (origin !== "automation_roichat") {
+      tabs.push({ id: "endpoint", label: "Endereço e configuração" });
+    }
     if (canManage) tabs.push({ id: "received", label: "Eventos recebidos" });
   }
   if (origin === "structured_catalog" && rule.catalog) {
@@ -71,15 +96,12 @@ export const unseenUrlWarning =
   "O novo endereço só aparece agora e o anterior já parou de funcionar. Copie e cole na plataforma antes de sair daqui.";
 
 export function deleteConfirmText(origin: ProviderConversionRuleOriginDto): string {
+  if (origin === "automation_roichat") {
+    return "A regra para de reconhecer as compras do ROI Chat na hora (as URLs dos números continuam recebendo as entradas). O histórico continua salvo. Não dá para desfazer.";
+  }
   return automationOrigins.includes(origin)
     ? "A regra para de reconhecer conversões na hora e o endereço dela deixa de funcionar. O histórico continua salvo. Não dá para desfazer."
     : "A regra para de reconhecer conversões na hora. O histórico continua salvo. Não dá para desfazer.";
-}
-
-function formatMoney(valueCents: number, currency: string): string {
-  return new Intl.NumberFormat("pt-BR", { style: "currency", currency }).format(
-    valueCents / 100,
-  );
 }
 
 /**
@@ -104,7 +126,27 @@ export function RuleManage({
   onSaved,
   onRemoved,
   onChanged,
+  integrationEndpoints = [],
+  paytProducts = [],
+  braipProducts = [],
+  yampiProducts = [],
+  singleUrlActions,
+  numbersUnavailable = false,
+  loadGhlPipelines = loadGhlPipelinesAction,
 }: {
+  /** GoHighLevel: lista pipelines/etapas da localização (padrão: a server action). */
+  loadGhlPipelines?: LoadGhlPipelines;
+  /** GET /channels de alguma conexão falhou: números incompletos. */
+  numbersUnavailable?: boolean;
+  /** Fase 5.3: URLs únicas/por evento do workspace (sem a chave). */
+  integrationEndpoints?: IntegrationEndpointDto[];
+  /** Fase 5.3: produtos vistos nas vendas da Payt (filtro de produto). */
+  paytProducts?: IntegrationDetectedProductDto[];
+  /** Fase 6.5: produtos vistos nas vendas da Braip (filtro de produto). */
+  braipProducts?: IntegrationDetectedProductDto[];
+  /** Fase 6.7: produtos vistos nas vendas da Yampi (filtro de produto). */
+  yampiProducts?: IntegrationDetectedProductDto[];
+  singleUrlActions?: SingleUrlActions;
   rule: ProviderConversionRuleDto;
   origin: ProviderConversionRuleOriginDto;
   numbers: ConversionNumber[];
@@ -195,6 +237,13 @@ export function RuleManage({
           <strong>Excluir “{name}”?</strong>
         </p>
         <p>{deleteConfirmText(origin)}</p>
+        {rule.unifiedIntoRuleId && !rule.numberRemoved ? (
+          <p className="action-note warn">
+            Esta regra foi unificada: a URL antiga dela encaminha os eventos
+            para a regra que vale para todos os números. Ao excluir, essa URL
+            deixa de funcionar.
+          </p>
+        ) : null}
         {deleteError ? (
           <p className="action-note warn" role="alert">
             {deleteError}
@@ -304,6 +353,11 @@ export function RuleManage({
             licenseLocked={licenseLocked}
             updateAction={actions.update}
             onSaved={onSaved}
+            paytProducts={paytProducts}
+            braipProducts={braipProducts}
+            yampiProducts={yampiProducts}
+            numbersUnavailable={numbersUnavailable}
+            loadGhlPipelines={loadGhlPipelines}
           />
         ) : null}
         {tab === "endpoint" ? (
@@ -319,6 +373,29 @@ export function RuleManage({
               onChanged?.();
             }}
             onDismiss={() => onDismissFreshUrl?.()}
+            singleUrlActions={singleUrlActions}
+            urlsCanManage={canManage}
+            licenseLocked={licenseLocked}
+            integrationEndpoint={
+              integrationEndpoints.find(
+                (endpoint) =>
+                  (origin === "automation_payt" &&
+                    endpoint.provider === "payt") ||
+                  (origin === "automation_braip" &&
+                    endpoint.provider === "braip") ||
+                  (origin === "automation_yampi" &&
+                    endpoint.provider === "yampi") ||
+                  (origin === "automation_unnichat" &&
+                    endpoint.provider === "unnichat" &&
+                    endpoint.eventName === rule.conversionRule.eventName) ||
+                  (origin === "automation_umbler" &&
+                    endpoint.provider === "umbler" &&
+                    endpoint.eventName === rule.conversionRule.eventName) ||
+                  (origin === "automation_gohighlevel" &&
+                    endpoint.provider === "gohighlevel" &&
+                    endpoint.eventName === rule.conversionRule.eventName),
+              ) ?? null
+            }
           />
         ) : null}
         {tab === "received" ? (
@@ -360,7 +437,19 @@ function RuleEditForm({
   licenseLocked,
   updateAction,
   onSaved,
+  paytProducts = [],
+  braipProducts = [],
+  yampiProducts = [],
+  numbersUnavailable = false,
+  loadGhlPipelines,
 }: {
+  loadGhlPipelines: LoadGhlPipelines;
+  numbersUnavailable?: boolean;
+  paytProducts?: IntegrationDetectedProductDto[];
+  /** Fase 6.5: produtos vistos nas vendas da Braip (filtro de produto). */
+  braipProducts?: IntegrationDetectedProductDto[];
+  /** Fase 6.7: produtos vistos nas vendas da Yampi (filtro de produto). */
+  yampiProducts?: IntegrationDetectedProductDto[];
   rule: ProviderConversionRuleDto;
   origin: ProviderConversionRuleOriginDto;
   numbers: ConversionNumber[];
@@ -378,7 +467,8 @@ function RuleEditForm({
   const [pending, setPending] = useState(false);
   const editCaps = ruleEditCapabilities(rule, origin);
   const definition = ruleOriginDefinition(origin);
-  const context = { numbers, connections, capabilities };
+  const workspaceCurrency = useWorkspaceCurrency();
+  const context = { numbers, connections, capabilities, workspaceCurrency };
   const disabled = !canManage || pending || licenseLocked;
 
   function patch(update: Partial<RuleEditDraft>) {
@@ -444,23 +534,73 @@ function RuleEditForm({
             <dt>Evento</dt>
             <dd>{ruleEventLabelForOrigin(origin, rule.conversionRule.eventName)}</dd>
           </div>
+          {origin === "automation_webhook" || origin === "automation_xmax" ? (
+            <div>
+              <dt>Alcance</dt>
+              <dd>Todos os números</dd>
+            </div>
+          ) : null}
         </dl>
         <p className="action-note">
           Para trocar a origem ou o evento, crie uma regra nova e exclua esta.
         </p>
+        <LeadSubmittedOverrideNotice
+          enabled={capabilities?.leadSubmittedRuleOverrideEnabled === true}
+          eventName={rule.conversionRule.eventName}
+          mode={rule.mode}
+        />
       </fieldset>
 
-      <ScopeStep
-        draft={draft}
-        numbers={numbers}
-        connections={connections}
-        capabilities={capabilities}
-        comingSoonNumbers={comingSoonNumbers}
-        onChange={patch}
-        disabled={disabled}
-        connectionLocked
-        legend="Números"
-      />
+      {/* Webhook / n8n: sempre todos os números (o alcance não muda). */}
+      {origin === "automation_webhook" || origin === "automation_xmax" ? null : (
+        <ScopeStep
+          draft={draft}
+          numbers={numbers}
+          connections={connections}
+          capabilities={capabilities}
+          comingSoonNumbers={comingSoonNumbers}
+          onChange={patch}
+          disabled={disabled}
+          connectionLocked
+          initialCrossConnection={rule.crossConnectionScope === true}
+          legend="Números"
+          numbersUnavailable={numbersUnavailable}
+        />
+      )}
+
+      {editCaps.productFilter ? (
+        <fieldset className="conversion-flow-fieldset" disabled={disabled}>
+          <legend>Produtos</legend>
+          <ProductFilterPicker
+            provider={
+              origin === "automation_braip"
+                ? "braip"
+                : origin === "automation_yampi"
+                  ? "yampi"
+                  : "payt"
+            }
+            products={
+              origin === "automation_braip"
+                ? braipProducts
+                : origin === "automation_yampi"
+                  ? yampiProducts
+                  : paytProducts
+            }
+            selected={draft.productCodes}
+            onChange={(productCodes) => patch({ productCodes })}
+            disabled={disabled}
+          />
+          <p className="action-note">
+            O valor de cada venda vem da própria{" "}
+            {origin === "automation_braip"
+              ? "Braip"
+              : origin === "automation_yampi"
+                ? "Yampi (só os produtos, sem frete e sem juros)"
+                : "Payt"}
+            .
+          </p>
+        </fieldset>
+      ) : null}
 
       {editCaps.messageValue ? (
         <fieldset className="conversion-flow-fieldset" disabled={disabled}>
@@ -477,6 +617,7 @@ function RuleEditForm({
             contactAvailable={numbers.some((number) =>
               contactMessageProviders(capabilities).includes(number.provider),
             )}
+            currency={draft.currency}
             onChange={(update) => patch(update)}
           />
         </fieldset>
@@ -512,7 +653,7 @@ function RuleEditForm({
               }
             >
               <option value="team">Equipe ou robô</option>
-              <option value="contact">Só o contato (só na Umbler)</option>
+              <option value="contact">Só o contato (Umbler e Uazapi)</option>
               <option value="both">Equipe, robô ou contato</option>
             </select>
           </label>
@@ -554,7 +695,55 @@ function RuleEditForm({
       {editCaps.value ? (
         <fieldset className="conversion-flow-fieldset" disabled={disabled}>
           <legend>Valor enviado à Meta</legend>
-          <ValueFields draft={draft} onChange={patch} />
+          {origin === "automation_webhook" ? (
+            <ValueSourceFields
+              name={`webhook-value-source-${rule.id}`}
+              eventName={rule.conversionRule.eventName}
+              source={draft.webhookValueSource}
+              value={draft.averageValue}
+              disabled={disabled}
+              onSourceChange={(webhookValueSource) =>
+                patch({ webhookValueSource })
+              }
+              onValueChange={(averageValue) => patch({ averageValue })}
+              showLegend={false}
+            />
+          ) : (
+            <>
+              <ValueFields
+                draft={draft}
+                onChange={patch}
+                fallback={origin === "automation_gohighlevel" && editCaps.ghlStage}
+              />
+              {origin === "automation_gohighlevel" && editCaps.ghlStage ? (
+                <small className="action-note">
+                  O valor enviado é o da oportunidade (lead_value). O valor
+                  fixo só vale quando a chamada vier sem valor.
+                </small>
+              ) : null}
+            </>
+          )}
+        </fieldset>
+      ) : null}
+
+      {editCaps.ghlStage ? (
+        <GhlStagePicker
+          connectionId={rule.connectionId}
+          value={draft.ghlStage}
+          onChange={(ghlStage) => patch({ ghlStage })}
+          load={loadGhlPipelines}
+          disabled={disabled}
+        />
+      ) : null}
+
+      {editCaps.currency ? (
+        <fieldset className="conversion-flow-fieldset" disabled={disabled}>
+          <legend>Moeda</legend>
+          <RuleCurrencySelect
+            value={draft.currency}
+            onChange={(currency) => patch({ currency })}
+            hint={ruleCurrencyHint(origin)}
+          />
         </fieldset>
       ) : null}
 

@@ -5,6 +5,7 @@ import type {
   ConversionAuditEventDetailDto,
   ConversionAuditPayloadSnapshotDto,
 } from "@wpptrack/shared";
+import { formatMoney } from "@wpptrack/shared";
 import {
   Braces,
   Check,
@@ -18,9 +19,11 @@ import { useEffect, useRef, useState } from "react";
 import { useFormStatus } from "react-dom";
 import { BackofficeActionForm } from "../../../components/backoffice-action-form";
 import { PresentationMask } from "../../../components/presentation-mask";
+import { SearchableSelect } from "../../../components/searchable-select";
 import { usePresentationMode } from "../../../components/presentation-mode-toggle";
 import { apiFetch } from "../../../lib/api";
-import { retryMetaEventAction } from "./actions";
+import { retryMetaEventAction, retryRejectedMetaEventAction } from "./actions";
+import { RETRY_REJECTED_WARNING } from "./retry-rejected-events";
 
 type AuditTab = "summary" | "source" | "request" | "response";
 
@@ -52,17 +55,157 @@ function stateChipClass(state: ConversionAuditDeliveryStateDto): string {
   return "event-chip";
 }
 
+/** Reasons the screen names itself (older APIs answer a generic text). */
+const auditReasonLabels: Record<string, string> = {
+  // Porte do SaaS #155: entry receipt; the provider rule sends the LeadSubmitted.
+  lead_submitted_deferred_to_rule:
+    "Lead recebido adiado: será enviado pela regra",
+};
+
+export function auditReasonLabel(
+  reasonCode: string | null | undefined,
+  reason: string,
+): string {
+  return (reasonCode && auditReasonLabels[reasonCode]) || reason;
+}
+
+/**
+ * Aba "Resposta Meta": o motivo legível da recusa (montado pela API só com
+ * código, subcódigo e identificador da Meta) acima do JSON guardado.
+ */
+export function MetaRejectionReason({
+  reasonCode,
+  reason,
+}: {
+  reasonCode: string | null | undefined;
+  reason: string | null | undefined;
+}) {
+  if (reasonCode !== "MetaCapiRejected" || !reason) return null;
+  return (
+    <div className="event-audit-reason">
+      <span className="micro-label">Motivo da recusa da Meta</span>
+      <strong>{reason}</strong>
+    </div>
+  );
+}
+
 function missingFieldLabel(field: string): string {
   const labels: Record<string, string> = {
-    phone_hash: "Telefone identificavel",
-    ad_id: "Anuncio de origem",
+    phone_hash: "Telefone identificável",
+    ad_id: "Anúncio de origem",
     ctwa_clid: "Identificador de clique",
-    value: "Valor da conversao",
+    value: "Valor da conversão",
     pixel_id: "Pixel Meta",
-    page_id: "Pagina Facebook",
+    page_id: "Página Facebook",
   };
 
   return labels[field] ?? field;
+}
+
+/**
+ * Tarefa 21: author and note of a manual conversion, shown on top of the
+ * "Entrada" tab (the note stays in the panel; it is never sent to Meta).
+ */
+export function ManualConversionNote({ payload }: { payload: unknown }) {
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    (payload as Record<string, unknown>).processingMode !== "manual_conversion"
+  )
+    return null;
+  const record = payload as Record<string, unknown>;
+  const author =
+    typeof record.createdByName === "string" ? record.createdByName : null;
+  const note = typeof record.note === "string" ? record.note : null;
+  const orderRef = typeof record.orderRef === "string" ? record.orderRef : null;
+  return (
+    <section className="event-audit-manual-note">
+      <span className="micro-label">
+        Registro manual{author ? ` por ${author}` : ""}
+      </span>
+      {orderRef ? <p>Pedido/venda: {orderRef}</p> : null}
+      <p>{note ?? "Sem observação."}</p>
+    </section>
+  );
+}
+
+type RetryDestination = NonNullable<
+  ConversionAuditEventDetailDto["retryDestinations"]
+>[number];
+
+/** Pixel já escolhido: o mais recente que não seja o da recusa. */
+export function defaultRetryDestinationId(
+  destinations: RetryDestination[],
+  refusedPixelId: string | null,
+): string {
+  return (
+    destinations.find((destination) => destination.pixelId !== refusedPixelId) ??
+    destinations[0]
+  )?.id ?? "";
+}
+
+/**
+ * "Reenviar recusado" de um evento: o pixel para onde vai o reenvio
+ * ("Enviar para"), com busca. O pixel da recusa aparece marcado.
+ */
+export function RejectedRetryForm({
+  destinations,
+  eventId,
+  refusedPixelId,
+  onSuccess,
+}: {
+  destinations: RetryDestination[];
+  eventId: string;
+  refusedPixelId: string | null;
+  onSuccess: () => void;
+}) {
+  const [destinationId, setDestinationId] = useState(() =>
+    defaultRetryDestinationId(destinations, refusedPixelId),
+  );
+  const choosing = destinations.length > 0;
+
+  return (
+    <BackofficeActionForm
+      action={retryRejectedMetaEventAction}
+      onSuccess={onSuccess}
+    >
+      <input name="eventId" type="hidden" value={eventId} />
+      {choosing ? (
+        <div className="event-audit-retry-pixel">
+          <span className="micro-label">Enviar para</span>
+          <SearchableSelect
+            name="conversionDestinationId"
+            value={destinationId}
+            options={destinations.map((destination) => ({
+              value: destination.id,
+              label: `${destination.pixelName} · ${destination.pixelId}${
+                destination.pixelId === refusedPixelId
+                  ? " (usado na recusa)"
+                  : ""
+              }`,
+              description: destination.pageName || undefined,
+            }))}
+            onValueChange={setDestinationId}
+            ariaLabel="Enviar para"
+            placeholder="Buscar pixel"
+            emptyMessage="Nenhum pixel encontrado"
+            sensitive
+            presentationPlaceholder="Pixel oculto"
+          />
+        </div>
+      ) : null}
+      <button
+        className="button ghost audit-retry-button"
+        disabled={choosing && !destinationId}
+        title={choosing && !destinationId ? "Escolha o pixel" : undefined}
+        type="submit"
+      >
+        <RefreshCw aria-hidden="true" size={16} />
+        Reenviar recusado
+      </button>
+    </BackofficeActionForm>
+  );
 }
 
 function JsonSnapshot({
@@ -111,8 +254,8 @@ function JsonSnapshot({
       {serialized && presentationMode ? (
         <div className="audit-payload-empty presentation-payload-hidden">
           <ShieldCheck aria-hidden="true" size={24} />
-          <strong>Payload oculto no modo de apresentacao</strong>
-          <span>Desative o modo para inspecionar os dados tecnicos.</span>
+          <strong>Payload oculto no modo de apresentação</strong>
+          <span>Desative o modo para inspecionar os dados técnicos.</span>
         </div>
       ) : serialized ? (
         <pre className="audit-json-viewer">
@@ -121,7 +264,7 @@ function JsonSnapshot({
       ) : (
         <div className="audit-payload-empty">
           <Braces aria-hidden="true" size={24} />
-          <strong>Nenhum payload disponivel</strong>
+          <strong>Nenhum payload disponível</strong>
           <span>{snapshot.label}</span>
         </div>
       )}
@@ -144,8 +287,8 @@ function RetrySubmitButton({
       disabled={pending}
       title={
         blocked
-          ? "Tentar enviar de novo com a conexao Meta atual"
-          : "Reenviar falha de comunicacao com a Meta"
+          ? "Tentar enviar de novo com a conexão Meta atual"
+          : "Reenviar falha de comunicação com a Meta"
       }
       type="submit"
     >
@@ -215,6 +358,7 @@ export function EventAuditDetails({
         ? {
             ...current,
             canRetry: false,
+            canRetryRejected: false,
             deliveryState: "queued",
             status: "ready_to_send",
             statusLabel: "Aguardando",
@@ -286,7 +430,7 @@ export function EventAuditDetails({
             <div className="event-audit-loading">Carregando auditoria...</div>
           ) : failed ? (
             <div className="event-audit-loading error">
-              Nao foi possivel carregar os detalhes deste evento.
+              Não foi possível carregar os detalhes deste evento.
             </div>
           ) : detail ? (
             <>
@@ -327,24 +471,47 @@ export function EventAuditDetails({
                         <dt>Pixel</dt>
                         <dd>
                           <PresentationMask placeholder="Pixel oculto">
-                            {detail.pixelId ?? "Nao resolvido"}
+                            {detail.pixelId ?? "Não resolvido"}
                           </PresentationMask>
                         </dd>
                       </div>
                       <div>
-                        <dt>Pagina</dt>
+                        <dt>Página</dt>
                         <dd>
-                          <PresentationMask placeholder="Pagina oculta">
-                            {detail.pageId ?? "Nao resolvida"}
+                          <PresentationMask placeholder="Página oculta">
+                            {detail.pageId ?? "Não resolvida"}
                           </PresentationMask>
                         </dd>
                       </div>
+                      {detail.valueCorrection ? (
+                        <div>
+                          <dt>Valor</dt>
+                          <dd>
+                            <PresentationMask placeholder="Valor oculto">
+                              {formatMoney(
+                                detail.valueCorrection.valueCents,
+                                detail.valueCorrection.currency,
+                              )}{" "}
+                              <small>
+                                valor corrigido (antes{" "}
+                                {formatMoney(
+                                  detail.valueCorrection.previousValueCents,
+                                  detail.valueCorrection.currency,
+                                )}
+                                )
+                              </small>
+                            </PresentationMask>
+                          </dd>
+                        </div>
+                      ) : null}
                     </dl>
 
                     {detail.reason ? (
                       <div className="event-audit-reason">
-                        <span className="micro-label">Motivo tecnico</span>
-                        <strong>{detail.reason}</strong>
+                        <span className="micro-label">Motivo técnico</span>
+                        <strong>
+                          {auditReasonLabel(detail.reasonCode, detail.reason)}
+                        </strong>
                         {detail.reasonCode ? (
                           <code>{detail.reasonCode}</code>
                         ) : null}
@@ -355,16 +522,16 @@ export function EventAuditDetails({
                       <div className="event-audit-retry">
                         {detail.deliveryState === "blocked" ? (
                           <span>
-                            <strong>Bloqueado pela conexao com a Meta</strong>
+                            <strong>Bloqueado pela conexão com a Meta</strong>
                             <small>
-                              Se a conexao ja foi ajustada, uma nova tentativa
-                              usa a configuracao atual e o mesmo identificador
+                              Se a conexão já foi ajustada, uma nova tentativa
+                              usa a configuração atual e o mesmo identificador
                               do evento.
                             </small>
                           </span>
                         ) : (
                           <span>
-                            <strong>Falha transitoria de comunicacao</strong>
+                            <strong>Falha transitória de comunicação</strong>
                             <small>
                               Uma nova tentativa reutiliza o mesmo
                               identificador do evento.
@@ -383,6 +550,37 @@ export function EventAuditDetails({
                       </div>
                     ) : null}
 
+                    {detail.canRetryRejected ? (
+                      <div
+                        className="event-audit-retry"
+                        data-retry-rejected="true"
+                      >
+                        <span>
+                          <strong>Recusado pela Meta</strong>
+                          <small>{RETRY_REJECTED_WARNING}</small>
+                          {detail.retryDestinations?.length ? (
+                            <small>
+                              Escolha o pixel certo. O reenvio vai para ele,
+                              com o mesmo identificador do evento.
+                            </small>
+                          ) : (
+                            <small>
+                              O reenvio usa o mesmo identificador do evento e
+                              o destino atual (do anúncio, do número, da conta
+                              ou da conexão); o destino, o pixel e a página da
+                              tentativa recusada não são reaproveitados.
+                            </small>
+                          )}
+                        </span>
+                        <RejectedRetryForm
+                          destinations={detail.retryDestinations ?? []}
+                          eventId={eventId}
+                          onSuccess={handleRetrySuccess}
+                          refusedPixelId={detail.pixelId}
+                        />
+                      </div>
+                    ) : null}
+
                     {detail.missingFields.length ? (
                       <div className="event-audit-missing">
                         <span className="micro-label">Dados ausentes</span>
@@ -398,13 +596,24 @@ export function EventAuditDetails({
                   </section>
                 ) : null}
                 {activeTab === "source" ? (
-                  <JsonSnapshot snapshot={detail.sourceSnapshot} />
+                  <>
+                    <ManualConversionNote
+                      payload={detail.sourceSnapshot.payload}
+                    />
+                    <JsonSnapshot snapshot={detail.sourceSnapshot} />
+                  </>
                 ) : null}
                 {activeTab === "request" ? (
                   <JsonSnapshot snapshot={detail.metaRequest} />
                 ) : null}
                 {activeTab === "response" ? (
-                  <JsonSnapshot snapshot={detail.metaResponse} />
+                  <>
+                    <MetaRejectionReason
+                      reasonCode={detail.reasonCode}
+                      reason={detail.reason}
+                    />
+                    <JsonSnapshot snapshot={detail.metaResponse} />
+                  </>
                 ) : null}
               </div>
             </>

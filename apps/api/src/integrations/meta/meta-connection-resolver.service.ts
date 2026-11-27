@@ -12,6 +12,7 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { PrismaService } from "../../common/prisma/prisma.service";
+import { isNormalizedRoutingEnabledFor } from "./meta-orphan-routes";
 import { MetaTokenEncryptionService } from "./meta-token-encryption.service";
 
 type EncryptedCredential = {
@@ -128,6 +129,8 @@ export class MetaConnectionResolverService {
         where: {
           workspaceId,
           active: true,
+          // Reporting-only breaker; CAPI/CTWA routes ignore this field.
+          reportingSyncBlockedAt: null,
           businessConnectionId: { not: null },
           businessConnection: {
             is: {
@@ -161,7 +164,7 @@ export class MetaConnectionResolverService {
       select: { status: true },
     });
     const activeAccounts = await this.prisma.metaReportingAccount.count({
-      where: { workspaceId, active: true },
+      where: { workspaceId, active: true, reportingSyncBlockedAt: null },
     });
 
     return legacy?.status === "connected" && activeAccounts > 0
@@ -196,14 +199,14 @@ export class MetaConnectionResolverService {
     });
 
     if (!account) {
-      throw new NotFoundException("Conta Meta ativa nao encontrada");
+      throw new NotFoundException("Conta Meta ativa não encontrada");
     }
 
     if (
       input.businessConnectionId &&
       account.businessConnectionId !== input.businessConnectionId
     ) {
-      throw new NotFoundException("Conta Meta ativa nao encontrada");
+      throw new NotFoundException("Conta Meta ativa não encontrada");
     }
 
     if (
@@ -216,7 +219,7 @@ export class MetaConnectionResolverService {
         account.businessConnectionId !== input.businessConnectionId
       ) {
         throw new ConflictException(
-          "A sincronizacao configurada exige a conta e a conexao Meta exatas",
+          "A sincronização configurada exige a conta e a conexão Meta exatas",
         );
       }
 
@@ -229,7 +232,7 @@ export class MetaConnectionResolverService {
       });
 
       if (!connection) {
-        throw new NotFoundException("Conexao Meta nao encontrada");
+        throw new NotFoundException("Conexão Meta não encontrada");
       }
 
       this.assertNormalizedConnectionActive(connection);
@@ -267,6 +270,12 @@ export class MetaConnectionResolverService {
     businessConnectionId?: string | null;
     conversionDestinationId?: string | null;
     requireNormalized?: boolean;
+    /**
+     * Pixel escolhido por uma pessoa no reenvio de um evento recusado: vale
+     * acima da rota do anúncio, da conta e da conexão. A autorização do
+     * destino na conta continua sendo conferida.
+     */
+    chosenConversionDestinationId?: string | null;
   }): Promise<ResolvedMetaCapiRoute> {
     const adAccountId =
       input.metaAccountId?.trim() ||
@@ -274,31 +283,44 @@ export class MetaConnectionResolverService {
     const legacy = await this.prisma.metaIntegration.findUnique({
       where: { workspaceId: input.workspaceId },
     });
+    const chosenId = input.chosenConversionDestinationId?.trim() || null;
     const explicitRoute = Boolean(
       input.requireNormalized ||
       input.businessConnectionId ||
-      input.conversionDestinationId,
+      // O reenvio grava o pixel escolhido como destino do evento: sozinho,
+      // ele não obriga o roteamento por BM.
+      (input.conversionDestinationId &&
+        input.conversionDestinationId !== chosenId),
     );
     const normalizedRequired =
       explicitRoute || Boolean(legacy?.advancedRoutingEnabled) || !legacy;
+    const chosenAccount = chosenId
+      ? await this.reportingAccountOfDestination(
+          input.workspaceId,
+          chosenId,
+          adAccountId,
+        )
+      : null;
     // Look up the event's account, including inactive rows. A revoked or paused
     // matching route must block rather than escaping through legacy credentials.
-    const account = adAccountId
-      ? await this.prisma.metaReportingAccount.findFirst({
-          where: { workspaceId: input.workspaceId, adAccountId },
-        })
-      : normalizedRequired
-        ? await this.onlyNormalizedReportingAccount(
-            input.workspaceId,
-            input.businessConnectionId,
-          )
-        : null;
+    const account = chosenAccount
+      ? chosenAccount
+      : adAccountId
+        ? await this.prisma.metaReportingAccount.findFirst({
+            where: { workspaceId: input.workspaceId, adAccountId },
+          })
+        : normalizedRequired
+          ? await this.onlyNormalizedReportingAccount(
+              input.workspaceId,
+              input.businessConnectionId,
+            )
+          : null;
 
     if (account && !account.active)
       throw new ConflictException("Conta Meta inativa");
 
     if (!normalizedRequired && !account?.businessConnectionId) {
-      return this.resolveLegacyCapiRoute(input.workspaceId);
+      return this.resolveLegacyCapiRoute(input.workspaceId, chosenId);
     }
 
     if (account?.businessConnectionId) {
@@ -306,7 +328,7 @@ export class MetaConnectionResolverService {
         input.businessConnectionId &&
         account.businessConnectionId !== input.businessConnectionId
       ) {
-        throw new NotFoundException("Rota Meta nao encontrada");
+        throw new NotFoundException("Rota Meta não encontrada");
       }
 
       const connection = await this.prisma.metaBusinessConnection.findFirst({
@@ -318,7 +340,7 @@ export class MetaConnectionResolverService {
       });
 
       if (!connection) {
-        throw new NotFoundException("Rota Meta nao encontrada");
+        throw new NotFoundException("Rota Meta não encontrada");
       }
 
       this.assertNormalizedConnectionActive(connection);
@@ -346,6 +368,7 @@ export class MetaConnectionResolverService {
               .conversionDestinationId
           : null;
       const destinationId =
+        chosenId ??
         currentAdDestinationId ??
         input.conversionDestinationId ??
         account.conversionDestinationId ??
@@ -353,7 +376,7 @@ export class MetaConnectionResolverService {
 
       if (!destinationId) {
         throw new ConflictException(
-          "Nenhum destino de conversao foi associado a esta conta Meta",
+          "Nenhum destino de conversão foi associado a esta conta Meta",
         );
       }
 
@@ -369,7 +392,7 @@ export class MetaConnectionResolverService {
 
       if (!destination) {
         throw new ConflictException(
-          "O destino de conversao desta conta precisa ser validado",
+          "O destino de conversão desta conta precisa ser validado",
         );
       }
 
@@ -380,7 +403,7 @@ export class MetaConnectionResolverService {
         input.conversionDestinationId !== destinationId
       )
         throw new ConflictException(
-          "O destino explicito difere da rota do anuncio",
+          "O destino explícito difere da rota do anúncio",
         );
       const allowed =
         await this.prisma.metaReportingAccountDestination.findMany({
@@ -400,7 +423,7 @@ export class MetaConnectionResolverService {
             destinationId === connection.defaultConversionDestinationId;
       if (!destinationAuthorized)
         throw new ConflictException(
-          "Destino nao autorizado para esta conta Meta",
+          "Destino não autorizado para esta conta Meta",
         );
 
       let accessToken = this.decrypt(connection.credential);
@@ -415,7 +438,7 @@ export class MetaConnectionResolverService {
         legacy.capiAccessTokenEncrypted
       ) {
         if (legacy.status !== "connected")
-          throw new ConflictException("Meta nao conectada");
+          throw new ConflictException("Meta não conectada");
         const dedicated = this.decrypt({
           encryptedAccessToken: legacy.capiAccessTokenEncrypted,
           tokenIv: legacy.capiTokenIv ?? "",
@@ -441,8 +464,8 @@ export class MetaConnectionResolverService {
 
     throw new ConflictException(
       adAccountId
-        ? "A conta atribuida ao evento nao possui uma rota Meta ativa"
-        : "Nao foi possivel determinar com seguranca qual conexao Meta deve enviar este evento",
+        ? "A conta atribuída ao evento não possui uma rota Meta ativa"
+        : "Não foi possível determinar com segurança qual conexão Meta deve enviar este evento",
     );
   }
 
@@ -485,15 +508,17 @@ export class MetaConnectionResolverService {
 
   private async resolveLegacyCapiRoute(
     workspaceId: string,
+    chosenConversionDestinationId?: string | null,
   ): Promise<ResolvedMetaCapiRoute> {
     const legacy = await this.getLegacyIntegration(workspaceId);
     const encryptedAccessToken =
       legacy.capiAccessTokenEncrypted ?? legacy.encryptedAccessToken;
     const tokenIv = legacy.capiTokenIv ?? legacy.tokenIv;
     const tokenTag = legacy.capiTokenTag ?? legacy.tokenTag;
+    // Sem roteamento por BM: o pixel escolhido no reenvio, senão o principal.
     const destination = await this.getLegacyDestination(
       workspaceId,
-      legacy.primaryConversionDestinationId,
+      chosenConversionDestinationId || legacy.primaryConversionDestinationId,
     );
 
     return {
@@ -554,6 +579,59 @@ export class MetaConnectionResolverService {
     return accounts.length === 1 ? accounts[0] : null;
   }
 
+  /**
+   * Conta ativa cuja conexão pode enviar ao pixel escolhido, a do evento
+   * primeiro. Mesma regra de autorização do envio: com lista de destinos
+   * permitidos, só ela vale; sem lista, o destino da conta ou o padrão da
+   * conexão.
+   */
+  private async reportingAccountOfDestination(
+    workspaceId: string,
+    conversionDestinationId: string,
+    adAccountId: string | null,
+  ) {
+    const accounts = await this.prisma.metaReportingAccount.findMany({
+      where: {
+        workspaceId,
+        active: true,
+        businessConnectionId: { not: null },
+      },
+    });
+    const ordered = [
+      ...accounts.filter((account) => account.adAccountId === adAccountId),
+      ...accounts.filter((account) => account.adAccountId !== adAccountId),
+    ];
+
+    for (const account of ordered) {
+      if (!account.active || !account.businessConnectionId) continue;
+      const allowed =
+        await this.prisma.metaReportingAccountDestination.findMany({
+          where: { workspaceId, reportingAccountId: account.id },
+        });
+      if (allowed.length > 0) {
+        if (
+          allowed.some(
+            (binding) =>
+              binding.active &&
+              binding.conversionDestinationId === conversionDestinationId,
+          )
+        )
+          return account;
+        continue;
+      }
+      if (account.conversionDestinationId === conversionDestinationId)
+        return account;
+      const connection = await this.prisma.metaBusinessConnection.findFirst({
+        where: { id: account.businessConnectionId, workspaceId },
+        select: { defaultConversionDestinationId: true },
+      });
+      if (connection?.defaultConversionDestinationId === conversionDestinationId)
+        return account;
+    }
+
+    return null;
+  }
+
   private async getLegacyIntegration(
     workspaceId: string,
   ): Promise<LegacyIntegration> {
@@ -562,7 +640,7 @@ export class MetaConnectionResolverService {
     })) as LegacyIntegration | null;
 
     if (!legacy || legacy.status !== "connected") {
-      throw new NotFoundException("Meta nao conectada");
+      throw new NotFoundException("Meta não conectada");
     }
 
     return legacy;
@@ -591,21 +669,7 @@ export class MetaConnectionResolverService {
   private async isNormalizedRoutingEnabled(
     workspaceId: string,
   ): Promise<boolean> {
-    const [normalizedConnections, legacy] = await Promise.all([
-      this.prisma.metaBusinessConnection.count({
-        where: { workspaceId },
-      }),
-      this.prisma.metaIntegration.findUnique({
-        where: { workspaceId },
-        select: { advancedRoutingEnabled: true },
-      }),
-    ]);
-
-    if (normalizedConnections === 0) {
-      return false;
-    }
-
-    return legacy ? legacy.advancedRoutingEnabled : true;
+    return isNormalizedRoutingEnabledFor(this.prisma, workspaceId);
   }
 
   private assertNormalizedConnectionActive(connection: {
@@ -619,7 +683,7 @@ export class MetaConnectionResolverService {
   }): void {
     if (connection.status !== "active") {
       throw new ConflictException(
-        "A conexao Meta desta conta esta pausada ou requer validacao",
+        "A conexão Meta desta conta está pausada ou requer validação",
       );
     }
 
@@ -630,7 +694,7 @@ export class MetaConnectionResolverService {
         connection.credential.expiresAt <= new Date())
     ) {
       throw new ConflictException(
-        "O token desta conexao Meta esta pausado ou requer validacao",
+        "O token desta conexão Meta está pausado ou requer validação",
       );
     }
   }
@@ -640,7 +704,7 @@ export class MetaConnectionResolverService {
       return this.encryption.decrypt(input);
     } catch {
       throw new BadRequestException(
-        "Nao foi possivel abrir a credencial Meta armazenada",
+        "Não foi possível abrir a credencial Meta armazenada",
       );
     }
   }

@@ -323,6 +323,8 @@ function makeHarness(initialUsers: UserState[] = []) {
     "inboundWebhookProductionItem",
     "inboundWebhookEvent",
     "inboundWebhookDelivery",
+    "integrationEndpointEvent",
+    "integrationEndpoint",
     "inboundWebhookChannelRoute",
     "inboundWebhookChannel",
     "inboundWebhookConnection",
@@ -450,7 +452,7 @@ function input(overrides: Partial<BackofficeWorkspaceCreateInputDto> = {}) {
   return {
     name: "Cliente Real",
     responsible: {
-      name: "Responsavel Real",
+      name: "Responsável Real",
       email: "responsavel@example.com",
     },
     reuseExistingUser: false,
@@ -639,7 +641,7 @@ describe("platform workspace access", () => {
     await expect(service.createWorkspace(input(), owner)).rejects.toMatchObject(
       {
         constructor: ConflictException,
-        message: "Email ja cadastrado",
+        message: "Email já cadastrado",
       },
     );
     expect(harness.state.workspaces).toHaveLength(0);
@@ -1165,6 +1167,9 @@ describe("platform workspace access", () => {
     before("delete:pipedriveConversionRule", "delete:pipedriveConnection");
     before("delete:pipedriveStageCatalog", "delete:pipedrivePipelineCatalog");
     before("delete:pipedrivePipelineCatalog", "delete:pipedriveConnection");
+    // Fase 5.3: receipts before their URL, both before the workspace.
+    before("delete:integrationEndpointEvent", "delete:integrationEndpoint");
+    before("delete:inboundWebhookDelivery", "delete:integrationEndpoint");
   });
 
   it("removes populated Kommo Restrict rows once, scoped to the confirmed workspace", async () => {

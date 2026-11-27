@@ -2,8 +2,30 @@ import { inboundParserProductionEligible } from "./inbound-webhook-parser-eligib
 import { createHash, randomUUID } from "node:crypto";
 import { buildProviderPurchaseIdentity } from "../conversion-rules/provider-purchase-identity";
 import { PAYT_LEAD_OTHER_CHANNEL_REASON } from "../conversion-rules/provider-purchase-routing";
-import { PROVIDER_RULE_OVERRIDDEN_REASON } from "../conversion-rules/provider-rule-scope";
+import {
+  observationDetailOf,
+  observedReprocessMessage,
+} from "../conversion-rules/provider-conversion-observation-detail";
+import {
+  PROVIDER_RULE_OVERRIDDEN_REASON,
+  providerRuleScope,
+  providerRuleSpansProviderConnections,
+} from "../conversion-rules/provider-rule-scope";
 import type { ProviderConversionManualReplayApproval } from "../conversion-rules/provider-conversion-orchestrator.service";
+
+/** Umbler/Unnichat rule "todas as conexões" (any connection of the provider). */
+function automationRuleSpansConnections(rule: {
+  scope?: string | null;
+  crossConnectionScope?: boolean | null;
+  conversionRule: { triggerType: string; eventName: string };
+  parserRelease?: { provider: string } | null;
+  connection?: { provider: string } | null;
+}): boolean {
+  return (
+    providerRuleScope(rule) === "all_numbers" &&
+    providerRuleSpansProviderConnections(rule)
+  );
+}
 import {
   BadRequestException,
   ConflictException,
@@ -11,6 +33,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   PayloadTooLargeException,
   ServiceUnavailableException,
   UnsupportedMediaTypeException,
@@ -31,7 +54,13 @@ import {
 import { PrismaService } from "../common/prisma/prisma.service";
 import { RUNTIME_ENV, type RuntimeEnv } from "../common/runtime/runtime.module";
 import {
+  PAYT_PRODUCT_NOT_IN_RULE_REASON,
+  WEBHOOK_LEAD_AMBIGUOUS_REASON,
+  WEBHOOK_LEAD_MULTIPLE_NUMBERS_REASON,
+  WEBHOOK_NOT_PAID_LEAD_REASON,
+  WEBHOOK_ORIGIN_UNRESOLVED_REASON,
   ProviderConversionObservationService,
+  type AutomationCallbackOrigin,
   type ProviderConversionAutomationObservationResult,
   type ProviderConversionEvaluationMode,
 } from "../conversion-rules/provider-conversion-observation.service";
@@ -52,26 +81,68 @@ import {
   UMBLER_AUTOMATION_V1_PARSER_VERSION,
 } from "./providers/umbler/umbler-automation-v1.parser";
 import {
-  parsePaytAutomationV1,
-  parsePaytSaleEventV1,
-  paytSaleEventNameOf,
-  type ParsedPaytAutomationV1,
-  PAYT_AUTOMATION_V1_PARSER_VERSION,
-} from "./providers/payt/payt-automation-v1.parser";
+  parseSaleEventV1,
+  parseSalePurchaseV1,
+  saleEventNameOf,
+  saleNotThisRuleErrorCode,
+  salesPlatformOf,
+  type ParsedSaleAutomationV1,
+} from "./providers/sales-platform-sale";
+import { normalizeBraipBody } from "./providers/braip/braip-body";
 import {
   parseUnnichatAutomationV1,
   type ParsedUnnichatAutomationV1,
   UNNICHAT_AUTOMATION_V1_PARSER_VERSION,
 } from "./providers/unnichat/unnichat-automation-v1.parser";
+import {
+  GOHIGHLEVEL_AUTOMATION_V1_PARSER_VERSION,
+  parseGoHighLevelAutomationV1,
+  type ParsedGoHighLevelAutomationV1,
+} from "./providers/gohighlevel/gohighlevel-automation-v1.parser";
+import { GoHighLevelPipelinesService } from "./gohighlevel-pipelines.service";
+import {
+  GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION,
+  GOHIGHLEVEL_PIPELINE_STAGE_NOT_IN_RULE,
+  GOHIGHLEVEL_VALUE_INVALID,
+  GOHIGHLEVEL_VALUE_MISSING,
+  parseGoHighLevelAutomationV2,
+} from "./providers/gohighlevel/gohighlevel-automation-v2.parser";
+import {
+  parseRoichatAutomationV1,
+  type ParsedRoichatAutomationV1,
+  ROICHAT_AUTOMATION_V1_NOT_PURCHASE,
+  ROICHAT_AUTOMATION_V1_PARSER_VERSION,
+  ROICHAT_PURCHASE_REPEAT_WINDOW_SECONDS,
+  ROICHAT_PURCHASE_REPEATED_REASON,
+} from "./providers/roichat/roichat-automation-v1.parser";
+import {
+  WEBHOOK_REPEAT_WINDOW_SECONDS,
+  type ParsedWebhookRuleAutomation,
+} from "./providers/webhook/webhook-automation-v1.parser";
+import {
+  parseWebhookFamilyForRule,
+  webhookFamilyParserVersion,
+} from "./providers/webhook/webhook-family";
+import { WEBHOOK_EVENT_REPEATED_REASON } from "../conversion-rules/webhook-purchase-dedupe";
 
-const publicEndpointNotFoundMessage = "Webhook nao encontrado";
-const publicPersistenceFailureMessage = "Webhook temporariamente indisponivel";
+const publicEndpointNotFoundMessage = "Webhook não encontrado";
+const publicPersistenceFailureMessage = "Webhook temporariamente indisponível";
 const fallbackDedupeWindowMs = 5 * 60 * 1_000;
 const ignoredUntrackedLeadReason = "ignored_untracked_lead";
 /** Parsed-but-not-for-this-rule callbacks: recorded as ignored, never invalid. */
 const ignoredParseErrors = new Set<string>([
   "payt_automation_v1_not_purchase",
   "payt_automation_v1_event_not_in_rule",
+  "braip_automation_v1_not_purchase",
+  "braip_automation_v1_event_not_in_rule",
+  ROICHAT_AUTOMATION_V1_NOT_PURCHASE,
+  "yampi_automation_v1_not_purchase",
+  "yampi_automation_v1_event_not_in_rule",
+  // GoHighLevel automation-v2: another pipeline/stage than the rule's filter.
+  GOHIGHLEVEL_PIPELINE_STAGE_NOT_IN_RULE,
+  // ... and a value-carrying event whose lead_value is missing/invalid.
+  GOHIGHLEVEL_VALUE_MISSING,
+  GOHIGHLEVEL_VALUE_INVALID,
 ]);
 const ignoredEmptyTemplateReason = "ignored_empty_template";
 const paytLeadOtherChannelMessage =
@@ -82,8 +153,11 @@ const overriddenBySpecificRuleMessage =
 const ownedByAnotherRuleReasons = new Set<string>([
   PAYT_LEAD_OTHER_CHANNEL_REASON,
   PROVIDER_RULE_OVERRIDDEN_REASON,
+  PAYT_PRODUCT_NOT_IN_RULE_REASON,
 ]);
 function ownedByAnotherRuleMessage(reasonCode: string | null | undefined) {
+  if (reasonCode === PAYT_PRODUCT_NOT_IN_RULE_REASON)
+    return "Venda de um produto fora do filtro desta regra";
   return reasonCode === PROVIDER_RULE_OVERRIDDEN_REASON
     ? overriddenBySpecificRuleMessage
     : paytLeadOtherChannelMessage;
@@ -96,6 +170,11 @@ function ownedByAnotherRuleMessage(reasonCode: string | null | undefined) {
  */
 const leadMatchingRecoverableReasons = new Set<string>([
   "payt_channel_missing_or_ambiguous",
+  // Webhook / n8n: more than one lead with the phone, origin number unknown
+  // or the current click with an entry on two numbers.
+  WEBHOOK_LEAD_AMBIGUOUS_REASON,
+  WEBHOOK_ORIGIN_UNRESOLVED_REASON,
+  WEBHOOK_LEAD_MULTIPLE_NUMBERS_REASON,
 ]);
 const visibleAutomationDeliveryWhere = {
   OR: [
@@ -204,6 +283,12 @@ type AutomationAuditDelivery = Prisma.InboundWebhookDeliveryGetPayload<{
   include: typeof automationAuditDeliveryInclude;
 }>;
 
+/**
+ * Production failure of an execution whose frozen decision does not match
+ * the stored callback. Recoverable by an explicit reprocess (fresh decision).
+ */
+const sourceEventMismatchReason = "provider_conversion_source_event_mismatch";
+
 type AutomationObservationStatus =
   | "observed"
   | "eligible"
@@ -223,10 +308,20 @@ type ParsedUnnichatAutomation = ParsedUnnichatAutomationV1 & {
   // event_name=Lead for every conversion type and must not decide it.
   eventName: ConversionEventNameDto;
 };
+/** Same shape as Unnichat: the event comes from the rule, never the payload. */
+type ParsedGoHighLevelAutomation = ParsedGoHighLevelAutomationV1 & {
+  provider: "gohighlevel";
+  automation: "crm_movement";
+  eventName: ConversionEventNameDto;
+};
 type ParsedAutomation =
   | ParsedUmblerAutomationV1
-  | ParsedPaytAutomationV1
-  | ParsedUnnichatAutomation;
+  | ParsedSaleAutomationV1
+  | ParsedUnnichatAutomation
+  | ParsedGoHighLevelAutomation
+  | ParsedRoichatAutomationV1
+  // Webhook / n8n: the event and the value source come from the rule.
+  | ParsedWebhookRuleAutomation;
 type AutomationParseResult =
   | { ok: true; value: ParsedAutomation }
   | { ok: false; errorCode: string };
@@ -246,6 +341,19 @@ export type InboundConversionAutomationIngestionResult = {
   observationStatus: AutomationObservationStatus;
 };
 
+/**
+ * Fase 5.3: what the rule itself decided for a routed callback (also when
+ * the delivery already existed), so the URL única never shows "routed" for
+ * a callback the rule ignored, gave to another rule, filtered or blocked.
+ * Internal only: never part of a public response.
+ */
+export type RoutedIngestionResult = InboundConversionAutomationIngestionResult & {
+  ruleOutcome: {
+    status: AutomationObservationStatus;
+    reasonCode: string | null;
+  } | null;
+};
+
 @Injectable()
 export class InboundConversionAutomationIngestionService {
   private readonly logger = new Logger(
@@ -261,23 +369,265 @@ export class InboundConversionAutomationIngestionService {
     private readonly productionQueue: InboundWebhookProductionQueueService,
     @Inject(ProviderConversionObservationService)
     private readonly conversionObservation: ProviderConversionObservationService,
+    // GoHighLevel automation-v2: current name of the rule's saved stage.
+    @Optional()
+    @Inject(GoHighLevelPipelinesService)
+    private readonly ghlStages?: GoHighLevelPipelinesService,
   ) {}
 
   async ingest(
     input: InboundConversionAutomationIngestionInput,
   ): Promise<InboundConversionAutomationIngestionResult> {
     this.assertFeatureEnabled();
-    const endpoint = await this.authenticateEndpoint(
+    const authenticated = await this.authenticateEndpoint(
       input.endpointId,
       input.token,
     );
-    const rawBody = this.requireJsonBody(input.contentType, input.rawBody);
-    const payload = JSON.parse(rawBody.toString("utf8")) as unknown;
-    const parsed = this.parseAutomation(endpoint, payload);
-    const providerAttempt = parseInboundWebhookProviderAttempt(
-      input.providerAttempt,
+    const endpoint = authenticated.endpoint;
+    // Braip (6.5): JSON or form-urlencoded, converted to canonical JSON.
+    const rawBody =
+      endpoint.providerRule.parserRelease.provider === "braip"
+        ? this.requireBraipBody(input.contentType, input.rawBody)
+        : this.requireJsonBody(input.contentType, input.rawBody);
+    if (authenticated.forwardedFrom) {
+      // The OLD URL keeps showing that it still receives ("Desativar URL
+      // antiga"), the unified rule's own URL does not move.
+      await this.touchForwardedEndpoint(authenticated.forwardedFrom);
+    }
+    const { ruleOutcome: _internal, ...result } = await this.ingestForEndpoint({
+      endpoint,
+      rawBody,
+      providerAttempt: parseInboundWebhookProviderAttempt(
+        input.providerAttempt,
+      ),
+      integrationEndpointId: null,
+      touchRuleEndpoint: !authenticated.forwardedFrom,
+      // The URL that was called names the connection (number) of the
+      // callback: the rule's own, or the OLD rule's for a forwarded URL.
+      origin: {
+        connectionId: (authenticated.forwardedFrom ?? endpoint).providerRule
+          .connectionId,
+        channelId: null,
+      },
+    });
+    return result;
+  }
+
+  /** Best effort: never fails a callback that is already authenticated. */
+  private async touchForwardedEndpoint(
+    endpoint: LoadedConversionEndpoint,
+  ): Promise<void> {
+    try {
+      await this.prisma.providerConversionRuleEndpoint.updateMany({
+        where: {
+          id: endpoint.id,
+          workspaceId: endpoint.workspaceId,
+          removedAt: null,
+        },
+        data: { lastDeliveryAt: new Date() },
+      });
+    } catch {
+      // The forwarded delivery itself carries the receipt.
+    }
+  }
+
+  /**
+   * Fase 5.3: a callback received by a workspace URL (URL única da Payt, URL
+   * por evento do Unnichat/Umbler) and routed to this rule. It takes EXACTLY
+   * the path of the rule's own URL (same ingress key, delivery, decision,
+   * gates, dedupe and manual replay), so the same callback arriving through
+   * both URLs is one delivery and at most one send. The rule's own URL may be
+   * disabled (publicUrlDisabledAt): it stays the internal anchor. Null when
+   * the rule can no longer receive callbacks.
+   */
+  async ingestRouted(input: {
+    workspaceId: string;
+    providerRuleId: string;
+    rawBody: Buffer;
+    providerAttempt: number | null;
+    integrationEndpointId: string;
+    /** Number the router proved (Umbler: channel.phone or single number). */
+    routedChannelId?: string | null;
+    /**
+     * "Tentar de novo": when the occurrence was first received. A sale from
+     * before the rule went to production stays observed, exactly as when it
+     * arrived (only the rule's explicit reprocess may send it).
+     */
+    occurrenceReceivedAt?: Date;
+    /**
+     * Fase 6.1a (porte do #159): connection and number the router proved for
+     * this callback (rules "todas as conexões" resolve it first).
+     */
+    origin?: AutomationCallbackOrigin | null;
+  }): Promise<RoutedIngestionResult | null> {
+    this.assertFeatureEnabled();
+    const endpoint = await this.loadRoutableEndpoint(
+      input.workspaceId,
+      input.providerRuleId,
     );
+    if (!endpoint) return null;
+    return this.ingestForEndpoint({
+      endpoint,
+      rawBody: input.rawBody,
+      providerAttempt: input.providerAttempt,
+      integrationEndpointId: input.integrationEndpointId,
+      routedChannelId: input.routedChannelId ?? null,
+      occurrenceReceivedAt: input.occurrenceReceivedAt,
+      origin: input.origin ?? null,
+    });
+  }
+
+  /**
+   * ROI Chat: a purchase received by the NUMBER's own URL (one connection per
+   * number) and routed to the rule "Compra no ROI Chat" that owns that
+   * number. Same path as the rule's own URL (delivery, decision, gates,
+   * replay); the origin is the URL's number, never guessed from the lead.
+   * Null when the rule can no longer receive callbacks.
+   */
+  async ingestFromConnection(input: {
+    workspaceId: string;
+    providerRuleId: string;
+    rawBody: Buffer;
+    providerAttempt: number | null;
+    origin: AutomationCallbackOrigin;
+  }): Promise<InboundConversionAutomationIngestionResult | null> {
+    this.assertFeatureEnabled();
+    const endpoint = await this.loadRoutableEndpoint(
+      input.workspaceId,
+      input.providerRuleId,
+    );
+    if (!endpoint) return null;
+    return this.ingestForEndpoint({
+      endpoint,
+      rawBody: input.rawBody,
+      providerAttempt: input.providerAttempt,
+      integrationEndpointId: null,
+      touchRuleEndpoint: false,
+      origin: input.origin,
+    });
+  }
+
+  /**
+   * ROI Chat 12h repeat guard (owner decision, 25/10/2026). The contract has
+   * no order id: the same lead, on the same number, with the same value and
+   * currency, arriving again within 12 hours is the SAME purchase resent; it
+   * is counted on the first delivery and never observed again. A different
+   * value/currency, another number or more than 12 hours later is a new
+   * purchase (repurchase is allowed). Production applies the same window to
+   * the frozen decisions (businessDedupePolicy), under its advisory lock.
+   */
+  /**
+   * Webhook / n8n without message_id: the same call (same lead, value and
+   * currency on this URL) within 12h is a resend, counted on the first
+   * delivery (the ROI Chat decision). Production applies the same window to
+   * the frozen decisions, under its advisory lock.
+   */
+  private async findWebhookRepeatedCall(input: {
+    endpoint: PublicConversionEndpoint;
+    fingerprint: string;
+    receivedAt: Date;
+  }): Promise<{ id: string; firstReceivedAt: Date } | null> {
+    try {
+      return await this.prisma.inboundWebhookDelivery.findFirst({
+        where: {
+          workspaceId: input.endpoint.workspaceId,
+          connectionId: input.endpoint.providerRule.connectionId,
+          providerRuleEndpointId: input.endpoint.id,
+          purpose: "conversion_automation",
+          firstReceivedAt: {
+            gte: new Date(
+              input.receivedAt.getTime() -
+                WEBHOOK_REPEAT_WINDOW_SECONDS * 1_000,
+            ),
+            lte: input.receivedAt,
+          },
+          normalizedSummary: {
+            path: ["webhookFingerprint"],
+            equals: input.fingerprint,
+          },
+        },
+        orderBy: [{ firstReceivedAt: "desc" }, { id: "desc" }],
+        select: { id: true, firstReceivedAt: true },
+      });
+    } catch {
+      throw new ServiceUnavailableException(publicPersistenceFailureMessage);
+    }
+  }
+
+  private async findRoichatRepeatedPurchase(input: {
+    endpoint: PublicConversionEndpoint;
+    parsed: ParsedRoichatAutomationV1;
+    channelId: string | null;
+    receivedAt: Date;
+  }): Promise<{ id: string; firstReceivedAt: Date } | null> {
+    if (!input.channelId) return null;
+    try {
+      return await this.prisma.inboundWebhookDelivery.findFirst({
+        where: {
+          workspaceId: input.endpoint.workspaceId,
+          provider: "roichat",
+          purpose: "conversion_automation",
+          firstReceivedAt: {
+            gte: new Date(
+              input.receivedAt.getTime() -
+                ROICHAT_PURCHASE_REPEAT_WINDOW_SECONDS * 1_000,
+            ),
+            lte: input.receivedAt,
+          },
+          AND: [
+            {
+              normalizedSummary: {
+                path: ["purchaseFingerprint"],
+                equals: input.parsed.purchaseFingerprint,
+              },
+            },
+            {
+              normalizedSummary: {
+                path: ["callbackOrigin", "channelId"],
+                equals: input.channelId,
+              },
+            },
+          ],
+        },
+        orderBy: [{ firstReceivedAt: "desc" }, { id: "desc" }],
+        select: { id: true, firstReceivedAt: true },
+      });
+    } catch {
+      throw new ServiceUnavailableException(publicPersistenceFailureMessage);
+    }
+  }
+
+  private async ingestForEndpoint(input: {
+    endpoint: PublicConversionEndpoint;
+    rawBody: Buffer;
+    providerAttempt: number | null;
+    /** Set when the callback came through a workspace URL (Fase 5.3). */
+    integrationEndpointId: string | null;
+    /** Router-proven number; undefined keeps the one stored on the delivery. */
+    routedChannelId?: string | null;
+    occurrenceReceivedAt?: Date;
+    /**
+     * Whether the rule's own URL counts this receipt. False for routed
+     * callbacks and for an old URL forwarded to the rule it was unified into
+     * (porte do #159). The per-rule URL's lastDeliveryAt tells the operator
+     * whether the OLD URL still receives ("Desativar URL antiga").
+     */
+    touchRuleEndpoint?: boolean;
+    origin?: AutomationCallbackOrigin | null;
+  }): Promise<RoutedIngestionResult> {
+    const routedChannelId = input.routedChannelId ?? undefined;
+    const { endpoint, rawBody, providerAttempt } = input;
+    const touchRuleEndpoint =
+      input.touchRuleEndpoint ?? input.integrationEndpointId === null;
+    const payload = JSON.parse(rawBody.toString("utf8")) as unknown;
+    // The arrival is read first: a ROI Chat purchase without event_time takes
+    // it as its time (re-evaluations pass the stored firstReceivedAt).
     const receivedAt = new Date();
+    await this.warmGhlStageName(endpoint);
+    const parsed = this.parseAutomation(endpoint, payload, receivedAt);
+    // When the occurrence happened for the production gate (a retry keeps
+    // the original receipt time); bookkeeping stays at "now".
+    const occurrenceReceivedAt = input.occurrenceReceivedAt ?? receivedAt;
     const ingressKey = parsed.ok
       ? this.parsedIngressKey(endpoint, parsed.value.externalExecutionKey)
       : this.fallbackIngressKey(endpoint, rawBody, receivedAt);
@@ -292,22 +642,115 @@ export class InboundConversionAutomationIngestionService {
         existing.id,
         providerAttempt,
         receivedAt,
+        touchRuleEndpoint,
       );
       if (parsed.ok) {
+        // The decision and the production check must read the SAME body:
+        // production re-parses the stored payload, so the resend is observed
+        // from what is stored (replaced by this resend only while no decision
+        // has been frozen for the occurrence).
+        const effective = await this.reconcileResentPayload({
+          endpoint,
+          deliveryId: existing.id,
+          rawBody,
+          receivedAt,
+          parsed: parsed.value,
+        });
         const observed = await this.observeAutomation({
           endpoint,
           deliveryId: existing.id,
           deliveryReceivedAt: existing.firstReceivedAt,
-          parsed: parsed.value,
+          parsed: effective.parsed,
+          origin: input.origin ?? null,
+          ...(effective.evaluationMode
+            ? { evaluationMode: effective.evaluationMode }
+            : {}),
+          routedChannelId,
         });
         await this.enqueueEligibleObservation(endpoint.workspaceId, observed);
+        return {
+          status: "accepted",
+          deliveryId: existing.id,
+          duplicate: true,
+          observationStatus: "duplicate",
+          ruleOutcome: {
+            status: this.automationObservationStatus(observed),
+            reasonCode: observed.reasonCode,
+          },
+        };
       }
       return {
         status: "accepted",
         deliveryId: existing.id,
         duplicate: true,
         observationStatus: "duplicate",
+        ruleOutcome: {
+          status: ignoredParseErrors.has(parsed.errorCode)
+            ? "ignored"
+            : "invalid_payload",
+          reasonCode: parsed.errorCode,
+        },
       };
+    }
+
+    if (
+      parsed.ok &&
+      parsed.value.provider === "webhook" &&
+      parsed.value.fingerprint &&
+      !parsed.value.hasMessageId
+    ) {
+      const repeated = await this.findWebhookRepeatedCall({
+        endpoint,
+        fingerprint: parsed.value.fingerprint,
+        receivedAt,
+      });
+      if (repeated) {
+        await this.recordDuplicate(
+          endpoint,
+          repeated.id,
+          providerAttempt,
+          receivedAt,
+          touchRuleEndpoint,
+        );
+        return {
+          status: "accepted",
+          deliveryId: repeated.id,
+          duplicate: true,
+          observationStatus: "duplicate",
+          ruleOutcome: {
+            status: "duplicate",
+            reasonCode: WEBHOOK_EVENT_REPEATED_REASON,
+          },
+        };
+      }
+    }
+
+    if (parsed.ok && parsed.value.provider === "roichat") {
+      const repeated = await this.findRoichatRepeatedPurchase({
+        endpoint,
+        parsed: parsed.value,
+        channelId: input.origin?.channelId ?? null,
+        receivedAt,
+      });
+      if (repeated) {
+        await this.recordDuplicate(
+          endpoint,
+          repeated.id,
+          providerAttempt,
+          receivedAt,
+          touchRuleEndpoint,
+        );
+        return {
+          status: "accepted",
+          deliveryId: repeated.id,
+          duplicate: true,
+          observationStatus: "duplicate",
+          ruleOutcome: {
+            status: "duplicate",
+            reasonCode: ROICHAT_PURCHASE_REPEATED_REASON,
+          },
+        };
+      }
     }
 
     const deliveryId = randomUUID();
@@ -322,8 +765,12 @@ export class InboundConversionAutomationIngestionService {
         deliveryId,
         ingressKey,
         providerAttempt,
+        integrationEndpointId: input.integrationEndpointId,
+        touchRuleEndpoint,
+        origin: input.origin ?? null,
         rawBodyLength: rawBody.length,
         receivedAt,
+        firstReceivedAt: occurrenceReceivedAt,
         encrypted,
         parsed: parsed.ok ? parsed.value : null,
         parseErrorCode: parsed.ok ? null : parsed.errorCode,
@@ -340,12 +787,14 @@ export class InboundConversionAutomationIngestionService {
             duplicate.id,
             providerAttempt,
             receivedAt,
+            touchRuleEndpoint,
           );
           return {
             status: "accepted",
             deliveryId: duplicate.id,
             duplicate: true,
             observationStatus: "duplicate",
+            ruleOutcome: null,
           };
         }
       }
@@ -354,29 +803,35 @@ export class InboundConversionAutomationIngestionService {
     }
 
     if (!parsed.ok) {
+      const observationStatus = ignoredParseErrors.has(parsed.errorCode)
+        ? ("ignored" as const)
+        : ("invalid_payload" as const);
       return {
         status: "accepted",
         deliveryId,
         duplicate: false,
-        observationStatus: ignoredParseErrors.has(parsed.errorCode)
-          ? "ignored"
-          : "invalid_payload",
+        observationStatus,
+        ruleOutcome: { status: observationStatus, reasonCode: parsed.errorCode },
       };
     }
 
     const observed = await this.observeAutomation({
       endpoint,
       deliveryId,
-      deliveryReceivedAt: receivedAt,
+      deliveryReceivedAt: occurrenceReceivedAt,
       parsed: parsed.value,
+      routedChannelId,
+      origin: input.origin ?? null,
     });
     await this.enqueueEligibleObservation(endpoint.workspaceId, observed);
 
+    const observationStatus = this.automationObservationStatus(observed);
     return {
       status: "accepted",
       deliveryId,
       duplicate: observed.reasonCode === "purchase_duplicate",
-      observationStatus: this.automationObservationStatus(observed),
+      observationStatus,
+      ruleOutcome: { status: observationStatus, reasonCode: observed.reasonCode },
     };
   }
 
@@ -495,7 +950,11 @@ export class InboundConversionAutomationIngestionService {
     }
 
     const payload = this.decryptAutomationPayload(delivery);
-    const parsed = this.parseAutomation(endpoint, payload);
+    const parsed = this.parseAutomation(
+      endpoint,
+      payload,
+      delivery.firstReceivedAt,
+    );
     if (!parsed.ok) {
       throw new ConflictException(
         "O payload não corresponde ao contrato de automação atual",
@@ -597,6 +1056,7 @@ export class InboundConversionAutomationIngestionService {
                 equals: true,
               },
             },
+            { status: "failed", reasonCode: sourceEventMismatchReason },
           ],
           sourceDelivery: {
             AND: [visibleAutomationDeliveryWhere],
@@ -835,7 +1295,7 @@ export class InboundConversionAutomationIngestionService {
       rule.conversionRule.triggerType !== "provider_automation" ||
       rule.connection.removedAt
     ) {
-      throw new NotFoundException("Regra de automacao Umbler nao encontrada");
+      throw new NotFoundException("Regra de automação Umbler não encontrada");
     }
 
     return endpoint;
@@ -853,7 +1313,7 @@ export class InboundConversionAutomationIngestionService {
       !config.conversionProductionEnabled
     ) {
       throw new ServiceUnavailableException(
-        "O processamento de conversoes da Umbler esta desativado",
+        "O processamento de conversões da Umbler está desativado",
       );
     }
     const endpoint = await this.requireAutomationEndpoint(
@@ -866,8 +1326,11 @@ export class InboundConversionAutomationIngestionService {
       !rule.productionActivatedAt ||
       !inboundParserProductionEligible(rule.parserRelease) ||
       rule.parserRelease.version !== UMBLER_AUTOMATION_V1_PARSER_VERSION ||
-      rule.connection.status !== "production" ||
-      !inboundParserProductionEligible(rule.connection.parserRelease)
+      // A rule for all Umbler/Unnichat numbers is gated per number (its
+      // connection only stores the deliveries); the others by their own.
+      (!automationRuleSpansConnections(rule) &&
+        (rule.connection.status !== "production" ||
+          !inboundParserProductionEligible(rule.connection.parserRelease)))
     ) {
       throw new ConflictException(
         "Ative o envio automático da regra antes de reprocessar callbacks",
@@ -892,7 +1355,7 @@ export class InboundConversionAutomationIngestionService {
       include: automationAuditDeliveryInclude,
     });
     if (!delivery) {
-      throw new NotFoundException("Callback nao encontrado nesta regra");
+      throw new NotFoundException("Callback não encontrado nesta regra");
     }
 
     return delivery;
@@ -1017,12 +1480,18 @@ export class InboundConversionAutomationIngestionService {
         deliveryNormalized?.paidLeadResolved === true,
       payloadAvailable,
       payloadExpiresAt: delivery.payloadExpiresAt.toISOString(),
+      observationDetail: observationDetailOf({
+        status,
+        reasonCode: execution?.reasonCode,
+        normalizedResult: execution?.normalizedResult,
+      }),
       reprocessable:
         payloadAvailable &&
         (execution
           ? ["observed", "eligible", "blocked"].includes(execution.status) ||
             (execution.status === "failed" &&
-              this.retryableTechnicalFailure(execution.normalizedResult))
+              (this.retryableTechnicalFailure(execution.normalizedResult) ||
+                this.sourceEventMismatchFailure(execution)))
           : decision?.decisionCode === "eligible" || leadMatchingBlock),
     };
   }
@@ -1081,9 +1550,16 @@ export class InboundConversionAutomationIngestionService {
         retryingFailure: false,
       });
     }
+    // A decision frozen from a body that is not the stored one (a provider
+    // resend before the payload reconciliation existed) fails production
+    // forever; reusing it would repeat the failure. Only for this reason the
+    // reprocess re-evaluates the stored body into a fresh decision. Every
+    // other failure keeps its frozen decision.
+    const sourceMismatch = this.sourceEventMismatchFailure(currentExecution);
     if (
       currentExecution?.status === "failed" &&
-      currentExecution.providerDecisionId
+      currentExecution.providerDecisionId &&
+      !sourceMismatch
     ) {
       if (!this.retryableTechnicalFailure(currentExecution.normalizedResult)) {
         return {
@@ -1106,7 +1582,11 @@ export class InboundConversionAutomationIngestionService {
     }
 
     const payload = this.decryptAutomationPayload(delivery);
-    const parsed = this.parseAutomation(endpoint, payload);
+    const parsed = this.parseAutomation(
+      endpoint,
+      payload,
+      delivery.firstReceivedAt,
+    );
     if (!parsed.ok) {
       return {
         deliveryId,
@@ -1122,6 +1602,15 @@ export class InboundConversionAutomationIngestionService {
       deliveryReceivedAt: delivery.firstReceivedAt,
       parsed: parsed.value,
       manualRecovery: true,
+      ...(sourceMismatch && currentExecution
+        ? {
+            evaluationMode: {
+              type: "reevaluate" as const,
+              requestKey: `source-mismatch-reprocess:${currentExecution.id}:${randomUUID()}`,
+              recordInitialWhenMissing: true,
+            },
+          }
+        : {}),
       // Production-mode explicit replay by an authorized manager: the
       // resulting eligible execution carries the approval (audited in the
       // same transaction) that lets the worker accept a callback received
@@ -1163,7 +1652,9 @@ export class InboundConversionAutomationIngestionService {
         executionId: observed.executionId,
         status: "blocked",
         reasonCode: observed.reasonCode,
-        message: this.manualReprocessBlockMessage(observed.reasonCode),
+        message: sourceMismatch
+          ? "Os dados salvos deste callback não identificam a compra neste número; reenvie o postback na plataforma para atualizar"
+          : this.manualReprocessBlockMessage(observed.reasonCode),
       };
     }
     if (observed.disposition === "observed") {
@@ -1172,7 +1663,29 @@ export class InboundConversionAutomationIngestionService {
         executionId: observed.executionId,
         status: "skipped",
         reasonCode: observed.reasonCode,
-        message: "A regra ainda permanece em observação",
+        message: observedReprocessMessage(observed.observationDetail),
+      };
+    }
+    // Sales platforms: re-evaluating a sale that is STILL observed returns
+    // its own observed execution through the observation purchase claim
+    // ("purchase_duplicate"). Nothing was sent: say why, not "não exige envio".
+    if (
+      observed.reasonCode === "purchase_duplicate" &&
+      currentExecution?.status === "observed" &&
+      observed.executionId === currentExecution.id
+    ) {
+      return {
+        deliveryId,
+        executionId: currentExecution.id,
+        status: "skipped",
+        reasonCode: currentExecution.reasonCode ?? observed.reasonCode,
+        message: observedReprocessMessage(
+          observationDetailOf({
+            status: currentExecution.status,
+            reasonCode: currentExecution.reasonCode,
+            normalizedResult: currentExecution.normalizedResult,
+          }),
+        ),
       };
     }
 
@@ -1225,7 +1738,11 @@ export class InboundConversionAutomationIngestionService {
       };
     }
     const payload = this.decryptAutomationPayload(delivery);
-    const parsed = this.parseAutomation(endpoint, payload);
+    const parsed = this.parseAutomation(
+      endpoint,
+      payload,
+      delivery.firstReceivedAt,
+    );
     if (!parsed.ok) {
       return {
         deliveryId,
@@ -1339,6 +1856,15 @@ export class InboundConversionAutomationIngestionService {
     };
   }
 
+  private sourceEventMismatchFailure(
+    execution: { status: string; reasonCode: string | null } | null,
+  ): boolean {
+    return (
+      execution?.status === "failed" &&
+      execution.reasonCode === sourceEventMismatchReason
+    );
+  }
+
   private retryableTechnicalFailure(
     normalizedResult: Prisma.JsonValue | null,
   ): boolean {
@@ -1392,6 +1918,37 @@ export class InboundConversionAutomationIngestionService {
     });
   }
 
+  /** Callback origin stored with the delivery (first receipt). */
+  private async storedCallbackOrigin(
+    endpoint: PublicConversionEndpoint,
+    deliveryId: string,
+  ): Promise<AutomationCallbackOrigin | null> {
+    try {
+      const delivery = await this.prisma.inboundWebhookDelivery.findFirst({
+        where: {
+          id: deliveryId,
+          workspaceId: endpoint.workspaceId,
+          connectionId: endpoint.providerRule.connectionId,
+          providerRuleEndpointId: endpoint.id,
+        },
+        select: { normalizedSummary: true },
+      });
+      const stored = this.jsonRecord(
+        this.jsonRecord(delivery?.normalizedSummary)?.callbackOrigin as
+          | Prisma.JsonValue
+          | undefined,
+      );
+      if (!stored || typeof stored.connectionId !== "string") return null;
+      return {
+        connectionId: stored.connectionId,
+        channelId:
+          typeof stored.channelId === "string" ? stored.channelId : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private jsonRecord(
     value: Prisma.JsonValue | null | undefined,
   ): Record<string, Prisma.JsonValue> | null {
@@ -1419,7 +1976,11 @@ export class InboundConversionAutomationIngestionService {
   private async authenticateEndpoint(
     endpointId: string,
     token: unknown,
-  ): Promise<PublicConversionEndpoint> {
+  ): Promise<{
+    endpoint: PublicConversionEndpoint;
+    /** Old URL of a rule merged by "Unificar" (its callbacks go to the target). */
+    forwardedFrom: PublicConversionEndpoint | null;
+  }> {
     let endpoint: PublicConversionEndpoint | null;
     try {
       endpoint = asBoundEndpoint(
@@ -1437,24 +1998,70 @@ export class InboundConversionAutomationIngestionService {
       token,
     );
     const rule = endpoint?.providerRule;
-    // Payt rules intentionally sit on the WhatsApp connection of their
-    // numbers. The persisted parser release, not that connection's provider,
-    // identifies the callback contract.
-    const isPaytAutomation =
-      rule?.parserRelease.provider === "payt" &&
-      rule?.parserRelease.version === PAYT_AUTOMATION_V1_PARSER_VERSION;
+    // Sales-platform rules (Payt, Braip) intentionally sit on the WhatsApp
+    // connection of their numbers. The persisted parser release, not that
+    // connection's provider, identifies the callback contract.
+    const isPaytAutomation = salesPlatformOf(rule?.parserRelease) !== null;
+
+    // "Unificar" of automations (21/10/2026): the merged rule is paused and
+    // linked to the rule for all numbers. Its OLD URL keeps working: the
+    // callback is handed to the unified rule (same ingress key as the
+    // per-event URL, so both URLs collapse into one delivery).
+    if (
+      endpoint &&
+      rule &&
+      tokenMatches &&
+      endpoint.removedAt === null &&
+      endpoint.publicUrlDisabledAt == null &&
+      rule.removedAt === null &&
+      !rule.conversionRule.active &&
+      rule.unifiedIntoProviderRuleId &&
+      rule.conversionRule.triggerType === "provider_automation" &&
+      !isPaytAutomation &&
+      (rule.connection.provider === "umbler" ||
+        rule.connection.provider === "unnichat") &&
+      rule.connection.removedAt === null &&
+      ["observation", "production"].includes(rule.connection.status) &&
+      rule.parserRelease.status !== "retired"
+    ) {
+      const target = await this.loadRoutableEndpoint(
+        endpoint.workspaceId,
+        rule.unifiedIntoProviderRuleId,
+      );
+      if (
+        target &&
+        target.providerRule.parserRelease.provider ===
+          rule.parserRelease.provider &&
+        target.providerRule.conversionRule.eventName ===
+          rule.conversionRule.eventName
+      ) {
+        return { endpoint: target, forwardedFrom: endpoint };
+      }
+    }
 
     if (
       !endpoint ||
       !rule ||
       !tokenMatches ||
       endpoint.removedAt !== null ||
+      // Fase 5.3, "Desativar URL antiga": only this public address is closed
+      // (same generic 404); the rule keeps receiving through the workspace URL.
+      endpoint.publicUrlDisabledAt != null ||
       rule.removedAt !== null ||
       !rule.conversionRule.active ||
       rule.conversionRule.triggerType !== "provider_automation" ||
       (!isPaytAutomation &&
+        // Webhook / n8n (and XMAX CRM, same model): anchored on any
+        // WhatsApp connection, URL per rule.
+        rule.parserRelease.provider !== "webhook" &&
+        rule.parserRelease.provider !== "xmax" &&
         rule.connection.provider !== "umbler" &&
-        rule.connection.provider !== "unnichat") ||
+        rule.connection.provider !== "unnichat" &&
+        // GoHighLevel: the Workflow's Webhook action calls the rule URL.
+        rule.connection.provider !== "gohighlevel" &&
+        // Fase 6.8: the ROI Chat rule's own URL is born disabled (the
+        // purchase arrives on the number URL); kept here for parity.
+        rule.connection.provider !== "roichat") ||
       rule.connection.removedAt !== null ||
       !["observation", "production"].includes(rule.connection.status) ||
       rule.parserRelease.status === "retired"
@@ -1462,6 +2069,52 @@ export class InboundConversionAutomationIngestionService {
       throw new NotFoundException(publicEndpointNotFoundMessage);
     }
 
+    return { endpoint, forwardedFrom: null };
+  }
+
+  /**
+   * Fase 5.3: internal lookup for a routed callback. The same validity checks
+   * as the public URL (rule live and active, automation trigger, supported
+   * contract, connection live, parser not retired) except the token and the
+   * per-rule URL switch.
+   */
+  private async loadRoutableEndpoint(
+    workspaceId: string,
+    providerRuleId: string,
+  ): Promise<PublicConversionEndpoint | null> {
+    let endpoint: PublicConversionEndpoint | null;
+    try {
+      endpoint = asBoundEndpoint(
+        await this.prisma.providerConversionRuleEndpoint.findFirst({
+          where: { workspaceId, providerRuleId, removedAt: null },
+          include: publicEndpointInclude,
+        }),
+      );
+    } catch {
+      throw new ServiceUnavailableException(publicPersistenceFailureMessage);
+    }
+    const rule = endpoint?.providerRule;
+    const isPaytAutomation = salesPlatformOf(rule?.parserRelease) !== null;
+    if (
+      !endpoint ||
+      !rule ||
+      rule.removedAt !== null ||
+      !rule.conversionRule.active ||
+      rule.conversionRule.triggerType !== "provider_automation" ||
+      (!isPaytAutomation &&
+        rule.parserRelease.provider !== "webhook" &&
+        rule.parserRelease.provider !== "xmax" &&
+        rule.connection.provider !== "umbler" &&
+        rule.connection.provider !== "unnichat" &&
+        rule.connection.provider !== "gohighlevel" &&
+        // Fase 6.8: the ROI Chat purchase routed from the number URL.
+        rule.connection.provider !== "roichat") ||
+      rule.connection.removedAt !== null ||
+      !["observation", "production"].includes(rule.connection.status) ||
+      rule.parserRelease.status === "retired"
+    ) {
+      return null;
+    }
     return endpoint;
   }
 
@@ -1476,7 +2129,7 @@ export class InboundConversionAutomationIngestionService {
       );
     }
     if (!rawBody || rawBody.length === 0) {
-      throw new BadRequestException("Payload JSON obrigatorio");
+      throw new BadRequestException("Payload JSON obrigatório");
     }
     if (rawBody.length > MAX_INBOUND_WEBHOOK_PAYLOAD_BYTES) {
       throw new PayloadTooLargeException("Payload do webhook excede o limite");
@@ -1484,40 +2137,82 @@ export class InboundConversionAutomationIngestionService {
     try {
       JSON.parse(rawBody.toString("utf8"));
     } catch {
-      throw new BadRequestException("Payload JSON invalido");
+      throw new BadRequestException("Payload JSON inválido");
     }
     return rawBody;
+  }
+
+  /** Braip (6.5): JSON or form-urlencoded, converted to canonical JSON. */
+  private requireBraipBody(
+    contentType: string | undefined,
+    rawBody: Buffer | undefined,
+  ): Buffer {
+    if (!rawBody || rawBody.length === 0) {
+      throw new BadRequestException("Payload obrigatório");
+    }
+    if (rawBody.length > MAX_INBOUND_WEBHOOK_PAYLOAD_BYTES) {
+      throw new PayloadTooLargeException("Payload do webhook excede o limite");
+    }
+    const normalized = normalizeBraipBody(contentType, rawBody);
+    if (!normalized.ok) {
+      if (normalized.errorCode === "braip_body_unsupported") {
+        throw new UnsupportedMediaTypeException(
+          "Webhook requer JSON ou application/x-www-form-urlencoded",
+        );
+      }
+      throw new BadRequestException("Payload inválido");
+    }
+    return normalized.body;
+  }
+
+  /** Refreshes the cached current name of the rule's GHL stage (never throws). */
+  private async warmGhlStageName(
+    endpoint: PublicConversionEndpoint,
+  ): Promise<void> {
+    const rule = endpoint.providerRule;
+    if (
+      !this.ghlStages ||
+      rule.parserRelease.provider !== "gohighlevel" ||
+      !rule.ghlStageId ||
+      !rule.connectionId
+    )
+      return;
+    await this.ghlStages.warmStageNames(endpoint.workspaceId, rule.connectionId);
   }
 
   private parseAutomation(
     endpoint: PublicConversionEndpoint,
     payload: unknown,
+    // Arrival of the stored postback (re-evaluation); live ingestion = now.
+    receivedAt?: Date,
   ): AutomationParseResult {
     const rule = endpoint.providerRule;
-    if (
-      rule.parserRelease.provider === "payt" &&
-      rule.parserRelease.version === PAYT_AUTOMATION_V1_PARSER_VERSION
-    ) {
-      // A Payt postback may be Purchase, InitiateCheckout or CartAbandoned. A
-      // rule only takes its own event; any other one is ignored (never an
-      // error), exactly like a non-purchase on a Purchase rule.
-      const notThisRule =
-        rule.conversionRule.eventName === "Purchase"
-          ? "payt_automation_v1_not_purchase"
-          : "payt_automation_v1_event_not_in_rule";
+    const salesPlatform = salesPlatformOf(rule.parserRelease);
+    if (salesPlatform) {
+      // A sales-platform postback (Payt, Braip) may be Purchase,
+      // InitiateCheckout or CartAbandoned. A rule only takes its own event;
+      // any other one is ignored (never an error), exactly like a
+      // non-purchase on a Purchase rule.
+      const notThisRule = saleNotThisRuleErrorCode(
+        salesPlatform,
+        rule.conversionRule.eventName,
+      );
       // Classify the event FIRST: a postback of another event (or of an
       // unsupported status) is ignored before identity/phone/value are
       // judged.
-      if (paytSaleEventNameOf(payload) !== rule.conversionRule.eventName) {
+      if (
+        saleEventNameOf(salesPlatform, payload) !==
+        rule.conversionRule.eventName
+      ) {
         return { ok: false, errorCode: notThisRule };
       }
       // Purchase rules keep the validated Purchase-only contract.
       const parsed =
         rule.conversionRule.eventName === "Purchase"
-          ? parsePaytAutomationV1(payload)
-          : parsePaytSaleEventV1(payload);
+          ? parseSalePurchaseV1(salesPlatform, payload, { receivedAt })
+          : parseSaleEventV1(salesPlatform, payload, { receivedAt });
       if (!parsed.ok) {
-        return parsed.errorCode === "payt_sale_v1_status_not_supported"
+        return "kind" in parsed && parsed.kind === "status_not_supported"
           ? { ok: false, errorCode: notThisRule }
           : { ok: false, errorCode: parsed.errorCode };
       }
@@ -1530,7 +2225,7 @@ export class InboundConversionAutomationIngestionService {
           ...parsed.value,
           externalExecutionKey: buildProviderPurchaseIdentity({
             workspaceId: endpoint.workspaceId,
-            provider: "payt",
+            provider: salesPlatform,
             accountRef: parsed.value.accountRef,
             orderRef: parsed.value.orderRef,
             eventName: parsed.value.eventName,
@@ -1543,6 +2238,28 @@ export class InboundConversionAutomationIngestionService {
       rule.parserRelease.version === UMBLER_AUTOMATION_V1_PARSER_VERSION
     ) {
       return parseUmblerAutomationV1(payload);
+    }
+    if (
+      rule.parserRelease.provider === "roichat" &&
+      rule.parserRelease.version === ROICHAT_AUTOMATION_V1_PARSER_VERSION
+    ) {
+      // The rule only takes purchases (the number URL also receives the
+      // lead entries, which never reach a rule).
+      return parseRoichatAutomationV1(payload, receivedAt ?? new Date());
+    }
+    const webhookProvider = rule.parserRelease.provider;
+    if (
+      (webhookProvider === "webhook" || webhookProvider === "xmax") &&
+      rule.parserRelease.version === webhookFamilyParserVersion(webhookProvider)
+    ) {
+      // First arrival, event and value source from the rule. XMAX CRM: its
+      // own body reader (opportunity), same model.
+      return parseWebhookFamilyForRule(
+        webhookProvider,
+        payload,
+        receivedAt ?? new Date(),
+        rule.conversionRule,
+      );
     }
     if (
       rule.parserRelease.provider === "unnichat" &&
@@ -1563,6 +2280,63 @@ export class InboundConversionAutomationIngestionService {
         },
       };
     }
+    if (
+      rule.parserRelease.provider === "gohighlevel" &&
+      rule.parserRelease.version === GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION
+    ) {
+      // Opportunity reader: first arrival, value and stage filter of the rule.
+      const parsed = parseGoHighLevelAutomationV2(
+        payload,
+        receivedAt ?? new Date(),
+        {
+          eventName: rule.conversionRule.eventName,
+          defaultValueCents: rule.conversionRule.defaultValueCents,
+          ghlPipelineId: rule.ghlPipelineId,
+          // The stage may have been renamed in GHL: the current name (by the
+          // saved stage id, cached) wins; the saved name is the fallback.
+          ghlStageName:
+            (rule.connectionId && rule.ghlPipelineId && rule.ghlStageId
+              ? this.ghlStages?.peekStageName(
+                  rule.connectionId,
+                  rule.ghlPipelineId,
+                  rule.ghlStageId,
+                )
+              : null) ?? rule.ghlStageName,
+        },
+      );
+      if (!parsed.ok) return parsed;
+      return {
+        ok: true,
+        value: {
+          ...parsed.value,
+          provider: "gohighlevel",
+          automation: "crm_movement",
+        },
+      };
+    }
+    if (
+      rule.parserRelease.provider === "gohighlevel" &&
+      rule.parserRelease.version === GOHIGHLEVEL_AUTOMATION_V1_PARSER_VERSION
+    ) {
+      // Event time = arrival of the call (stored firstReceivedAt on a
+      // re-evaluation), never the contact's date_created.
+      const parsed = parseGoHighLevelAutomationV1(
+        payload,
+        receivedAt ?? new Date(),
+      );
+      if (!parsed.ok) return parsed;
+      return {
+        ok: true,
+        value: {
+          ...parsed.value,
+          provider: "gohighlevel",
+          automation: "crm_movement",
+          eventName: conversionEventNameSchema.parse(
+            rule.conversionRule.eventName,
+          ),
+        },
+      };
+    }
     return { ok: false, errorCode: "automation_parser_unavailable" };
   }
 
@@ -1576,8 +2350,20 @@ export class InboundConversionAutomationIngestionService {
     switch (endpoint.providerRule.parserRelease.provider) {
       case "payt":
         return "payt-automation-v1";
+      case "braip":
+        return "braip-automation-v1";
+      case "yampi":
+        return "yampi-automation-v1";
       case "unnichat":
         return "unnichat-automation-v1";
+      case "roichat":
+        return "roichat-automation-v1";
+      case "gohighlevel":
+        return "gohighlevel-automation-v1";
+      case "webhook":
+        return "webhook-automation-v1";
+      case "xmax":
+        return "xmax-automation-v1";
       default:
         return "umbler-automation-v1";
     }
@@ -1622,10 +2408,27 @@ export class InboundConversionAutomationIngestionService {
     manualRecovery?: boolean;
     evaluationMode?: ProviderConversionEvaluationMode;
     manualReplayApproval?: ProviderConversionManualReplayApproval;
+    /**
+     * Fase 5.3: number proven by the URL por evento (Umbler). Undefined =
+     * the one stored on the delivery by a previous routed evaluation, so a
+     * reprocess or a resend by the old URL decides the same number.
+     */
+    routedChannelId?: string;
+    /** Callback origin (porte do #159); the one stored with the delivery wins. */
+    origin?: AutomationCallbackOrigin | null;
   }): Promise<ProviderConversionAutomationObservationResult> {
+    const routedChannelId =
+      input.routedChannelId ??
+      (await this.storedRoutedChannelId(input.endpoint, input.deliveryId));
+    // Replays and resends keep the origin of the first receipt.
+    const origin =
+      (await this.storedCallbackOrigin(input.endpoint, input.deliveryId)) ??
+      input.origin ??
+      null;
     const observed = await this.conversionObservation.observeAutomation({
       workspaceId: input.endpoint.workspaceId,
       connectionId: input.endpoint.providerRule.connectionId,
+      origin,
       deliveryId: input.deliveryId,
       externalDeliveryId: input.parsed.externalExecutionKey,
       deliveryReceivedAt: input.deliveryReceivedAt,
@@ -1636,8 +2439,31 @@ export class InboundConversionAutomationIngestionService {
       ...(input.manualRecovery === true && input.manualReplayApproval
         ? { manualReplayApproval: input.manualReplayApproval }
         : {}),
+      ...(routedChannelId ? { routedChannelId } : {}),
     });
     const processedAt = new Date();
+    // Webhook / n8n: only a paid lead counts. An organic call leaves no mark
+    // that dedupes: its occurrence key and 12h fingerprint are released, so
+    // the same contact calling again after an ad click is a first call,
+    // evaluated at its own arrival (and sends the Qualified Lead once).
+    // XMAX CRM: same rule (the opportunity key has no time in it either).
+    const organicWebhook =
+      (input.parsed.provider === "webhook" ||
+        input.parsed.provider === "xmax") &&
+      observed.reasonCode === WEBHOOK_NOT_PAID_LEAD_REASON;
+    // GoHighLevel, same rule (só lead pago): a contact without ctwa_clid is
+    // blocked "ctwa_missing" and never sent. Its occurrence key (location,
+    // Workflow, contact, trigger) has no time in it, so the same contact's
+    // call after an ad click carries the SAME key: the organic delivery must
+    // release it, or the paid call would be a duplicate of the organic one.
+    // GoHighLevel automation-v2 (leitor de oportunidade, porte do SaaS #277):
+    // sem ctwa_clid a chamada é ignorada sem marca (mesma liberação da chave).
+    const organicGoHighLevel =
+      input.parsed.provider === "gohighlevel" &&
+      (observed.reasonCode === "ctwa_missing" ||
+        (input.endpoint.providerRule.parserRelease.version ===
+          GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION &&
+          observed.reasonCode === WEBHOOK_NOT_PAID_LEAD_REASON));
 
     await this.prisma.inboundWebhookDelivery.updateMany({
       where: {
@@ -1648,6 +2474,14 @@ export class InboundConversionAutomationIngestionService {
         purpose: "conversion_automation",
       },
       data: {
+        ...(organicWebhook
+          ? {
+              ingressKey: `${input.parsed.provider}-organic:${input.deliveryId}`,
+            }
+          : {}),
+        ...(organicGoHighLevel
+          ? { ingressKey: `gohighlevel-organic:${input.deliveryId}` }
+          : {}),
         parserVersion: this.automationParserVersion(input.endpoint),
         status: "processed",
         classification: this.automationDeliveryClassification(observed),
@@ -1662,6 +2496,34 @@ export class InboundConversionAutomationIngestionService {
           currency:
             "currency" in input.parsed ? input.parsed.currency : undefined,
           testCallback: "test" in input.parsed ? input.parsed.test : undefined,
+          // ROI Chat: 12h repeat guard identity (digest, no PII) and where
+          // the purchase time came from (payload, arrival or future-capped).
+          ...("purchaseFingerprint" in input.parsed
+            ? {
+                purchaseFingerprint: input.parsed.purchaseFingerprint,
+                eventTimeSource: input.parsed.eventTimeSource,
+              }
+            : {}),
+          // Webhook / n8n: how the call read (no contact data).
+          ...((input.parsed.provider === "webhook" ||
+            input.parsed.provider === "xmax") &&
+          "fingerprint" in input.parsed
+            ? {
+                webhookValueStatus: input.parsed.receivedValue.status,
+                webhookFingerprint: organicWebhook ? null : input.parsed.fingerprint,
+                webhookHasMessageId: input.parsed.hasMessageId,
+                webhookNumberMatch: observed.webhookNumberMatch ?? null,
+              }
+            : {}),
+          // XMAX CRM: the opportunity read (stage only for display; never
+          // the event). No contact data.
+          ...("xmax" in input.parsed && input.parsed.xmax
+            ? {
+                xmaxOpportunityId: input.parsed.xmax.opportunityId,
+                xmaxStage: input.parsed.xmax.stage,
+                xmaxContactLinked: input.parsed.xmax.contactLinked,
+              }
+            : {}),
           decisionId: observed.decisionId,
           decisionCode: observed.decisionCode,
           executionStatus: this.automationObservationStatus(observed),
@@ -1669,7 +2531,9 @@ export class InboundConversionAutomationIngestionService {
           channelResolved: Boolean(observed.channelId),
           paidLeadResolved: observed.leadResolved,
           manuallyReprocessed: input.manualRecovery === true,
+          ...(origin ? { callbackOrigin: origin } : {}),
           evaluatedAt: processedAt.toISOString(),
+          ...(routedChannelId ? { routedChannelId } : {}),
         }),
         parseErrorCode: null,
         routingErrorCode:
@@ -1679,6 +2543,26 @@ export class InboundConversionAutomationIngestionService {
     });
 
     return observed;
+  }
+
+  /** Umbler only: the routed number kept in the delivery summary. */
+  private async storedRoutedChannelId(
+    endpoint: PublicConversionEndpoint,
+    deliveryId: string,
+  ): Promise<string | undefined> {
+    if (endpoint.providerRule.parserRelease.provider !== "umbler")
+      return undefined;
+    const delivery = await this.prisma.inboundWebhookDelivery.findFirst({
+      where: {
+        id: deliveryId,
+        workspaceId: endpoint.workspaceId,
+        providerRuleEndpointId: endpoint.id,
+        purpose: "conversion_automation",
+      },
+      select: { normalizedSummary: true },
+    });
+    const stored = this.jsonRecord(delivery?.normalizedSummary)?.routedChannelId;
+    return typeof stored === "string" && stored ? stored : undefined;
   }
 
   private async enqueueEligibleObservation(
@@ -1760,13 +2644,299 @@ export class InboundConversionAutomationIngestionService {
     }
   }
 
+  /**
+   * A provider may deliver the same occurrence more than once with a
+   * different body (Payt resends the transaction with a new updated_at,
+   * value, phone...). Only one delivery exists per occurrence, and production
+   * re-reads ITS stored payload to verify the frozen decision, so a decision
+   * built from a body that is not the stored one fails forever with
+   * provider_conversion_source_event_mismatch.
+   *
+   * - identical body: nothing changes;
+   * - different body, no decision frozen for the occurrence (e.g. the first
+   *   callback stopped at channel selection) and no observation in flight:
+   *   the latest body replaces the stored one (compare-and-swap on the
+   *   ciphertext) and is the one observed;
+   * - different body whose occurrence already FAILED production with
+   *   provider_conversion_source_event_mismatch (its frozen decision is
+   *   proven inconsistent with the stored body and nothing was sent): the
+   *   resend body replaces the stored one and is re-evaluated into a fresh
+   *   decision, so the resend heals the failure;
+   * - otherwise the stored body is observed, never the resend's.
+   *
+   * Dedupe is untouched: same delivery, same occurrence key, same purchase
+   * key, so a resend can never produce a second send.
+   */
+  private async reconcileResentPayload(input: {
+    endpoint: PublicConversionEndpoint;
+    deliveryId: string;
+    rawBody: Buffer;
+    receivedAt: Date;
+    parsed: ParsedAutomation;
+  }): Promise<{
+    parsed: ParsedAutomation;
+    evaluationMode?: ProviderConversionEvaluationMode;
+  }> {
+    const stored = await this.readStoredAutomation(
+      input.endpoint,
+      input.deliveryId,
+    );
+    // Payload expired/unavailable: production cannot run anyway.
+    if (!stored) return { parsed: input.parsed };
+    if (this.sameJsonBody(stored.rawBody, input.rawBody)) {
+      return { parsed: input.parsed };
+    }
+    if (stored.decisionPending) {
+      return { parsed: stored.parsed ?? input.parsed };
+    }
+
+    // Only sales-platform resends (Payt, Braip) may cure a source mismatch;
+    // other providers keep the stored body once a decision exists.
+    const mismatchExecutionId =
+      salesPlatformOf(input.endpoint.providerRule.parserRelease) !== null
+        ? await this.sourceMismatchExecutionId(
+            input.endpoint,
+            input.parsed.externalExecutionKey,
+          )
+        : null;
+    const replaceable =
+      mismatchExecutionId !== null ||
+      !(await this.occurrenceHasDecision(
+        input.endpoint,
+        input.parsed.externalExecutionKey,
+      ));
+    if (replaceable) {
+      const replaced = await this.replaceStoredPayload({
+        endpoint: input.endpoint,
+        deliveryId: input.deliveryId,
+        expectedEncryptedPayload: stored.encryptedPayload,
+        rawBody: input.rawBody,
+        receivedAt: input.receivedAt,
+        parsed: input.parsed,
+      });
+      if (replaced) {
+        return mismatchExecutionId
+          ? {
+              parsed: input.parsed,
+              evaluationMode: {
+                type: "reevaluate",
+                requestKey: `source-mismatch-resend:${mismatchExecutionId}:${randomUUID()}`,
+                recordInitialWhenMissing: true,
+              },
+            }
+          : { parsed: input.parsed };
+      }
+      // A concurrent resend swapped it first: observe what it stored.
+      const latest = await this.readStoredAutomation(
+        input.endpoint,
+        input.deliveryId,
+      );
+      return { parsed: latest?.parsed ?? stored.parsed ?? input.parsed };
+    }
+
+    return { parsed: stored.parsed ?? input.parsed };
+  }
+
+  /** The occurrence's execution failed production because its frozen
+   * decision does not match the stored callback (nothing was sent). */
+  private async sourceMismatchExecutionId(
+    endpoint: PublicConversionEndpoint,
+    occurrenceKey: string,
+  ): Promise<string | null> {
+    const execution =
+      await this.prisma.providerConversionRuleExecution.findUnique({
+        where: {
+          providerRuleId_externalExecutionKey: {
+            providerRuleId: endpoint.providerRule.id,
+            externalExecutionKey: occurrenceKey,
+          },
+        },
+        select: { id: true, status: true, reasonCode: true },
+      });
+    return execution && this.sourceEventMismatchFailure(execution)
+      ? execution.id
+      : null;
+  }
+
+  private async readStoredAutomation(
+    endpoint: PublicConversionEndpoint,
+    deliveryId: string,
+  ): Promise<{
+    rawBody: Buffer;
+    encryptedPayload: string;
+    parsed: ParsedAutomation | null;
+    decisionPending: boolean;
+  } | null> {
+    const delivery = await this.prisma.inboundWebhookDelivery.findFirst({
+      where: {
+        id: deliveryId,
+        workspaceId: endpoint.workspaceId,
+        connectionId: endpoint.providerRule.connectionId,
+        providerRuleEndpointId: endpoint.id,
+        purpose: "conversion_automation",
+      },
+      select: {
+        id: true,
+        workspaceId: true,
+        connectionId: true,
+        encryptedPayload: true,
+        payloadIv: true,
+        payloadTag: true,
+        encryptionKeyVersion: true,
+        payloadExpiresAt: true,
+        normalizedSummary: true,
+        firstReceivedAt: true,
+      },
+    });
+    if (
+      !delivery ||
+      delivery.payloadExpiresAt <= new Date() ||
+      !delivery.encryptedPayload ||
+      !delivery.payloadIv ||
+      !delivery.payloadTag ||
+      !delivery.encryptionKeyVersion
+    ) {
+      return null;
+    }
+
+    try {
+      const rawBody = this.encryption.decrypt(
+        {
+          encryptedPayload: delivery.encryptedPayload,
+          payloadIv: delivery.payloadIv,
+          payloadTag: delivery.payloadTag,
+          encryptionKeyVersion: delivery.encryptionKeyVersion,
+        },
+        {
+          workspaceId: delivery.workspaceId,
+          connectionId: delivery.connectionId,
+          deliveryId: delivery.id,
+        },
+      );
+      const parsed = this.parseAutomation(
+        endpoint,
+        JSON.parse(rawBody.toString("utf8")) as unknown,
+        delivery.firstReceivedAt,
+      );
+      return {
+        rawBody,
+        encryptedPayload: delivery.encryptedPayload,
+        parsed: parsed.ok ? parsed.value : null,
+        // The first observation of this delivery has not finished yet: it
+        // may be freezing a decision from the stored body right now.
+        decisionPending:
+          this.jsonRecord(delivery.normalizedSummary)?.executionStatus ===
+          "decision_pending",
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private sameJsonBody(left: Buffer, right: Buffer): boolean {
+    if (left.equals(right)) return true;
+    try {
+      return (
+        JSON.stringify(JSON.parse(left.toString("utf8"))) ===
+        JSON.stringify(JSON.parse(right.toString("utf8")))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private async occurrenceHasDecision(
+    endpoint: PublicConversionEndpoint,
+    occurrenceKey: string,
+  ): Promise<boolean> {
+    const decision =
+      await this.prisma.providerConversionDecisionAudit.findFirst({
+        where: {
+          workspaceId: endpoint.workspaceId,
+          providerRuleId: endpoint.providerRule.id,
+          occurrenceKey,
+        },
+        select: { id: true },
+      });
+    return Boolean(decision);
+  }
+
+  private async replaceStoredPayload(input: {
+    endpoint: PublicConversionEndpoint;
+    deliveryId: string;
+    expectedEncryptedPayload: string;
+    rawBody: Buffer;
+    receivedAt: Date;
+    parsed: ParsedAutomation;
+  }): Promise<boolean> {
+    const { endpoint } = input;
+    const encrypted = this.encryption.encrypt(input.rawBody, {
+      workspaceId: endpoint.workspaceId,
+      connectionId: endpoint.providerRule.connectionId,
+      deliveryId: input.deliveryId,
+    });
+    let replaced: boolean;
+    try {
+      const updated = await this.prisma.inboundWebhookDelivery.updateMany({
+        where: {
+          id: input.deliveryId,
+          workspaceId: endpoint.workspaceId,
+          connectionId: endpoint.providerRule.connectionId,
+          providerRuleEndpointId: endpoint.id,
+          purpose: "conversion_automation",
+          encryptedPayload: input.expectedEncryptedPayload,
+        },
+        data: {
+          ...encrypted,
+          payloadExpiresAt: new Date(
+            input.receivedAt.getTime() +
+              INBOUND_WEBHOOK_RAW_RETENTION_DAYS * 24 * 60 * 60 * 1_000,
+          ),
+          // Marks the observation of the new body as in flight, so another
+          // concurrent resend observes this body instead of swapping again.
+          normalizedSummary: this.toJson({
+            purpose: "conversion_automation",
+            parserStatus: "parsed",
+            automation: input.parsed.automation,
+            eventName: input.parsed.eventName,
+            executionStatus: "decision_pending",
+            reasonCode: "decision_pending",
+            channelResolved: false,
+            paidLeadResolved: false,
+            rawBodyLength: input.rawBody.length,
+            payloadReplacedByResendAt: input.receivedAt.toISOString(),
+          }),
+        },
+      });
+      replaced = updated.count === 1;
+    } catch {
+      throw new ServiceUnavailableException(publicPersistenceFailureMessage);
+    }
+    if (replaced) {
+      this.logger.log(
+        JSON.stringify({
+          event: "provider_conversion_automation_payload_replaced",
+          workspaceId: endpoint.workspaceId,
+          providerRuleId: endpoint.providerRule.id,
+          deliveryId: input.deliveryId,
+        }),
+      );
+    }
+    return replaced;
+  }
+
   private async persistDelivery(input: {
     endpoint: PublicConversionEndpoint;
     deliveryId: string;
     ingressKey: string;
     providerAttempt: number | null;
+    integrationEndpointId: string | null;
     rawBodyLength: number;
+    touchRuleEndpoint: boolean;
+    origin: AutomationCallbackOrigin | null;
     receivedAt: Date;
+    /** Original receipt of the occurrence ("Tentar de novo"); else receivedAt. */
+    firstReceivedAt?: Date;
     encrypted: {
       encryptedPayload: string;
       payloadIv: string;
@@ -1792,6 +2962,12 @@ export class InboundConversionAutomationIngestionService {
           purpose: "conversion_automation",
           providerRuleEndpointWorkspaceId: input.endpoint.workspaceId,
           providerRuleEndpointId: input.endpoint.id,
+          ...(input.integrationEndpointId
+            ? {
+                integrationEndpointWorkspaceId: input.endpoint.workspaceId,
+                integrationEndpointId: input.integrationEndpointId,
+              }
+            : {}),
           status:
             parsed || ignoredParseErrors.has(input.parseErrorCode ?? "")
               ? "processed"
@@ -1801,7 +2977,7 @@ export class InboundConversionAutomationIngestionService {
             : ignoredParseErrors.has(input.parseErrorCode ?? "")
               ? "unsupported_event"
               : "invalid_payload",
-          firstReceivedAt: input.receivedAt,
+          firstReceivedAt: input.firstReceivedAt ?? input.receivedAt,
           lastReceivedAt: input.receivedAt,
           providerAttempt: input.providerAttempt,
           ...input.encrypted,
@@ -1816,10 +2992,17 @@ export class InboundConversionAutomationIngestionService {
                   parserStatus: "parsed",
                   automation: parsed.automation,
                   eventName: parsed.eventName,
+                  ...("purchaseFingerprint" in parsed
+                    ? { purchaseFingerprint: parsed.purchaseFingerprint }
+                    : {}),
+                  ...("fingerprint" in parsed && parsed.fingerprint
+                    ? { webhookFingerprint: parsed.fingerprint }
+                    : {}),
                   executionStatus: "decision_pending",
                   reasonCode: "decision_pending",
                   channelResolved: false,
                   paidLeadResolved: false,
+                  ...(input.origin ? { callbackOrigin: input.origin } : {}),
                   rawBodyLength: input.rawBodyLength,
                 }
               : {
@@ -1843,6 +3026,7 @@ export class InboundConversionAutomationIngestionService {
         input.endpoint,
         input.receivedAt,
         Boolean(parsed),
+        input.touchRuleEndpoint,
       );
     });
   }
@@ -1852,6 +3036,8 @@ export class InboundConversionAutomationIngestionService {
     deliveryId: string,
     providerAttempt: number | null,
     receivedAt: Date,
+    /** False for a routed callback: the per-rule URL itself got nothing. */
+    touchRuleEndpoint = true,
   ): Promise<void> {
     try {
       await this.prisma.$transaction(async (transaction) => {
@@ -1878,6 +3064,7 @@ export class InboundConversionAutomationIngestionService {
           endpoint,
           receivedAt,
           false,
+          touchRuleEndpoint,
         );
       });
     } catch (error) {
@@ -1921,21 +3108,29 @@ export class InboundConversionAutomationIngestionService {
     endpoint: PublicConversionEndpoint,
     receivedAt: Date,
     parsedSuccessfully: boolean,
+    /**
+     * Fase 5.3: the per-rule endpoint's lastDeliveryAt tells the operator
+     * whether the OLD URL still receives; routed callbacks do not move it
+     * (revalidateEndpoint already checked the endpoint in this transaction).
+     */
+    touchRuleEndpoint = true,
   ): Promise<void> {
     const data = {
       lastDeliveryAt: receivedAt,
       ...(parsedSuccessfully ? { lastSuccessfulParseAt: receivedAt } : {}),
     };
     const [endpointUpdate, connectionUpdate] = await Promise.all([
-      transaction.providerConversionRuleEndpoint.updateMany({
-        where: {
-          id: endpoint.id,
-          workspaceId: endpoint.workspaceId,
-          secretHash: endpoint.secretHash,
-          removedAt: null,
-        },
-        data,
-      }),
+      touchRuleEndpoint
+        ? transaction.providerConversionRuleEndpoint.updateMany({
+            where: {
+              id: endpoint.id,
+              workspaceId: endpoint.workspaceId,
+              secretHash: endpoint.secretHash,
+              removedAt: null,
+            },
+            data,
+          })
+        : Promise.resolve({ count: 1 }),
       transaction.inboundWebhookConnection.updateMany({
         where: {
           id: endpoint.providerRule.connectionId,

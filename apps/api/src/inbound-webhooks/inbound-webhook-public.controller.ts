@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpException,
   Inject,
+  Ip,
   Logger,
   Param,
   Post,
@@ -16,6 +17,7 @@ import {
 import { InboundWebhookIngestionService } from "./inbound-webhook-ingestion.service";
 import { InboundConversionAutomationIngestionService } from "./inbound-conversion-automation-ingestion.service";
 import { InboundWebhookMetaCloudVerificationService } from "./inbound-webhook-meta-cloud-verification.service";
+import { IntegrationEndpointsService } from "./integration-endpoints.service";
 
 @Controller("webhooks/inbound")
 export class InboundWebhookPublicController {
@@ -28,6 +30,8 @@ export class InboundWebhookPublicController {
     private readonly conversionAutomationIngestion: InboundConversionAutomationIngestionService,
     @Inject(InboundWebhookMetaCloudVerificationService)
     private readonly metaCloudVerification: InboundWebhookMetaCloudVerificationService,
+    @Inject(IntegrationEndpointsService)
+    private readonly integrationEndpoints: IntegrationEndpointsService,
   ) {}
 
   @Get(":connectionId")
@@ -43,10 +47,35 @@ export class InboundWebhookPublicController {
       typeof challenge !== "string" ||
       !(await this.metaCloudVerification.matches(connectionId, verifyToken))
     ) {
-      throw new UnauthorizedException("Nao autorizado");
+      throw new UnauthorizedException("Não autorizado");
     }
 
     return challenge;
+  }
+
+  /**
+   * Fase 5.3: URL única da plataforma de venda (Payt) ou URL por evento
+   * (Unnichat/Umbler) do workspace. O roteador escolhe a regra dona e entrega
+   * o callback ao mesmo processamento da URL da regra.
+   */
+  @Post("integrations/:endpointId")
+  @HttpCode(202)
+  async receiveIntegrationEndpoint(
+    @Param("endpointId") endpointId: string,
+    @Query("token") token: unknown,
+    @Headers("content-type") contentType: string | undefined,
+    @Headers("x-attempt") providerAttempt: unknown,
+    @RawBody() rawBody: Buffer | undefined,
+    @Ip() clientIp?: string,
+  ) {
+    return this.integrationEndpoints.ingest({
+      endpointId,
+      token,
+      contentType,
+      providerAttempt,
+      rawBody,
+      clientIp,
+    });
   }
 
   @Post("conversions/:endpointId")
@@ -57,10 +86,13 @@ export class InboundWebhookPublicController {
     @Headers("content-type") contentType: string | undefined,
     @Headers("x-attempt") providerAttempt: unknown,
     @RawBody() rawBody: Buffer | undefined,
+    // XMAX CRM (and any rule URL): the token may also go in this header when
+    // the platform cannot keep it in the URL. The query token wins.
+    @Headers("x-wpptrack-webhook-token") headerToken?: unknown,
   ) {
     return this.conversionAutomationIngestion.ingest({
       endpointId,
-      token,
+      token: token ?? headerToken,
       contentType,
       providerAttempt,
       rawBody,

@@ -1,6 +1,10 @@
 "use client";
 
-import type { CampaignReportRowDto } from "@wpptrack/shared";
+import {
+  currencySymbol,
+  type CampaignReportRowDto,
+  type CurrencyCode,
+} from "@wpptrack/shared";
 import { Pause, Play, Wallet, X } from "lucide-react";
 import { useCallback, useRef } from "react";
 import {
@@ -8,6 +12,7 @@ import {
   type BackofficeFormAction,
 } from "../../../components/backoffice-action-form";
 import { SubmitButton } from "../../../components/submit-button";
+import { formatReportMoney } from "../../../lib/report-currency";
 import { PresentationMask } from "../../../components/presentation-mask";
 
 type MetaLevel = "campaign" | "adset" | "ad";
@@ -16,15 +21,14 @@ type ReportBudget = NonNullable<CampaignReportRowDto["budget"]>;
 const levelCopy: Record<MetaLevel, { article: string; label: string }> = {
   campaign: { article: "a", label: "campanha" },
   adset: { article: "o", label: "conjunto" },
-  ad: { article: "o", label: "anuncio" },
+  ad: { article: "o", label: "anúncio" },
 };
 
-function money(cents: number): string {
-  return (cents / 100).toLocaleString("pt-BR", {
-    currency: "BRL",
-    style: "currency",
-  });
-}
+const currencyAmountLabels: Record<CurrencyCode, string> = {
+  BRL: "Valor em reais",
+  USD: "Valor em dólares",
+  EUR: "Valor em euros",
+};
 
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
@@ -32,7 +36,7 @@ function statusLabel(status: string): string {
     ADSET_PAUSED: "Conjunto pausado",
     ARCHIVED: "Arquivado",
     CAMPAIGN_PAUSED: "Campanha pausada",
-    DELETED: "Excluido",
+    DELETED: "Excluído",
     IN_PROCESS: "Em processamento",
     PAUSED: "Pausado",
     WITH_ISSUES: "Com problemas",
@@ -46,6 +50,7 @@ export function MetaEntityControls({
   budget,
   canManage,
   configuredStatus,
+  currency = "BRL",
   effectiveStatus,
   id,
   level,
@@ -54,6 +59,8 @@ export function MetaEntityControls({
   action: BackofficeFormAction;
   budget?: ReportBudget | null;
   canManage: boolean;
+  /** Moeda da conta de anúncio: o orçamento vive nela na Meta. */
+  currency?: CurrencyCode;
   configuredStatus?: string | null;
   effectiveStatus?: string | null;
   id: string;
@@ -70,6 +77,7 @@ export function MetaEntityControls({
   const targetStatus = isActive ? "PAUSED" : "ACTIVE";
   const statusVerb = isActive ? "Pausar" : "Ativar";
   const copy = levelCopy[level];
+  const money = (cents: number) => formatReportMoney(cents, currency);
   const budgetIsEditable =
     canManage && budget?.editable && budget.owner === level;
   const closeStatusDialog = useCallback(
@@ -124,10 +132,10 @@ export function MetaEntityControls({
         {budget ? (
           budgetIsEditable ? (
             <button
-              aria-label={`Alterar orcamento d${copy.article} ${copy.label} ${name}`}
+              aria-label={`Alterar orçamento d${copy.article} ${copy.label} ${name}`}
               className="meta-budget-control"
               onClick={() => budgetDialogRef.current?.showModal()}
-              title="Alterar orcamento"
+              title="Alterar orçamento"
               type="button"
             >
               <Wallet aria-hidden="true" size={13} strokeWidth={2} />
@@ -138,7 +146,7 @@ export function MetaEntityControls({
               className="meta-budget-control readonly"
               title={
                 budget.owner === "campaign" && level === "adset"
-                  ? "Orcamento controlado pela campanha"
+                  ? "Orçamento controlado pela campanha"
                   : undefined
               }
             >
@@ -154,7 +162,7 @@ export function MetaEntityControls({
         ) : level === "campaign" ? (
           <span className="meta-budget-control readonly">
             <Wallet aria-hidden="true" size={13} strokeWidth={2} />
-            Orcamento nos conjuntos
+            Orçamento nos conjuntos
           </span>
         ) : null}
       </div>
@@ -163,7 +171,7 @@ export function MetaEntityControls({
         <dialog className="meta-action-dialog" ref={statusDialogRef}>
           <div className="meta-action-dialog-header">
             <div>
-              <span className="micro-label">Confirmar alteracao</span>
+              <span className="micro-label">Confirmar alteração</span>
               <h3>
                 {statusVerb} {copy.label}?
               </h3>
@@ -185,7 +193,7 @@ export function MetaEntityControls({
                   ? "Campanha oculta"
                   : level === "adset"
                     ? "Conjunto oculto"
-                    : "Anuncio oculto"
+                    : "Anúncio oculto"
               }
             >
               {name}
@@ -216,7 +224,7 @@ export function MetaEntityControls({
               <SubmitButton
                 className={`button${isActive ? " danger" : " primary"}`}
                 pendingLabel="Salvando..."
-                statusText="Enviando alteracao para a Meta."
+                statusText="Enviando alteração para a Meta."
               >
                 {isActive ? (
                   <Pause aria-hidden="true" size={15} />
@@ -234,9 +242,9 @@ export function MetaEntityControls({
         <dialog className="meta-action-dialog" ref={budgetDialogRef}>
           <div className="meta-action-dialog-header">
             <div>
-              <span className="micro-label">Orcamento Meta</span>
+              <span className="micro-label">Orçamento Meta</span>
               <h3>
-                Alterar valor {budget.type === "daily" ? "diario" : "total"}
+                Alterar valor {budget.type === "daily" ? "diário" : "total"}
               </h3>
             </div>
             <button
@@ -256,7 +264,7 @@ export function MetaEntityControls({
                   ? "Campanha oculta"
                   : level === "adset"
                     ? "Conjunto oculto"
-                    : "Anuncio oculto"
+                    : "Anúncio oculto"
               }
             >
               {name}
@@ -277,9 +285,9 @@ export function MetaEntityControls({
               value={budget.amountCents}
             />
             <label className="meta-budget-field">
-              <span>Valor em reais</span>
+              <span>{currencyAmountLabels[currency]}</span>
               <span className="meta-budget-input-wrap">
-                <span>R$</span>
+                <span>{currencySymbol(currency)}</span>
                 <input
                   autoComplete="off"
                   defaultValue={(budget.amountCents / 100).toFixed(2)}
@@ -303,10 +311,10 @@ export function MetaEntityControls({
               <SubmitButton
                 className="button primary"
                 pendingLabel="Salvando..."
-                statusText="Enviando novo orcamento para a Meta."
+                statusText="Enviando novo orçamento para a Meta."
               >
                 <Wallet aria-hidden="true" size={15} />
-                Salvar orcamento
+                Salvar orçamento
               </SubmitButton>
             </div>
           </BackofficeActionForm>

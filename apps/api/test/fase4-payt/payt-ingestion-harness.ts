@@ -40,7 +40,7 @@ export function automationPayload(
     automation,
     contact: {
       phone: "+5511999999999",
-      name: "Nome que nao deve ser persistido",
+      name: "Nome que não deve ser persistido",
     },
     conversation: {
       id: "conversation_1",
@@ -102,7 +102,7 @@ export function createHarness(options?: {
       conversionRule: {
         id: "rule_1",
         workspaceId: "workspace_safe",
-        name: "Automacao Umbler",
+        name: "Automação Umbler",
         triggerType: "provider_automation" as const,
         triggerValue: "provider_automation",
         matchMode: "exact" as const,
@@ -110,7 +110,7 @@ export function createHarness(options?: {
         pixelId: null,
         defaultValueCents: eventName === "Purchase" ? 250_000 : null,
         defaultCurrency: eventName === "Purchase" ? "BRL" : null,
-        defaultContentName: eventName === "Purchase" ? "Pedido medio" : null,
+        defaultContentName: eventName === "Purchase" ? "Pedido médio" : null,
         defaultItems: null,
         active: options?.active ?? true,
         createdAt: now,
@@ -398,14 +398,28 @@ export function createHarness(options?: {
           candidate.id === where.id &&
           candidate.workspaceId === where.workspaceId &&
           candidate.connectionId === where.connectionId &&
-          candidate.providerRuleEndpointId === where.providerRuleEndpointId,
+          candidate.providerRuleEndpointId === where.providerRuleEndpointId &&
+          // Fase 5.0: compare-and-swap of a Payt resend on the ciphertext.
+          (where.encryptedPayload === undefined ||
+            candidate.encryptedPayload === where.encryptedPayload),
       );
       if (!delivery) return { count: 0 };
       if (data.attemptCount?.increment) {
         delivery.attemptCount += data.attemptCount.increment;
       }
+      const previousIdentity = deliveryByIdentity(
+        delivery.connectionId,
+        delivery.ingressKey,
+      );
       for (const [key, value] of Object.entries(data)) {
         if (key !== "attemptCount") delivery[key] = value;
+      }
+      if (typeof data.ingressKey === "string") {
+        deliveries.delete(previousIdentity);
+        deliveries.set(
+          deliveryByIdentity(delivery.connectionId, delivery.ingressKey),
+          delivery,
+        );
       }
       return { count: 1 };
     }),
@@ -487,6 +501,12 @@ export function createHarness(options?: {
                 if (condition.status && execution.status !== condition.status) {
                   return false;
                 }
+                if (
+                  condition.reasonCode &&
+                  execution.reasonCode !== condition.reasonCode
+                ) {
+                  return false;
+                }
                 if (condition.normalizedResult) {
                   return (
                     execution.normalizedResult?.technicalDelivery?.retryable ===
@@ -535,7 +555,8 @@ export function createHarness(options?: {
       (where.workspaceId && decision.workspaceId !== where.workspaceId) ||
       (where.providerRuleId &&
         decision.providerRuleId !== where.providerRuleId) ||
-      (where.decisionCode && decision.decisionCode !== where.decisionCode)
+      (where.decisionCode && decision.decisionCode !== where.decisionCode) ||
+      (where.occurrenceKey && decision.occurrenceKey !== where.occurrenceKey)
     ) {
       return false;
     }

@@ -1,4 +1,10 @@
 import {
+  CONVERSION_PRODUCTION_DISABLED_CODE,
+  CONVERSION_SENDING_OFF_RECHECK_MS,
+  conversionSendingSwitchedOff,
+  waitsForConversionSending,
+} from "../config/deployment-config";
+import {
   BadRequestException,
   ConflictException,
   HttpException,
@@ -29,11 +35,17 @@ import {
   pipedriveConversionRuleUpdateInputSchema,
   type PipedriveConversionRuleCreateInputDto,
   type PipedriveConversionRuleUpdateInputDto,
+  RULE_CURRENCY_INVALID_MESSAGE,
+  hasRuleCurrencyIssue,
+  normalizeCurrencyCode,
+  type ConversionEventNameDto,
+  type CurrencyCode,
 } from "@wpptrack/shared";
 import { nextMutationTime } from "../inbound-webhooks/inbound-webhook-production-activation";
 import { ConversionEventsService } from "../conversion-events/conversion-events.service";
 import { ConversionEventsQueueService } from "../common/queue/conversion-events-queue.service";
 import { lockKommoDispatch } from "../conversion-events/kommo-dispatch-coordination";
+import { loadWorkspaceConversionCurrency } from "../currency/workspace-currency";
 import { PrismaService } from "../common/prisma/prisma.service";
 import { pipedrivePersonPhoneHashes } from "./pipedrive-phone-match";
 import { LicenseClientService } from "../licensing-client/license-client.service";
@@ -227,7 +239,12 @@ export class PipedriveWebhookService {
     actor: PipedriveActor,
     input: PipedriveConversionRuleCreateInputDto,
   ) {
-    const data = this.parseRule(input);
+    const parsed = this.parseRule(input);
+    // Fase 6.1c (produção direta): sem modo pedido, a regra nasce enviando.
+    // Se a conexão ainda não tem o que o envio exige (credencial, webhook e
+    // números autorizados), ela nasce sem envio e "Ativar envio" diz o motivo.
+    const modeDefaulted = parsed.mode === undefined;
+    const data = { ...parsed, mode: parsed.mode ?? "production" };
     return this.transaction(async (tx) => {
       const live = await this.connections.lockConnection(
         tx,
@@ -236,8 +253,17 @@ export class PipedriveWebhookService {
       );
       await this.requireStage(tx, live, data.pipelineId, data.stageId);
       await this.requireUniqueWonRule(tx, live, data);
-      if (data.mode === "production" && data.active)
-        await this.requireProduction(tx, live);
+      if (data.mode === "production" && data.active) {
+        if (!modeDefaulted) await this.requireProduction(tx, live);
+        else {
+          try {
+            await this.requireProduction(tx, live);
+          } catch (error) {
+            if (!(error instanceof ConflictException)) throw error;
+            data.mode = "observation";
+          }
+        }
+      }
       const rule = await tx.pipedriveConversionRule.create({
         data: {
           workspaceId,
@@ -710,6 +736,38 @@ export class PipedriveWebhookService {
         connection.id,
       );
       const code = await this.triggerFailure(tx, event, live);
+      // 1.3.1: envio desligado no servidor com regra enviando. O evento não
+      // é encerrado: espera (sem gastar tentativas) e sai sozinho quando o
+      // envio for religado, até 7 dias. Depois disso segue como antes.
+      if (
+        (!code || code === "catalog_stale") &&
+        waitsForConversionSending(event.occurredAt, this.now()) &&
+        (await tx.pipedriveConversionRule.findFirst({
+          where: {
+            ...this.ruleWhere(event, live.id),
+            mode: "production",
+            // Só uma regra que enviaria este movimento (mesma cerca de
+            // ativação de productionFailure) segura a espera.
+            productionActivatedAt: { lte: event.occurredAt },
+          },
+          select: { id: true },
+        }))
+      ) {
+        await tx.pipedriveWebhookEvent.updateMany({
+          where: this.leaseWhere(event),
+          data: {
+            status: "retry",
+            errorCode: CONVERSION_PRODUCTION_DISABLED_CODE,
+            attempts: 0,
+            nextAttemptAt: new Date(
+              +this.now() + CONVERSION_SENDING_OFF_RECHECK_MS,
+            ),
+            leaseToken: null,
+            leaseExpiresAt: null,
+          },
+        });
+        return { waitingForSending: true as const };
+      }
       if (code === "catalog_stale") {
         const rule = await tx.pipedriveConversionRule.findFirst({
           where: {
@@ -727,6 +785,11 @@ export class PipedriveWebhookService {
       return { refreshCatalog: false };
     });
     if (!context) return { status: "ignored" };
+    if ("waitingForSending" in context)
+      return {
+        status: "retry",
+        errorCode: CONVERSION_PRODUCTION_DISABLED_CODE,
+      };
     try {
       // Reuse the credential/account/generation-fenced catalog service. A
       // transient refresh failure follows the existing durable inbox retry.
@@ -821,9 +884,14 @@ export class PipedriveWebhookService {
           },
           orderBy: { id: "asc" },
         });
+        // Regra sem moeda válida e negócio sem moeda: "Moeda das conversões".
+        const workspaceCurrency = await loadWorkspaceConversionCurrency(
+          tx,
+          workspaceId,
+        );
         const results: Result[] = [];
         for (const rule of rules) {
-          const value = this.valueFor(rule, event);
+          const value = this.valueFor(rule, event, workspaceCurrency);
           if ("error" in value) {
             results.push({
               ruleId: rule.id,
@@ -1043,6 +1111,10 @@ export class PipedriveWebhookService {
   ) {
     if (!this.conversions || !this.conversionQueue)
       return "pipedrive_production_disabled";
+    // Interruptor do servidor: INBOUND_CONVERSION_PRODUCTION_ENABLED=false
+    // desliga o envio de todas as regras, também as do Pipedrive.
+    if (conversionSendingSwitchedOff())
+      return CONVERSION_PRODUCTION_DISABLED_CODE;
     const activated = rule.productionActivatedAt;
     if (
       !activated ||
@@ -1682,7 +1754,16 @@ export class PipedriveWebhookService {
       changeKind: { in: family },
     };
     const newer = await tx.pipedriveWebhookEvent.findFirst({
-      where: { ...scope, occurredAt: { gt: event.occurredAt } },
+      where: {
+        ...scope,
+        occurredAt: { gt: event.occurredAt },
+        // 1.3.1: um movimento que esperava o envio ser religado chegou na
+        // ordem certa; só um movimento mais novo recebido ANTES dele o
+        // torna fora de ordem (o que chegou depois é só o negócio andando).
+        ...(event.errorCode === CONVERSION_PRODUCTION_DISABLED_CODE
+          ? { createdAt: { lte: event.createdAt } }
+          : {}),
+      },
     });
     if (newer) return "out_of_order";
     const tied = await tx.pipedriveWebhookEvent.findFirst({
@@ -1736,30 +1817,43 @@ export class PipedriveWebhookService {
   private valueFor(
     rule: PipedriveConversionRule,
     event: PipedriveWebhookEvent,
+    workspaceCurrency: CurrencyCode,
   ): { cents: number | null; currency: string | null } | { error: string } {
-    const parsed = pipedriveConversionRuleCreateInputSchema.safeParse(
-      this.ruleInput(rule),
+    // Só BRL/USD/EUR vão à Meta. Regra gravada antes da Fase 5.1 com outro
+    // código conta como regra sem moeda (herda o workspace).
+    const ruleCurrency = normalizeCurrencyCode(rule.currency);
+    const carries = conversionEventCarriesValue(
+      rule.eventName as ConversionEventNameDto,
     );
+    const parsed = pipedriveConversionRuleCreateInputSchema.safeParse({
+      ...this.ruleInput(rule),
+      currency: carries ? (ruleCurrency ?? workspaceCurrency) : ruleCurrency,
+    });
     if (!parsed.success) return { error: "rule_value_invalid" };
     const input = parsed.data;
     if (!conversionEventCarriesValue(input.eventName))
       return { cents: null, currency: null };
     if (input.valueMode === "fixed")
-      return { cents: input.fixedValueCents!, currency: input.currency! };
+      return {
+        cents: input.fixedValueCents!,
+        currency: ruleCurrency ?? workspaceCurrency,
+      };
     const cents = event.valueCents === null ? null : Number(event.valueCents);
     if (cents !== null && (!Number.isSafeInteger(cents) || cents > 2147483647))
       return { error: "event_value_out_of_range" };
     if (!event.valuePresent || cents === null || cents <= 0)
       return conversionEventRequiresValue(input.eventName)
         ? { error: "event_price_missing_or_nonpositive" }
-        : { cents: null, currency: input.currency ?? null };
-    // The deal currency is used when the rule names none (won-deal rules); a
-    // rule currency, when set, must match the deal's.
-    const currency = input.currency ?? event.currency;
-    if (!currency) return { error: "event_currency_not_configured" };
-    if (event.currency && event.currency !== currency)
+        : { cents: null, currency: ruleCurrency };
+    // Moeda do negócio -> da regra -> do workspace. Negócio em moeda fora de
+    // BRL/USD/EUR nunca vai à Meta (o valor sairia na moeda errada); moeda da
+    // regra, quando existe, precisa bater com a do negócio.
+    const dealCurrency = normalizeCurrencyCode(event.currency);
+    if (event.currency && !dealCurrency)
+      return { error: "event_currency_unsupported" };
+    if (dealCurrency && ruleCurrency && dealCurrency !== ruleCurrency)
       return { error: "event_currency_mismatch" };
-    return { cents, currency };
+    return { cents, currency: dealCurrency ?? ruleCurrency ?? workspaceCurrency };
   }
 
   private async ignore(
@@ -2002,7 +2096,7 @@ export class PipedriveWebhookService {
         (!Number.isSafeInteger(parsed.data.fixedValueCents) ||
           parsed.data.fixedValueCents > 2147483647))
     )
-      throw new BadRequestException("Payload inválido");
+      throw new BadRequestException(!parsed.success && hasRuleCurrencyIssue(parsed.error) ? RULE_CURRENCY_INVALID_MESSAGE : "Payload inválido");
     return parsed.data;
   }
   private ruleInput(r: PipedriveConversionRule) {

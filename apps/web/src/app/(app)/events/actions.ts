@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import type { BackofficeActionState } from "../../../components/backoffice-action-form";
 import { serverApiFetch } from "../../../lib/server-api";
+import { retryRejectedMessage } from "./retry-rejected-message";
 
 export async function retryMetaEventAction(
   _previousState: BackofficeActionState,
@@ -13,7 +14,7 @@ export async function retryMetaEventAction(
   if (!eventId) {
     return {
       status: "error",
-      message: "Evento Meta nao identificado.",
+      message: "Evento Meta não identificado.",
       nonce: Date.now()
     };
   }
@@ -34,7 +35,7 @@ export async function retryMetaEventAction(
     return {
       status: "error",
       message:
-        "O evento nao pode ser reenviado. Atualize a pagina e confira o motivo tecnico.",
+        "O evento não pode ser reenviado. Atualize a página e confira o motivo técnico.",
       nonce: Date.now()
     };
   }
@@ -44,6 +45,13 @@ type RetryBlockedResult = {
   claimed: number;
   enqueued: number;
   skipped: number;
+  /** Part of skipped: older than Meta's 7-day window (absent on older APIs). */
+  expired?: number;
+  /**
+   * Part of skipped (Reenviar recusados, 1.3.1): the current Meta route of the
+   * number or of the ad is not ready (absent on older APIs).
+   */
+  notReady?: number;
   failed: number;
 };
 
@@ -60,21 +68,30 @@ function retryBlockedMessage(result: RetryBlockedResult): string {
     );
   }
 
-  if (result.skipped > 0) {
+  const expired = Math.min(result.expired ?? 0, result.skipped);
+  const otherSkipped = result.skipped - expired;
+
+  if (otherSkipped > 0) {
     parts.push(
-      `${result.skipped} ${plural(result.skipped, "ja nao estava bloqueado e ficou", "ja nao estavam bloqueados e ficaram")} de fora.`
+      `${otherSkipped} ${plural(otherSkipped, "já não estava bloqueado e ficou", "já não estavam bloqueados e ficaram")} de fora.`
+    );
+  }
+
+  if (expired > 0) {
+    parts.push(
+      `${expired} ${plural(expired, "evento ficou", "eventos ficaram")} de fora por ter mais de 7 dias: a Meta não aceita mais.`
     );
   }
 
   if (result.failed > 0) {
     parts.push(
-      `${result.failed} ${plural(result.failed, "nao pode ser enfileirado", "nao puderam ser enfileirados")} agora; tente de novo em instantes.`
+      `${result.failed} ${plural(result.failed, "não pode ser enfileirado", "não puderam ser enfileirados")} agora; tente de novo em instantes.`
     );
   }
 
   return parts.length
     ? parts.join(" ")
-    : "Nenhum evento bloqueado para reenviar neste periodo.";
+    : "Nenhum evento bloqueado para reenviar neste período.";
 }
 
 export async function retryBlockedMetaEventsAction(
@@ -109,7 +126,96 @@ export async function retryBlockedMetaEventsAction(
     return {
       status: "error",
       message:
-        "Nao foi possivel reenviar os eventos bloqueados. Atualize a pagina e tente de novo.",
+        "Não foi possível reenviar os eventos bloqueados. Atualize a página e tente de novo.",
+      nonce: Date.now()
+    };
+  }
+}
+
+/**
+ * "Reenviar recusados" (1.3.1), um evento: recusa da Meta cuja causa o aluno
+ * corrigiu. Mesmo identificador do evento; rota e destino recalculados.
+ */
+export async function retryRejectedMetaEventAction(
+  _previousState: BackofficeActionState,
+  formData: FormData
+): Promise<BackofficeActionState> {
+  const eventId = String(formData.get("eventId") ?? "").trim();
+  // "Enviar para": pixel escolhido; sem ele, o destino atual da rota.
+  const conversionDestinationId = String(
+    formData.get("conversionDestinationId") ?? ""
+  ).trim();
+
+  if (!eventId) {
+    return {
+      status: "error",
+      message: "Evento Meta não identificado.",
+      nonce: Date.now()
+    };
+  }
+
+  try {
+    await serverApiFetch(
+      `/reports/conversions/audit/${encodeURIComponent(eventId)}/retry-rejected`,
+      {
+        method: "POST",
+        ...(conversionDestinationId
+          ? { body: JSON.stringify({ conversionDestinationId }) }
+          : {})
+      }
+    );
+    revalidatePath("/events");
+
+    return {
+      status: "success",
+      message: conversionDestinationId
+        ? "Evento enfileirado para o pixel escolhido. Se a Meta recusar de novo, ele volta a Falhou com o novo motivo."
+        : "Evento enfileirado com a configuração atual. Se a Meta recusar de novo, ele volta a Falhou com o novo motivo.",
+      nonce: Date.now()
+    };
+  } catch {
+    return {
+      status: "error",
+      message:
+        "O evento não pode ser reenviado (já foi reenviado, tem mais de 7 dias, a recusa não é corrigível ou o pixel escolhido não está disponível). Atualize a página.",
+      nonce: Date.now()
+    };
+  }
+}
+
+export async function retryRejectedMetaEventsAction(
+  _previousState: BackofficeActionState,
+  formData: FormData
+): Promise<BackofficeActionState> {
+  // Mesmos filtros da lista: o reenvio nunca alcanca eventos fora da tela atual.
+  const params = new URLSearchParams();
+
+  for (const key of ["since", "until", "eventName", "status", "source"]) {
+    const value = String(formData.get(key) ?? "").trim();
+
+    if (value) {
+      params.set(key, value);
+    }
+  }
+
+  try {
+    const result = await serverApiFetch<RetryBlockedResult>(
+      `/reports/conversions/audit/retry-rejected?${params.toString()}`,
+      { method: "POST" }
+    );
+    revalidatePath("/events");
+
+    return {
+      status:
+        result.failed > 0 && result.enqueued === 0 ? "error" : "success",
+      message: retryRejectedMessage(result),
+      nonce: Date.now()
+    };
+  } catch {
+    return {
+      status: "error",
+      message:
+        "Não foi possível reenviar os eventos recusados. Atualize a página e tente de novo.",
       nonce: Date.now()
     };
   }

@@ -1,4 +1,4 @@
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Optional } from "@nestjs/common";
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 // rastrackdash sanitize (rewrite_rules.external-channel-billing-access-stub):
@@ -50,8 +50,24 @@ import {
 } from "./ctwa-entry-materialization";
 import {
   isCtwaDestinationEntry,
+  isCtwaDestinationProvider,
   isCtwaDestinationReason,
 } from "../inbound-webhooks/authorized-ctwa-destination";
+
+/**
+ * Items processed inside the Meta policy transaction (lockUnnichatMetaPolicy):
+ * every Unnichat item, and a GoHighLevel CTWA entry routed by the channel's
+ * page/pixel destination (same fallback as Unnichat, porte do SaaS e279af76).
+ * Every other item (GoHighLevel with a known ad included) keeps the direct
+ * path.
+ */
+function policyTransactional(event: {
+  provider: string;
+  classificationReason?: string | null;
+  adId?: string | null;
+}): boolean {
+  return event.provider === "unnichat" || isCtwaDestinationEntry(event);
+}
 import { refreshStaleCtwaAdHint } from "../inbound-webhooks/inbound-webhook-channel-routes.service";
 import {
   parseOriginalUnnichatOccurrence,
@@ -60,6 +76,8 @@ import {
 import { lockUnnichatMetaPolicy } from "../inbound-webhooks/inbound-webhook-effective-meta-routing";
 import { InboundWebhookParserRegistry } from "../inbound-webhooks/providers/inbound-webhook-parser.registry";
 import { LeadsService } from "../leads/leads.service";
+import { LicenseClientService } from "../licensing-client/license-client.service";
+import { resolveLeadSubmittedRuleOverride } from "../conversion-rules/lead-submitted-rule-override";
 import { assertMetaCloudSigningConfigured, inboundParserProductionEligible } from "../inbound-webhooks/inbound-webhook-parser-eligibility";
 
 const terminalStatuses = new Set(["materialized", "duplicate"]);
@@ -124,6 +142,9 @@ export class InboundWebhookProductionService {
     private readonly conversionQueue: ConversionEventsQueueService,
     @Inject(RUNTIME_ENV)
     private readonly env: RuntimeEnv = process.env,
+    @Optional()
+    @Inject(LicenseClientService)
+    private readonly license?: LicenseClientService,
   ) {}
 
   async processItem(
@@ -153,7 +174,7 @@ export class InboundWebhookProductionService {
       return { status: "unchanged" };
     }
 
-    if (item.event.provider === "unnichat") {
+    if (policyTransactional(item.event)) {
       return this.processUnnichatItem(item);
     }
 
@@ -389,8 +410,10 @@ export class InboundWebhookProductionService {
       connection.workspaceId !== event.workspaceId ||
       event.connectionId !== connection.id ||
       event.channelId !== channel.id ||
-      connection.provider !== "unnichat" ||
-      event.provider !== "unnichat" ||
+      !isCtwaDestinationProvider(connection.provider) ||
+      event.provider !== connection.provider ||
+      // GoHighLevel only reaches this path through the page/pixel entry.
+      (connection.provider !== "unnichat" && !isCtwaDestinationEntry(event)) ||
       delivery.provider !== event.provider ||
       delivery.workspaceId !== event.workspaceId ||
       delivery.connectionId !== connection.id ||
@@ -458,6 +481,7 @@ export class InboundWebhookProductionService {
         this.conversions,
         this.metaEventId(event.provider, connection.id, event.dedupeKey),
         "live_production",
+        { env: this.env, license: this.license ?? null },
       );
     }
 
@@ -556,6 +580,22 @@ export class InboundWebhookProductionService {
       );
     }
 
+    // An active production LeadSubmitted provider rule covering this number
+    // sends the LeadSubmitted instead of the entry (tarefa 20, flag gated).
+    const deferToProviderRule = await resolveLeadSubmittedRuleOverride(
+      client,
+      {
+        workspaceId: event.workspaceId,
+        channel: {
+          id: event.channelId,
+          connectionId: connection.id,
+          provider: event.provider,
+        },
+        // The rule send resolves the lead's ad route (previewRoute).
+        destination: { kind: "ad_route", adId: event.adId },
+      },
+      { env: this.env, license: this.license ?? null },
+    );
     const conversion = await this.conversions.recordExternalConversion(
       {
         workspaceId: event.workspaceId,
@@ -590,6 +630,14 @@ export class InboundWebhookProductionService {
           adId: event.adId,
           processingMode: "live_production",
         },
+        // Once per lead and Meta destination across numbers and rules.
+        deferToProviderRule,
+        // Unnichat records inside the caller's transaction (client below).
+        leadLifetimeGuard: {
+          channelId: event.channelId,
+          pipeline: "ctwa_entry",
+          inTransaction: true,
+        },
       },
       client,
     );
@@ -607,7 +655,7 @@ export class InboundWebhookProductionService {
     conversionEventLogId: string;
     duplicate: boolean;
   }> {
-    if (item.event.provider === "unnichat") return this.materializeUnnichat(item);
+    if (policyTransactional(item.event)) return this.materializeUnnichat(item);
     const event = item.event;
     const connection = event.connection;
     const delivery = event.delivery;
@@ -651,7 +699,7 @@ export class InboundWebhookProductionService {
         "inbound_webhook_production_context_changed",
       );
     }
-    assertMetaCloudSigningConfigured(connection.provider, this.env);
+    assertMetaCloudSigningConfigured(connection, this.env);
     const now = new Date();
 
     if (
@@ -783,6 +831,23 @@ export class InboundWebhookProductionService {
       );
     }
 
+    // nod (Meta Cloud and the other non-Unnichat providers): an active
+    // production LeadSubmitted provider rule covering this number sends the
+    // LeadSubmitted instead of the entry; the rule send resolves the lead's ad
+    // route (previewRoute), exactly the route just validated above.
+    const deferToProviderRule = await resolveLeadSubmittedRuleOverride(
+      this.prisma,
+      {
+        workspaceId: event.workspaceId,
+        channel: {
+          id: event.channelId,
+          connectionId: connection.id,
+          provider: event.provider,
+        },
+        destination: { kind: "ad_route", adId: event.adId },
+      },
+      { env: this.env, license: this.license ?? null },
+    );
     const conversion = await this.conversions.recordExternalConversion({
       workspaceId: event.workspaceId,
       externalConnectorId: null,
@@ -811,6 +876,16 @@ export class InboundWebhookProductionService {
         hasCtwa: true,
         adId: event.adId,
         processingMode: "live_production",
+      },
+      deferToProviderRule,
+      // Once per lead and Meta destination across numbers and rules: covers
+      // the nod's Meta Cloud (meta_cloud) CTWA entry and the other
+      // non-Unnichat inbound providers. Not in a caller transaction here, so
+      // recordExternalConversion opens one (the advisory lock needs it).
+      leadLifetimeGuard: {
+        channelId: event.channelId,
+        pipeline: "ctwa_entry",
+        inTransaction: false,
       },
     });
 
@@ -873,7 +948,18 @@ export class InboundWebhookProductionService {
     }
     const result = parser.parse(
       payload,
-      inboundWebhookParserContext(delivery.workspaceId),
+      inboundWebhookParserContext(
+        delivery.workspaceId,
+        // Fase 6.8: ROI Chat binds the number to the connection (one URL per
+        // number): the re-parse needs the same bound phone and arrival time
+        // as the observation. GoHighLevel too: its parser refuses a call
+        // without the bound number of the location's channel.
+        connection.provider === "roichat" ||
+          connection.provider === "gohighlevel"
+          ? item.event.channel?.connectedPhone
+          : null,
+        connection.provider === "roichat" ? delivery.firstReceivedAt : null,
+      ),
     );
     const parsedEvent = result.events.find(
       (candidate) => candidate.dedupeKey === item.event.dedupeKey,

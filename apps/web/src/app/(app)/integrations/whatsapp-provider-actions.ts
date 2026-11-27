@@ -5,15 +5,41 @@ import {
   whatsappConnectionEditInputSchema,
   whatsappConnectionEditMetadataSchema,
   whatsappConnectionTestResultSchema,
+  whatsappConnectionWebhookConfigureResultSchema,
   whatsappConnectionWebhookTokenRotateResultSchema,
 } from "@wpptrack/shared";
 import type { WhatsappConnectionEditMetadataDto } from "@wpptrack/shared";
 import { revalidatePath } from "next/cache";
 import { licenseLockedMessageFor } from "../../../lib/license-locked-message";
-import { serverApiFetch } from "../../../lib/server-api";
+import { ApiRequestError, serverApiFetch } from "../../../lib/server-api";
+import {
+  wahaSessionGuidance,
+  wahaUnreachableMessage,
+  wahaWebhookFailureMessage,
+  wahaWebhookForbiddenMessage,
+} from "./waha-session-guidance";
 
 export type WhatsappReceiverSecret = {
   webhookUrl: string;
+};
+
+/** Resultado de "Configurar webhook" (só WAHA). Nunca leva token. */
+export type WahaWebhookOutcome = {
+  configured: boolean;
+  events: string[];
+  sessionStatus: string | null;
+  reason?: string;
+};
+
+/** Passo a passo manual da WAHA; exibido só quando o aluno pede. */
+export type WahaManualSetup = {
+  /** URL sem token: o token vai no cabeçalho (opção principal). */
+  webhookUrl: string;
+  /** Alternativa: a URL com ?token= (pode aparecer em logs da WAHA/proxy). */
+  webhookUrlWithToken: string;
+  events: string[];
+  tokenHeaderName: string;
+  webhookToken: string;
 };
 
 export type WhatsappProviderActionResult = {
@@ -21,6 +47,12 @@ export type WhatsappProviderActionResult = {
   message: string;
   connectionId?: string;
   receiverSecret?: WhatsappReceiverSecret;
+  /** Status bruto da sessão (WAHA: WORKING, SCAN_QR_CODE...). */
+  providerStatus?: string;
+  wahaWebhook?: WahaWebhookOutcome;
+  wahaManualSetup?: WahaManualSetup;
+  /** True quando a API recusou com 423 (licença bloqueada). */
+  licenseLocked?: boolean;
 };
 
 export type WhatsappConnectionEditData = WhatsappConnectionEditMetadataDto;
@@ -41,7 +73,7 @@ export async function createWhatsappConnectionAction(
   );
 
   if (!input.success) {
-    return failure("Revise os dados da conexao e tente novamente.");
+    return failure("Revise os dados da conexão e tente novamente.");
   }
 
   try {
@@ -52,11 +84,14 @@ export async function createWhatsappConnectionAction(
     revalidatePath(integrationsPath);
     return {
       ok: true,
-      message: "Conexao salva. Use Testar antes de configurar o receiver.",
+      message:
+        input.data.provider === "waha"
+          ? "Conexão salva. Agora teste a conexão e configure o webhook."
+          : "Conexão salva. Use Testar antes de configurar o receiver.",
       connectionId: connection.id,
     };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel salvar a conexao WhatsApp.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível salvar a conexão WhatsApp.");
   }
 }
 
@@ -64,7 +99,7 @@ export async function testWhatsappConnectionAction(
   formData: FormData,
 ): Promise<WhatsappProviderActionResult> {
   const connectionId = formText(formData, "connectionId");
-  if (!connectionId) return failure("Conexao WhatsApp invalida.");
+  if (!connectionId) return failure("Conexão WhatsApp inválida.");
 
   try {
     const response = await serverApiFetch<unknown>(
@@ -73,21 +108,32 @@ export async function testWhatsappConnectionAction(
     );
     const result = whatsappConnectionTestResultSchema.safeParse(response);
     if (!result.success || result.data.connectionId !== connectionId) {
-      return failure("Nao foi possivel testar a conexao WhatsApp.");
+      return failure("Não foi possível testar a conexão WhatsApp.");
     }
 
     revalidatePath(integrationsPath);
+    if (result.data.provider === "waha") {
+      const guidance = wahaSessionGuidance(result.data.providerStatus);
+      return {
+        ok: result.data.status === "connected",
+        message: guidance ? guidance.instruction : wahaUnreachableMessage,
+        connectionId,
+        ...(result.data.providerStatus
+          ? { providerStatus: result.data.providerStatus }
+          : {}),
+      };
+    }
     return {
       ok: result.data.status === "connected",
       message:
         result.data.message ??
         (result.data.status === "connected"
-          ? "Conexao testada com sucesso."
-          : `Teste concluido com status ${result.data.status}.`),
+          ? "Conexão testada com sucesso."
+          : `Teste concluído com status ${result.data.status}.`),
       connectionId,
     };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel testar a conexao WhatsApp.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível testar a conexão WhatsApp.");
   }
 }
 
@@ -95,7 +141,7 @@ export async function rotateWhatsappWebhookTokenAction(
   formData: FormData,
 ): Promise<WhatsappProviderActionResult> {
   const connectionId = formText(formData, "connectionId");
-  if (!connectionId) return failure("Conexao WhatsApp invalida.");
+  if (!connectionId) return failure("Conexão WhatsApp inválida.");
 
   try {
     const response = await serverApiFetch<unknown>(
@@ -105,21 +151,88 @@ export async function rotateWhatsappWebhookTokenAction(
     const result =
       whatsappConnectionWebhookTokenRotateResultSchema.safeParse(response);
     if (!result.success || result.data.connection.id !== connectionId) {
-      return failure("Nao foi possivel gerar o receiver desta conexao.");
+      return failure("Não foi possível gerar o receiver desta conexão.");
     }
 
     revalidatePath(integrationsPath);
+    const manual = result.data.wahaManualSetup;
+    if (result.data.connection.provider === "waha" && manual) {
+      return {
+        ok: true,
+        message:
+          "Novo token gerado. Copie a configuração agora: ela não será exibida novamente e a anterior deixou de valer.",
+        connectionId,
+        wahaManualSetup: {
+          webhookUrl: manual.webhookUrl,
+          webhookUrlWithToken: manual.webhookUrlWithToken,
+          events: manual.events,
+          tokenHeaderName: manual.tokenHeaderName,
+          webhookToken: result.data.webhookToken,
+        },
+      };
+    }
     return {
       ok: true,
       message:
-        "Receiver rotacionado. Copie a URL completa agora; ela nao sera exibida novamente.",
+        "Receiver rotacionado. Copie a URL completa agora; ela não será exibida novamente.",
       connectionId,
       receiverSecret: {
         webhookUrl: `${result.data.webhookEndpoint}?token=${encodeURIComponent(result.data.webhookToken)}`,
       },
     };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel gerar o receiver desta conexao.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível gerar o receiver desta conexão.");
+  }
+}
+
+export async function configureWahaWebhookAction(
+  formData: FormData,
+): Promise<WhatsappProviderActionResult> {
+  const connectionId = formText(formData, "connectionId");
+  if (!connectionId) return failure("Conexão WhatsApp inválida.");
+
+  try {
+    const response = await serverApiFetch<unknown>(
+      `/integrations/whatsapp-connections/${encodeURIComponent(connectionId)}/configure-webhook`,
+      { method: "POST", body: "{}" },
+    );
+    const result =
+      whatsappConnectionWebhookConfigureResultSchema.safeParse(response);
+    if (!result.success || result.data.connectionId !== connectionId) {
+      return failure("Não foi possível configurar o webhook na sua WAHA.");
+    }
+
+    const data = result.data;
+    const outcome: WahaWebhookOutcome = {
+      configured: data.configured,
+      events: data.events,
+      sessionStatus: data.sessionStatus,
+      ...(data.reason ? { reason: data.reason } : {}),
+    };
+    if (data.configured) {
+      revalidatePath(integrationsPath);
+      return {
+        ok: true,
+        message:
+          "Webhook configurado na sua WAHA. O token anterior deixou de valer.",
+        connectionId,
+        wahaWebhook: outcome,
+        ...(data.sessionStatus ? { providerStatus: data.sessionStatus } : {}),
+      };
+    }
+    return {
+      ok: false,
+      message: wahaWebhookFailureMessage(data.reason, data.message),
+      connectionId,
+      wahaWebhook: outcome,
+    };
+  } catch (error) {
+    const locked = licenseLockedMessageFor(error);
+    if (locked) return { ok: false, message: locked, licenseLocked: true };
+    if (error instanceof ApiRequestError && error.status === 403) {
+      return failure(wahaWebhookForbiddenMessage);
+    }
+    return failure("Não foi possível configurar o webhook na sua WAHA.");
   }
 }
 
@@ -127,7 +240,7 @@ export async function deleteWhatsappConnectionAction(
   formData: FormData,
 ): Promise<WhatsappProviderActionResult> {
   const connectionId = formText(formData, "connectionId");
-  if (!connectionId) return failure("Conexao WhatsApp invalida.");
+  if (!connectionId) return failure("Conexão WhatsApp inválida.");
 
   try {
     await serverApiFetch(
@@ -135,9 +248,9 @@ export async function deleteWhatsappConnectionAction(
       { method: "DELETE" },
     );
     revalidatePath(integrationsPath);
-    return { ok: true, message: "Conexao excluida.", connectionId };
+    return { ok: true, message: "Conexão excluída.", connectionId };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel excluir a conexao WhatsApp.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível excluir a conexão WhatsApp.");
   }
 }
 
@@ -146,7 +259,7 @@ export async function loadWhatsappConnectionForEditAction(
 ): Promise<WhatsappConnectionEditResult> {
   const id = connectionId.trim();
   if (!id) {
-    return { ok: false, message: "Conexao WhatsApp invalida." };
+    return { ok: false, message: "Conexão WhatsApp inválida." };
   }
 
   try {
@@ -157,14 +270,14 @@ export async function loadWhatsappConnectionForEditAction(
     if (!result.success || result.data.id !== id) {
       return {
         ok: false,
-        message: "Nao foi possivel carregar os dados da conexao.",
+        message: "Não foi possível carregar os dados da conexão.",
       };
     }
     return { ok: true, data: result.data };
   } catch {
     return {
       ok: false,
-      message: "Nao foi possivel carregar os dados da conexao.",
+      message: "Não foi possível carregar os dados da conexão.",
     };
   }
 }
@@ -175,14 +288,14 @@ export async function updateWhatsappConnectionAction(
   const connectionId = formText(formData, "connectionId");
   const provider = formText(formData, "provider");
   if (!connectionId || !isProviderId(provider)) {
-    return failure("Conexao WhatsApp invalida.");
+    return failure("Conexão WhatsApp inválida.");
   }
 
   const input = whatsappConnectionEditInputSchema.safeParse(
     editConnectionInput(provider, formData),
   );
   if (!input.success) {
-    return failure("Revise os dados da conexao e tente novamente.");
+    return failure("Revise os dados da conexão e tente novamente.");
   }
 
   try {
@@ -191,9 +304,9 @@ export async function updateWhatsappConnectionAction(
       { method: "PATCH", body: JSON.stringify(input.data) },
     );
     revalidatePath(integrationsPath);
-    return { ok: true, message: "Conexao atualizada.", connectionId };
+    return { ok: true, message: "Conexão atualizada.", connectionId };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel atualizar a conexao WhatsApp.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível atualizar a conexão WhatsApp.");
   }
 }
 

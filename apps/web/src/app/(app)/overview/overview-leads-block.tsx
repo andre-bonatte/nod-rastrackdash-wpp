@@ -12,7 +12,8 @@ export type OverviewLeadsBlockItem = {
   label: string;
   /** `null` = the API did not send this number (shown as "-"). */
   value: number | null;
-  caption: string;
+  /** Another metric (cost per lead novo); null/absent = no second line. */
+  caption?: string | null;
   hint: string;
   /** Exact Leads list behind the number, when the Leads page can rebuild it. */
   href?: string | null;
@@ -26,17 +27,40 @@ export const overviewLeadsHints = {
   repeat:
     "Pessoas que iniciaram 2 ou mais conversas por anúncio no período, sejam leads novos ou antigos.",
   conversations:
-    "Todas as conversas iniciadas por anúncio no período, como foram informadas à Meta. Uma pessoa pode iniciar várias.",
+    "Todas as conversas iniciadas por anúncio no período, como foram informadas à Meta. Uma pessoa pode iniciar várias. É a soma das barras “Conversas iniciadas reais” da conciliação diária.",
 } as const;
+
+/**
+ * Tarefa 20 ("Lead recebido pela regra" ligado na API): o Lead recebido de
+ * alguns números é enviado pela regra, não na entrada. "Conversas" continuam
+ * contando toda entrada; "Leads novos" seguem o Lead recebido enviado.
+ * Desligado, os textos são exatamente os de hoje.
+ */
+export const leadSubmittedOverrideLeadsCopy = {
+  newHint:
+    "Leads novos: quando o Lead recebido foi enviado à Meta — na entrada ou pela sua regra. Cada pessoa vinda de anúncio conta uma vez. É a base do custo por lead.",
+  newCaption: "Lead recebido enviado no período",
+  conversationsHint:
+    "Conversas iniciadas: toda conversa que entrou. Conta toda conversa por anúncio do período, mesmo quando o Lead recebido é enviado depois pela regra. Uma pessoa pode iniciar várias. É a soma das barras “Conversas iniciadas reais” da conciliação diária.",
+} as const;
+
+export function overviewLeadsCopy(leadSubmittedOverrideEnabled: boolean) {
+  return leadSubmittedOverrideEnabled
+    ? {
+        ...overviewLeadsHints,
+        new: leadSubmittedOverrideLeadsCopy.newHint,
+        conversations: leadSubmittedOverrideLeadsCopy.conversationsHint,
+        newCaption: leadSubmittedOverrideLeadsCopy.newCaption,
+      }
+    : { ...overviewLeadsHints, newCaption: "1º contato no período" };
+}
 
 export function OverviewLeadsBlock({
   available,
   items,
-  rangeLabel,
 }: {
   available: boolean;
   items: OverviewLeadsBlockItem[];
-  rangeLabel: string;
 }) {
   return (
     <section
@@ -45,10 +69,8 @@ export function OverviewLeadsBlock({
     >
       <div className="overview-leads-block-heading">
         <div>
-          <span className="eyebrow">Leads no período</span>
           <h2 id="overview-leads-title">Quem chamou por anúncio</h2>
         </div>
-        <span className="tag">{rangeLabel}</span>
       </div>
 
       <dl className="overview-leads-block-grid">
@@ -90,9 +112,11 @@ export function OverviewLeadsBlock({
                     value
                   )}
                 </strong>
-                <small>
-                  {available ? item.caption : "Aguardando resposta da API"}
-                </small>
+                {!available ? (
+                  <small>Aguardando resposta da API</small>
+                ) : item.caption ? (
+                  <small>{item.caption}</small>
+                ) : null}
               </dd>
             </div>
           );

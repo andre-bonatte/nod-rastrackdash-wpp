@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { currencyCodeSchema, unconvertedRevenueSchema } from "../currency";
 import { conversionEventLogStatusSchema } from "./conversion-events";
 
 const moneyCentsSchema = z.number().int().nonnegative();
@@ -76,6 +77,16 @@ export const campaignReportRowSchema = z.object({
   businessName: z.string().min(1).nullable().optional(),
   adAccountId: z.string().min(1).nullable().optional(),
   adAccountName: z.string().min(1).nullable().optional(),
+  /**
+   * Moeda dos valores em dinheiro da linha: a moeda do gasto da conta de
+   * anúncio (correção manual -> moeda da Meta -> BRL). A receita de vendas em
+   * outra moeda vem convertida pela PTAX do dia da venda, quando há cotação.
+   */
+  currency: currencyCodeSchema.optional(),
+  /** true quando alguma venda da linha ficou sem cotação (fora da receita). */
+  exchangeRateMissing: z.boolean().optional(),
+  /** Receita fora da linha por falta de cotação, na moeda original. */
+  unconvertedRevenue: z.array(unconvertedRevenueSchema).optional(),
   whatsappClassification: metaWhatsappClassificationSchema.optional(),
   configuredStatus: z.string().min(1).nullable().optional(),
   effectiveStatus: z.string().min(1).nullable().optional(),
@@ -137,14 +148,105 @@ export const reportTotalsSchema = campaignReportRowSchema.omit({
   budget: true,
 });
 
+/**
+ * Totais de UMA moeda (moedas diferentes nunca são somadas): mesmo formato de
+ * `totals`, com a moeda obrigatória. Gasto e custos (CPL, custo por conversa,
+ * custo por compra) estão na moeda das contas do grupo; a receita atribuída a
+ * anúncios foi convertida para ela pela PTAX do dia da venda; receita sem
+ * anúncio entra no grupo da própria moeda.
+ */
+export const reportCurrencyGroupSchema = reportTotalsSchema.extend({
+  currency: currencyCodeSchema,
+  /** Contas de anúncio (ids da Meta) cujo gasto está neste grupo. */
+  adAccountIds: z.array(z.string().min(1)),
+  /** true quando alguma venda do grupo ficou sem cotação. */
+  exchangeRateMissing: z.boolean(),
+  /** Receita fora do grupo por falta de cotação, na moeda original. */
+  unconvertedRevenue: z.array(unconvertedRevenueSchema),
+});
+
+/**
+ * Moeda nas respostas de relatório:
+ * - `currency`: moeda única de todos os valores (linhas, `totals`, `summary`),
+ *   ou null quando o período teve movimento em mais de uma moeda.
+ * - `byCurrency`: só quando `currency` é null; um grupo por moeda com gasto
+ *   ou receita no período, nunca um grupo zerado. Com `currency` null, os
+ *   valores em dinheiro de `totals`/`summary` misturam moedas: use os grupos.
+ * - `exchangeRateMissing` e `unconvertedRevenue`: só quando alguma venda
+ *   ficou sem cotação (PTAX desligada, BCB fora ou dia sem boletim).
+ * Workspace todo em BRL recebe só `currency: "BRL"`; o resto não muda.
+ */
+const reportCurrencyFields = {
+  currency: currencyCodeSchema.nullable().optional(),
+  byCurrency: z.array(reportCurrencyGroupSchema).optional(),
+  exchangeRateMissing: z.boolean().optional(),
+  unconvertedRevenue: z.array(unconvertedRevenueSchema).optional(),
+};
+
 export const reportDailyComparisonPointSchema = z.object({
   date: reportDateSchema,
   metaConversationsStarted: nonnegativeIntSchema,
-  /** Leads novos whose first contact was on this day. */
+  /**
+   * Conversas iniciadas reais: paid conversations (entry LeadSubmitted of
+   * each CTWA conversation, deferred receipts included) started this day.
+   * Same rule as "Conversas por anuncio" (adConversationEvents).
+   */
+  adConversationsStarted: nonnegativeIntSchema.optional(),
+  /**
+   * Leads novos whose first contact was on this day; with the rule override,
+   * deferred leads on the day the rule sent the Lead event.
+   */
   realConversations: nonnegativeIntSchema,
   /** Leads antigos que voltaram por anuncio neste dia. */
   returningLeads: nonnegativeIntSchema.optional(),
+  /** Investimento Meta do dia (linhas diarias dos insights). */
+  spendCents: moneyCentsSchema.optional(),
+  /** Receita de trafego do dia: as mesmas compras pagas do total do periodo. */
+  trafficRevenueCents: moneyCentsSchema.optional(),
 });
+
+/**
+ * Cobertura dos dados da Meta (investimento e conversas Meta vêm só das linhas
+ * diárias do período). Ausente quando o serviço não conseguiu calcular.
+ */
+export const metaSyncCoverageSchema = z.object({
+  /** Primeiro dia (yyyy-mm-dd) com linha diária sincronizada no workspace. */
+  earliestDailyDate: reportDateSchema.nullable(),
+  earliestDailyAccountName: z.string().min(1).nullable(),
+  /** O período pedido começa antes de earliestDailyDate. */
+  periodStartsBeforeCoverage: z.boolean(),
+  /** Contas ativas com sincronização atrasada, com erro ou bloqueada. */
+  problemAccounts: z
+    .array(
+      z.object({
+        adAccountId: z.string().min(1),
+        name: z.string().min(1),
+        reason: z.enum(["stale", "error", "blocked", "never"]),
+        /** Marco do problema (ISO): última sincronização, bloqueio ou criação. */
+        since: z.string().min(1),
+      }),
+    )
+    .max(50),
+  /** Marco (ISO) mais antigo entre as contas com problema. */
+  staleSince: z.string().min(1).nullable(),
+});
+
+export const campaignOptionSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  status: z.enum(["active", "paused", "unknown"]),
+  businessId: z.string().min(1),
+  adAccountId: z.string().min(1),
+  leadsByInstance: z.record(z.string().min(1), nonnegativeIntSchema),
+});
+
+export const campaignOptionsResponseSchema = z.object({
+  campaigns: z.array(campaignOptionSchema),
+});
+
+export const reportCampaignIdsSchema = z
+  .array(z.string().trim().min(1).max(120))
+  .max(10);
 
 export const reportOverviewSchema = z.object({
   workspaceId: z.string().min(1),
@@ -152,11 +254,49 @@ export const reportOverviewSchema = z.object({
   since: reportDateSchema.nullable().optional(),
   until: reportDateSchema.nullable().optional(),
   campaigns: z.array(campaignReportRowSchema),
+  metaSyncCoverage: metaSyncCoverageSchema.optional(),
   summary: campaignReportRowSchema.optional(),
   totals: reportTotalsSchema.optional(),
+  ...reportCurrencyFields,
+  /** Igual a `byCurrency`, para `summary` (Visão Geral, includeSummary). */
+  summaryByCurrency: z.array(reportCurrencyGroupSchema).optional(),
   dailyComparison: z.array(reportDailyComparisonPointSchema).optional(),
   dailyComparisonAvailable: z.boolean().optional(),
+  /**
+   * true when, in this period, the Lead event (LeadSubmitted) is sent later
+   * than the conversation entry for at least part of the leads (rule override
+   * report mode). Only then the daily chart shows the separate Lead series.
+   */
+  dailyComparisonLeadEventDeferred: z.boolean().optional(),
   pagination: reportPaginationSchema.optional(),
+  filters: z
+    .object({
+      whatsappInstanceId: z.string().min(1).nullable().optional(),
+      whatsappInstanceName: z.string().min(1).nullable().optional(),
+      campaignId: z.string().min(1).nullable().optional(),
+      campaignName: z.string().min(1).nullable().optional(),
+      campaignIds: reportCampaignIdsSchema.optional(),
+      campaignNames: z.array(z.string().min(1)).max(10).optional(),
+    })
+    .optional(),
+  campaignInstanceLeads: z
+    .array(
+      z.object({
+        instanceId: z.string().min(1),
+        instanceName: z.string().min(1),
+        leads: nonnegativeIntSchema,
+      }),
+    )
+    .optional(),
+  metaMetricsScope: z
+    .enum([
+      "ad_account",
+      "instance_unavailable",
+      "campaign",
+      "campaign_shared",
+      "campaign_unsynced",
+    ])
+    .optional(),
 });
 
 const reportMetricShape = campaignReportRowSchema.omit({
@@ -184,7 +324,9 @@ export const adSetReportOverviewSchema = z.object({
   since: reportDateSchema.nullable().optional(),
   until: reportDateSchema.nullable().optional(),
   adSets: z.array(adSetReportRowSchema),
+  metaSyncCoverage: metaSyncCoverageSchema.optional(),
   totals: reportTotalsSchema.optional(),
+  ...reportCurrencyFields,
   pagination: reportPaginationSchema.optional(),
 });
 
@@ -199,6 +341,8 @@ export const adReportRowSchema = z.object({
   effectiveStatus: z.string().min(1).nullable().optional(),
   thumbnailUrl: z.string().url().nullable().optional(),
   previewUrl: z.string().url().nullable().optional(),
+  /** Set when a persisted thumbnail exists; cache key for the image route. */
+  thumbnailVersion: z.string().min(1).nullable().optional(),
   ...reportMetricShape,
 });
 
@@ -208,7 +352,9 @@ export const adReportOverviewSchema = z.object({
   since: reportDateSchema.nullable().optional(),
   until: reportDateSchema.nullable().optional(),
   ads: z.array(adReportRowSchema),
+  metaSyncCoverage: metaSyncCoverageSchema.optional(),
   totals: reportTotalsSchema.optional(),
+  ...reportCurrencyFields,
   pagination: reportPaginationSchema.optional(),
 });
 
@@ -257,6 +403,7 @@ export const conversionAuditSourceSchema = z.enum([
   "whatsapp_automation",
   "system",
   "manual_test",
+  "manual",
   "other",
 ]);
 
@@ -284,6 +431,12 @@ export const conversionAuditEventSchema = z.object({
   sentAt: z.string().min(1).nullable(),
   status: conversionEventLogStatusSchema,
   canRetry: z.boolean().default(false),
+  /**
+   * 1.3.1: recusado pela Meta por uma causa que o aluno corrige (código 100,
+   * 10, 200-299 ou recusa antiga sem código), dentro dos 7 dias: "Reenviar
+   * recusados". Default false: APIs anteriores não enviam.
+   */
+  canRetryRejected: z.boolean().default(false),
   providerResponseSummary: z.string().min(1).nullable(),
   errorCode: z.string().min(1).nullable(),
   errorMessage: z.string().min(1).nullable(),
@@ -312,9 +465,36 @@ export const conversionAuditEventDetailSchema =
     reasonCode: z.string().min(1).nullable(),
     reason: z.string().min(1).nullable(),
     missingFields: z.array(z.string().min(1)),
+    /**
+     * Pixels para onde uma recusa corrigível pode ser reenviada ("Enviar
+     * para"), do alterado mais recentemente ao mais antigo. Opcional para que
+     * uma API mais antiga continue válida.
+     */
+    retryDestinations: z
+      .array(
+        z.object({
+          id: z.string().min(1),
+          pixelId: z.string().min(1),
+          pixelName: z.string(),
+          pageName: z.string(),
+        }),
+      )
+      .optional(),
     sourceSnapshot: conversionAuditPayloadSnapshotSchema,
     metaRequest: conversionAuditPayloadSnapshotSchema,
     metaResponse: conversionAuditPayloadSnapshotSchema,
+    /**
+     * Valor corrigido depois do registro (ex.: Payt sem juros do
+     * parcelamento). So enviado ao backoffice (suporte da plataforma).
+     */
+    valueCorrection: z
+      .object({
+        previousValueCents: z.number().int().positive(),
+        valueCents: z.number().int().positive(),
+        currency: z.string().min(1).nullable(),
+      })
+      .nullable()
+      .optional(),
   });
 
 export const conversionAuditSummarySchema = z.object({
@@ -327,6 +507,19 @@ export const conversionAuditSummarySchema = z.object({
   shadowObserved: z.number().int().nonnegative(),
   historical: z.number().int().nonnegative(),
   discarded: z.number().int().nonnegative(),
+  /**
+   * Refused by Meta for a dead login/token (code 190/102), inside the 7-day
+   * window: resendable by "Reenviar bloqueados" after reconnecting. Optional
+   * so an older API keeps validating.
+   */
+  metaAuthRetryable: z.number().int().nonnegative().optional(),
+  /** 1.3.1: recusas corrigíveis dentro dos 7 dias ("Reenviar recusados"). */
+  metaRejectedRetryable: z.number().int().nonnegative().optional(),
+});
+
+export const conversionAuditEventOptionSchema = z.object({
+  eventName: z.string().min(1),
+  label: z.string().min(1),
 });
 
 export const conversionAuditOverviewSchema = z.object({
@@ -335,6 +528,11 @@ export const conversionAuditOverviewSchema = z.object({
   summary: conversionAuditSummarySchema,
   pagination: reportPaginationSchema,
   events: z.array(conversionAuditEventSchema),
+  /**
+   * Eventos configurados no workspace, na ordem do funil. Opcional para o web
+   * continuar funcionando enquanto a API ainda nao subiu.
+   */
+  availableEvents: z.array(conversionAuditEventOptionSchema).optional(),
 });
 
 // Server-side report ordering is limited to existing canonical row metrics.
@@ -360,6 +558,9 @@ export const reportSortSchema = z
 export const reportFiltersSchema = z.object({
   businessId: z.string().min(1).optional(),
   adAccountId: z.string().min(1).optional(),
+  /** Várias contas de anúncio (query `adAccountIds=a,b` ou repetida). */
+  adAccountIds: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+  campaignIds: reportCampaignIdsSchema.optional(),
   delivery: z.enum(["all", "had_delivery"]).default("all"),
   selectedEntityIds: z
     .array(z.string().trim().min(1).max(200))
@@ -375,8 +576,14 @@ export const reportFiltersSchema = z.object({
 
 export type CampaignReportRowDto = z.infer<typeof campaignReportRowSchema>;
 export type ReportTotalsDto = z.infer<typeof reportTotalsSchema>;
+export type ReportCurrencyGroupDto = z.infer<typeof reportCurrencyGroupSchema>;
 export type ReportDailyComparisonPointDto = z.infer<
   typeof reportDailyComparisonPointSchema
+>;
+export type MetaSyncCoverageDto = z.infer<typeof metaSyncCoverageSchema>;
+export type CampaignOptionDto = z.infer<typeof campaignOptionSchema>;
+export type CampaignOptionsResponseDto = z.infer<
+  typeof campaignOptionsResponseSchema
 >;
 export type ReportOverviewDto = z.infer<typeof reportOverviewSchema>;
 export type AdSetReportRowDto = z.infer<typeof adSetReportRowSchema>;
@@ -397,6 +604,9 @@ export type ConversionAuditEventDto = z.infer<
 >;
 export type ConversionAuditEventDetailDto = z.infer<
   typeof conversionAuditEventDetailSchema
+>;
+export type ConversionAuditEventOptionDto = z.infer<
+  typeof conversionAuditEventOptionSchema
 >;
 export type ConversionAuditPayloadModeDto = z.infer<
   typeof conversionAuditPayloadModeSchema

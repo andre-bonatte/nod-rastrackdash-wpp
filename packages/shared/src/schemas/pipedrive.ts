@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ruleCurrencyInputSchema } from "../currency";
 import {
   crmChannelBindingFailures,
   crmChannelBindingMessagesFor,
@@ -11,11 +12,8 @@ import {
 import { conversionEventNameSchema } from "./conversion-events";
 
 const idSchema = z.string().trim().min(1).max(255);
-const currencySchema = z
-  .string()
-  .trim()
-  .regex(/^[A-Za-z]{3}$/)
-  .transform((value) => value.toUpperCase());
+// Moeda da regra: só BRL/USD/EUR (Fase 5.1).
+const currencySchema = ruleCurrencyInputSchema;
 const originSchema = z
   .string()
   .trim()
@@ -175,7 +173,11 @@ const pipedriveConversionRuleBaseSchema = z
     pipelineId: idSchema,
     stageId: idSchema.nullable().optional(),
     eventName: conversionEventNameSchema,
-    mode: pipedriveRuleModeSchema.default("observation"),
+    // Fase 6.1c (produção direta): ausente = a API decide. O Pipedrive foi
+    // validado no SaaS: a regra nasce enviando quando a conexão já tem o que o
+    // envio exige (credencial, webhook e números autorizados); sem isso, nasce
+    // com o envio desligado e "Ativar envio" diz o que falta.
+    mode: pipedriveRuleModeSchema.optional(),
     active: z.boolean().default(true),
   })
   .merge(ruleValueFields)

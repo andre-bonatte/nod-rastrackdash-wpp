@@ -5,10 +5,15 @@ import type {
   LegacyConversionRuleDto,
   ProviderConversionRuleCapabilitiesDto,
 } from "@wpptrack/shared";
+import { formatMoney } from "@wpptrack/shared";
 import { Link2, Pause, Pencil, Play } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Modal } from "../../../components/modal";
+import {
+  RuleCurrencySelect,
+  ruleCurrencyChoice,
+} from "../../../components/workspace-currency";
 import { PresentationMask } from "../../../components/presentation-mask";
 import type {
   ConversionScreenActionResult,
@@ -55,15 +60,12 @@ export const legacyBlockedReasonCopy: Record<
 > = {
   not_keyword_purchase:
     "Só regras de compra por palavra podem ser conectadas aos números.",
-  missing_value: "Informe produto, valor e moeda para poder conectar aos números.",
+  missing_value: "Informe produto e valor para poder conectar aos números.",
 };
 
 function moneyLabel(valueCents: number | null | undefined, currency?: string | null): string {
   if (valueCents == null) return "Sem valor";
-  return (valueCents / 100).toLocaleString("pt-BR", {
-    currency: currency ?? "BRL",
-    style: "currency",
-  });
+  return formatMoney(valueCents, currency);
 }
 
 function moneyInput(valueCents: number | null | undefined): string {
@@ -76,7 +78,7 @@ type Notice = { tone: "success" | "warn"; message: string };
  * Old keyword/label rules (before connections), moved here from Settings.
  * They keep working; here they can be paused, have product and value
  * edited, or be connected to numbers (becoming a "Frase na conversa" rule,
- * in observation, with their history).
+ * sending to Meta from the start, with their history; Fase 6.1c).
  */
 export function LegacyRules({
   rules,
@@ -348,14 +350,10 @@ function LegacyValueForm({
           />
         </label>
       </div>
-      <label className="conversion-field">
-        <span className="field-label">Moeda</span>
-        <select name="defaultCurrency" defaultValue={rule.defaultCurrency ?? "BRL"}>
-          <option value="BRL">Real (BRL)</option>
-          <option value="USD">Dólar (USD)</option>
-          <option value="EUR">Euro (EUR)</option>
-        </select>
-      </label>
+      <RuleCurrencySelect
+        name="defaultCurrency"
+        value={ruleCurrencyChoice(rule.defaultCurrency)}
+      />
       {error ? (
         <p className="action-note warn" role="alert">
           {error}
@@ -420,7 +418,7 @@ function LegacyAdaptForm({
       )
     ) {
       setError(
-        "Mensagens do contato só são lidas na Umbler. Escolha números da Umbler ou mude “Quem pode enviar”.",
+        "Mensagens do contato só são lidas na Umbler e na Uazapi. Escolha números dessas conexões ou mude “Quem pode enviar”.",
       );
       return;
     }
@@ -441,7 +439,7 @@ function LegacyAdaptForm({
       const result = await action(formData);
       if (result.ok) {
         onDone(
-          `“${rule.name}” agora é uma regra de frase nos números escolhidos, em observação. O histórico foi mantido.`,
+          `“${rule.name}” agora é uma regra de frase nos números escolhidos e já envia para a Meta. O histórico foi mantido.`,
         );
         return;
       }
@@ -529,14 +527,14 @@ function LegacyAdaptForm({
             }
           >
             <option value="team">Equipe ou robô</option>
-            <option value="contact">Só o contato (só na Umbler)</option>
+            <option value="contact">Só o contato (Umbler e Uazapi)</option>
             <option value="both">Equipe, robô ou contato</option>
           </select>
         </label>
       </fieldset>
       <p className="action-note">
         A regra mantém o histórico, passa a valer só nos números escolhidos e
-        começa em observação: nada é enviado à Meta até você ativar o envio.
+        já começa enviando para a Meta.
       </p>
       {licenseLocked ? (
         <p className="action-note warn" role="status">
@@ -551,7 +549,7 @@ function LegacyAdaptForm({
       <div className="conversion-flow-actions">
         <button className="button primary" type="submit" disabled={pending || licenseLocked}>
           <Link2 size={15} aria-hidden="true" />
-          {pending ? "Conectando..." : "Conectar em observação"}
+          {pending ? "Conectando..." : "Conectar aos números"}
         </button>
       </div>
     </form>

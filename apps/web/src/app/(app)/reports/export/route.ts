@@ -7,12 +7,15 @@ const exportQueryParams = [
   "until",
   "businessId",
   "adAccountId",
+  "adAccountIds",
   "nameScope",
   "nameContains",
   "status",
   "delivery",
   "selectedIds",
   "whatsappClassification",
+  // Fase 6.3b (nod): the CSV follows the WhatsApp number of the screen.
+  "whatsappInstanceId",
 ] as const;
 
 export async function GET(request: Request) {
@@ -41,7 +44,7 @@ export async function GET(request: Request) {
 
   if (!response.ok) {
     return NextResponse.json(
-      { message: "Nao foi possivel exportar relatorios" },
+      { message: "Não foi possível exportar relatórios" },
       { status: response.status },
     );
   }

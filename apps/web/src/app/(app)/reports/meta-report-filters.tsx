@@ -1,40 +1,61 @@
 "use client";
 
-import type { MetaAssetsDto } from "@wpptrack/shared";
-import { Filter, SlidersHorizontal } from "lucide-react";
+import type { CurrencyCode, MetaAssetsDto } from "@wpptrack/shared";
+import { SlidersHorizontal } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
+import { AdAccountFilter } from "../../../components/ad-account-filter";
 import { usePresentationMode } from "../../../components/presentation-mode-toggle";
+import {
+  joinAdAccountIds,
+  splitAdAccountIds,
+} from "../../../lib/ad-account-params";
+import type { WhatsappNumberOption } from "../../../lib/whatsapp-number-options";
+import { instanceLabel } from "../overview/overview-labels";
+import {
+  ReportHiddenFields,
+  comparisonRangeStatus,
+  reportFiltersHref,
+  useReportFilters,
+  type ReportFilterKey,
+} from "./report-filter-state";
 
 type MetaReportFiltersProps = {
-  adAccountId?: string;
-  adId?: string;
-  adSetId?: string;
+  /** Effective currency per ad account (badge in the account filter). */
+  accountCurrencies?: Readonly<Record<string, CurrencyCode>>;
   assets: MetaAssetsDto | null;
-  businessId?: string;
-  campaignId?: string;
-  compareSince?: string;
-  compareUntil?: string;
-  delivery?: "all" | "had_delivery";
-  // Set only while the Insights tab is active; the objective travels with it.
-  insightObjective?: string;
-  metrics?: "overview" | "traffic" | "funnel" | "revenue";
-  nameContains?: string;
-  nameScope?: string;
-  pageSize?: number;
-  since?: string;
-  selectedIds?: string;
-  sort?: { key: string; direction: string };
-  status?: string;
-  until?: string;
-  view?: "campaigns" | "adsets" | "ads";
-  whatsappClassification?: string;
+  /** Números ativos do workspace (as conexões WhatsApp do nod). */
+  whatsappInstances: WhatsappNumberOption[];
 };
 
+/** Fields this form renders itself; the rest travel as hidden inputs. */
+const renderedFilterKeys: readonly ReportFilterKey[] = [
+  "businessId",
+  "adAccountId",
+  "whatsappInstanceId",
+  "nameContains",
+  "nameScope",
+  "status",
+  "delivery",
+  "whatsappClassification",
+  "compareSince",
+  "compareUntil",
+  "pageSize",
+];
+
+/** Presentation mode masks these selects, so their values go hidden. */
+const maskedFilterKeys: readonly ReportFilterKey[] = [
+  "businessId",
+  "adAccountId",
+  "whatsappInstanceId",
+];
+
+const defaultPageSize = "10";
+
 const nameScopeOptions = [
-  ["campaign", "Campanha contem"],
-  ["adset", "Conjunto contem"],
-  ["ad", "Anuncio contem"],
+  ["campaign", "Campanha contém"],
+  ["adset", "Conjunto contém"],
+  ["ad", "Anúncio contém"],
 ] as const;
 
 const statusOptions = [
@@ -44,14 +65,14 @@ const statusOptions = [
 ] as const;
 
 const deliveryOptions = [
-  ["all", "Com ou sem veiculacao"],
-  ["had_delivery", "Teve veiculacao no periodo"],
+  ["all", "Com ou sem veiculação"],
+  ["had_delivery", "Teve veiculação no período"],
 ] as const;
 
 const classificationOptions = [
   ["whatsapp", "Campanhas WhatsApp"],
   ["needs_review", "Precisa revisar"],
-  ["excluded", "Excluidas"],
+  ["excluded", "Excluídas"],
   ["all", "Todas as campanhas"],
 ] as const;
 
@@ -70,11 +91,14 @@ function accountsForBusiness(
     : reportingAccounts;
 }
 
-function validAdAccountId(accounts: ReportingAccount[], adAccountId?: string) {
-  return adAccountId &&
-    accounts.some((account) => account.adAccountId === adAccountId)
-    ? adAccountId
-    : "";
+/** Selected accounts still offered by the current BM (joined by ","). */
+function validAdAccountIds(
+  accounts: ReportingAccount[],
+  adAccountId?: string,
+): string[] {
+  return splitAdAccountIds(adAccountId).filter((id) =>
+    accounts.some((account) => account.adAccountId === id),
+  );
 }
 
 function businessesFromReportingAccounts(
@@ -92,28 +116,21 @@ function businessesFromReportingAccounts(
 }
 
 export function MetaReportFilters({
-  adAccountId,
-  adId,
-  adSetId,
+  accountCurrencies,
   assets,
-  businessId,
-  campaignId,
-  compareSince,
-  compareUntil,
-  delivery = "all",
-  insightObjective,
-  metrics = "overview",
-  nameContains,
-  nameScope = "campaign",
-  pageSize = 10,
-  since,
-  selectedIds,
-  sort,
-  status = "all",
-  until,
-  view = "campaigns",
-  whatsappClassification = "whatsapp",
+  whatsappInstances,
 }: MetaReportFiltersProps) {
+  const {
+    applied,
+    edit,
+    fields,
+    flush,
+    isPending,
+    statusMessage,
+    submit,
+    update,
+  } = useReportFilters();
+  const compareErrorId = useId();
   const reportingAccounts = useMemo(
     () => (assets?.reportingAccounts ?? []).filter((account) => account.active),
     [assets?.reportingAccounts],
@@ -123,127 +140,83 @@ export function MetaReportFilters({
     () => businessesFromReportingAccounts(reportingAccounts),
     [reportingAccounts],
   );
-  const [selectedBusinessId, setSelectedBusinessId] = useState(
-    businessId ?? "",
-  );
   const accounts = useMemo(
-    () => accountsForBusiness(reportingAccounts, selectedBusinessId),
-    [reportingAccounts, selectedBusinessId],
+    () => accountsForBusiness(reportingAccounts, fields.businessId),
+    [reportingAccounts, fields.businessId],
   );
-  const [selectedAdAccountId, setSelectedAdAccountId] = useState(() =>
-    validAdAccountId(
-      accountsForBusiness(reportingAccounts, businessId ?? ""),
-      adAccountId,
+  const selectedAdAccountIds = validAdAccountIds(accounts, fields.adAccountId);
+  const selectedInstanceWasRemoved = Boolean(
+    fields.whatsappInstanceId &&
+    !whatsappInstances.some(
+      (instance) => instance.id === fields.whatsappInstanceId,
     ),
   );
+  const compareOrderInvalid =
+    comparisonRangeStatus(fields.compareSince, fields.compareUntil) === "order";
 
-  useEffect(() => {
-    const nextBusinessId = businessId ?? "";
-    const nextAccounts = accountsForBusiness(reportingAccounts, nextBusinessId);
+  // Limpar keeps the period, the view and the hierarchy drill-down.
+  const clearHref = reportFiltersHref({
+    ...applied,
+    compareSince: "",
+    compareUntil: "",
+    businessId: "",
+    adAccountId: "",
+    nameContains: "",
+    nameScope: "",
+    status: "",
+    delivery: "",
+    selectedIds: "",
+    whatsappClassification: "",
+  });
 
-    setSelectedBusinessId(nextBusinessId);
-    setSelectedAdAccountId(validAdAccountId(nextAccounts, adAccountId));
-  }, [adAccountId, businessId, reportingAccounts]);
-
-  function handleBusinessChange(nextBusinessId: string) {
-    setSelectedBusinessId(nextBusinessId);
-    setSelectedAdAccountId("");
-  }
-
-  const clearParams = new URLSearchParams();
-
-  if (since) {
-    clearParams.set("since", since);
-  }
-
-  if (until) {
-    clearParams.set("until", until);
-  }
-
-  clearParams.set("view", view);
-  clearParams.set("pageSize", String(pageSize));
-
-  if (metrics !== "overview") {
-    clearParams.set("metrics", metrics);
-  }
-
-  if (campaignId) {
-    clearParams.set("campaignId", campaignId);
-  }
-
-  if (adSetId) {
-    clearParams.set("adSetId", adSetId);
-  }
-
-  if (adId) {
-    clearParams.set("adId", adId);
-  }
-
-  // Ordering is a table preference, not a filter, so clearing keeps it.
-  if (sort) {
-    clearParams.set("sort", sort.key);
-    clearParams.set("dir", sort.direction);
-  }
-
-  // The Insights tab and its objective are views, not filters, so clearing
-  // keeps them too.
-  if (insightObjective) {
-    clearParams.set("mode", "insights");
-    clearParams.set("objective", insightObjective);
-  }
-
+  const nameScope = applied.nameScope || "campaign";
+  const status = applied.status || "all";
+  const delivery = applied.delivery || "all";
+  const whatsappClassification = applied.whatsappClassification || "whatsapp";
+  const pageSize = applied.pageSize || defaultPageSize;
   const advancedFilterCount = [
     nameScope !== "campaign",
     status !== "all",
     delivery !== "all",
     whatsappClassification !== "whatsapp",
-    Boolean(compareSince && compareUntil),
-    pageSize !== 10,
+    Boolean(applied.whatsappInstanceId),
+    Boolean(applied.compareSince && applied.compareUntil),
+    pageSize !== defaultPageSize,
   ].filter(Boolean).length;
   const hasFilters = Boolean(
-    selectedBusinessId ||
-    selectedAdAccountId ||
-    nameContains ||
+    applied.businessId ||
+    applied.adAccountId ||
+    applied.nameContains ||
     status !== "all" ||
     delivery !== "all" ||
     whatsappClassification !== "whatsapp" ||
-    compareSince ||
-    compareUntil ||
-    pageSize !== 10,
+    applied.whatsappInstanceId ||
+    applied.compareSince ||
+    applied.compareUntil ||
+    pageSize !== defaultPageSize,
   );
+  // Starts folded (the count badge on the summary shows active advanced
+  // filters), so the data stays right under the filter strip. Uncontrolled
+  // after mount: applying a filter must not fold the panel the user is
+  // working in.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   return (
     <form
       className="report-filter-form"
-      aria-label="Filtros Meta de relatorios"
+      aria-label="Filtros Meta de relatórios"
       action="/reports"
+      onSubmit={submit}
     >
-      <input type="hidden" name="since" value={since ?? ""} />
-      <input type="hidden" name="until" value={until ?? ""} />
-      <input type="hidden" name="view" value={view} />
-      <input type="hidden" name="metrics" value={metrics} />
-      <input type="hidden" name="campaignId" value={campaignId ?? ""} />
-      <input type="hidden" name="adSetId" value={adSetId ?? ""} />
-      <input type="hidden" name="adId" value={adId ?? ""} />
-      <input type="hidden" name="selectedIds" value={selectedIds ?? ""} />
-      {sort ? (
-        <>
-          <input type="hidden" name="sort" value={sort.key} />
-          <input type="hidden" name="dir" value={sort.direction} />
-        </>
-      ) : null}
-      {insightObjective ? (
-        <>
-          <input type="hidden" name="mode" value="insights" />
-          <input type="hidden" name="objective" value={insightObjective} />
-        </>
-      ) : null}
-      {presentationMode ? (
-        <>
-          <input type="hidden" name="businessId" value={selectedBusinessId} />
-          <input type="hidden" name="adAccountId" value={selectedAdAccountId} />
-        </>
-      ) : null}
+      <ReportHiddenFields
+        rendered={
+          presentationMode
+            ? renderedFilterKeys.filter(
+                (key) => !maskedFilterKeys.includes(key),
+              )
+            : renderedFilterKeys
+        }
+      />
       <div className="report-filter-primary">
         {presentationMode ? (
           <span className="filter-control presentation-filter-placeholder">
@@ -253,9 +226,12 @@ export function MetaReportFilters({
           <select
             className="filter-control"
             name="businessId"
-            value={selectedBusinessId}
+            value={fields.businessId}
             onChange={(event) =>
-              handleBusinessChange(event.currentTarget.value)
+              update({
+                businessId: event.currentTarget.value,
+                adAccountId: "",
+              })
             }
             aria-label="Filtrar por Business Manager"
           >
@@ -267,24 +243,36 @@ export function MetaReportFilters({
             ))}
           </select>
         )}
+        <AdAccountFilter
+          className="report-ad-account-filter"
+          label="Contas de anúncio"
+          accounts={accounts}
+          currencies={accountCurrencies}
+          value={selectedAdAccountIds}
+          presentationMode={presentationMode}
+          onCommit={(next) => update({ adAccountId: joinAdAccountIds(next) })}
+        />
         {presentationMode ? (
           <span className="filter-control presentation-filter-placeholder">
-            Conta oculta
+            Número oculto
           </span>
         ) : (
           <select
             className="filter-control"
-            name="adAccountId"
-            value={selectedAdAccountId}
+            name="whatsappInstanceId"
+            value={fields.whatsappInstanceId}
             onChange={(event) =>
-              setSelectedAdAccountId(event.currentTarget.value)
+              update({ whatsappInstanceId: event.currentTarget.value })
             }
-            aria-label="Filtrar por conta de anuncio"
+            aria-label="Número WhatsApp"
           >
-            <option value="">Todas as contas</option>
-            {accounts.map((account) => (
-              <option key={account.id} value={account.adAccountId}>
-                {account.adAccountName}
+            <option value="">Todos os números</option>
+            {selectedInstanceWasRemoved ? (
+              <option value={fields.whatsappInstanceId}>Número removido</option>
+            ) : null}
+            {whatsappInstances.map((instance) => (
+              <option key={instance.id} value={instance.id}>
+                {instanceLabel(instance)}
               </option>
             ))}
           </select>
@@ -292,136 +280,189 @@ export function MetaReportFilters({
         <input
           className="filter-control"
           name="nameContains"
-          defaultValue={nameContains ?? ""}
+          value={fields.nameContains}
+          onChange={(event) =>
+            edit({ nameContains: event.currentTarget.value })
+          }
+          onBlur={flush}
           placeholder="Buscar por nome"
           aria-label="Texto contido no nome"
           data-presentation-sensitive-field="true"
         />
-        <button className="button" type="submit">
-          <Filter aria-hidden="true" size={15} />
-          Aplicar filtros
-        </button>
+        <div
+          className="overview-filter-status report-filter-status"
+          data-pending={isPending ? "true" : undefined}
+        >
+          {isPending ? (
+            <span className="overview-filter-status-label" aria-hidden="true">
+              <span className="overview-filter-spinner" />
+              Atualizando...
+            </span>
+          ) : null}
+          <span className="sr-only" role="status" aria-live="polite">
+            {isPending ? "Atualizando..." : statusMessage}
+          </span>
+        </div>
 
         <details
           className="report-advanced-filters"
-          open={advancedFilterCount > 0}
+          open={advancedOpen}
+          onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
         >
-          <summary aria-label="Filtros avancados">
+          <summary aria-label="Filtros avançados">
             <span>
               <SlidersHorizontal aria-hidden="true" size={15} />
-              Avancados
+              Avançados
             </span>
             {advancedFilterCount > 0 ? (
               <span className="tag">{advancedFilterCount}</span>
             ) : null}
           </summary>
-          <div className="report-filter-advanced-grid">
-            <label className="filter-field">
-              <span>Buscar em</span>
-              <select
-                className="filter-control"
-                name="nameScope"
-                defaultValue={nameScope}
-                aria-label="Tipo de filtro por nome"
-              >
-                {nameScopeOptions.map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="filter-field">
-              <span>Status</span>
-              <select
-                className="filter-control"
-                name="status"
-                defaultValue={status}
-                aria-label="Filtrar por status"
-              >
-                {statusOptions.map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="filter-field">
-              <span>Veiculacao</span>
-              <select
-                className="filter-control"
-                name="delivery"
-                defaultValue={delivery}
-                aria-label="Filtrar por veiculacao no periodo"
-              >
-                {deliveryOptions.map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="filter-field">
-              <span>Canal</span>
-              <select
-                className="filter-control"
-                name="whatsappClassification"
-                defaultValue={whatsappClassification}
-                aria-label="Filtrar por classificacao WhatsApp"
-              >
-                {classificationOptions.map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="filter-field">
-              <span>Comparar desde</span>
-              <input
-                className="filter-control"
-                type="date"
-                name="compareSince"
-                defaultValue={compareSince ?? ""}
-              />
-            </label>
-            <label className="filter-field">
-              <span>Comparar ate</span>
-              <input
-                className="filter-control"
-                type="date"
-                name="compareUntil"
-                defaultValue={compareUntil ?? ""}
-              />
-            </label>
-            <label className="filter-field">
-              <span>Itens por pagina</span>
-              <select
-                className="filter-control"
-                name="pageSize"
-                defaultValue={String(pageSize)}
-              >
-                <option value="10">10 itens</option>
-                <option value="25">25 itens</option>
-                <option value="50">50 itens</option>
-                <option value="100">100 itens</option>
-              </select>
-            </label>
-          </div>
-          <div className="report-filter-footer">
-            <span>
-              {hasFilters
-                ? "O relatorio esta usando filtros personalizados."
-                : "Sem filtros adicionais aplicados."}
-            </span>
-            {hasFilters ? (
-              <Link className="button ghost" href={`/reports?${clearParams}`}>
-                Limpar filtros
-              </Link>
-            ) : null}
+          <div className="report-advanced-panel">
+            <div className="report-filter-advanced-grid">
+              <label className="filter-field">
+                <span>Buscar em</span>
+                <select
+                  className="filter-control"
+                  name="nameScope"
+                  value={fields.nameScope || "campaign"}
+                  onChange={(event) =>
+                    update({ nameScope: event.currentTarget.value })
+                  }
+                  aria-label="Tipo de filtro por nome"
+                >
+                  {nameScopeOptions.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="filter-field">
+                <span>Status</span>
+                <select
+                  className="filter-control"
+                  name="status"
+                  value={fields.status || "all"}
+                  onChange={(event) =>
+                    update({ status: event.currentTarget.value })
+                  }
+                  aria-label="Filtrar por status"
+                >
+                  {statusOptions.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="filter-field">
+                <span>Veiculação</span>
+                <select
+                  className="filter-control"
+                  name="delivery"
+                  value={fields.delivery || "all"}
+                  onChange={(event) =>
+                    update({ delivery: event.currentTarget.value })
+                  }
+                  aria-label="Filtrar por veiculação no período"
+                >
+                  {deliveryOptions.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="filter-field">
+                <span>Canal</span>
+                <select
+                  className="filter-control"
+                  name="whatsappClassification"
+                  value={fields.whatsappClassification || "whatsapp"}
+                  onChange={(event) =>
+                    update({ whatsappClassification: event.currentTarget.value })
+                  }
+                  aria-label="Filtrar por classificação WhatsApp"
+                >
+                  {classificationOptions.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="filter-field">
+                <span>Comparar desde</span>
+                <input
+                  className="filter-control"
+                  type="date"
+                  name="compareSince"
+                  value={fields.compareSince}
+                  onChange={(event) =>
+                    edit({ compareSince: event.currentTarget.value })
+                  }
+                  onBlur={flush}
+                />
+              </label>
+              <label className="filter-field overview-date-end">
+                <span>Comparar até</span>
+                <input
+                  className="filter-control"
+                  type="date"
+                  name="compareUntil"
+                  value={fields.compareUntil}
+                  aria-invalid={compareOrderInvalid ? "true" : undefined}
+                  aria-describedby={
+                    compareOrderInvalid ? compareErrorId : undefined
+                  }
+                  onChange={(event) =>
+                    edit({ compareUntil: event.currentTarget.value })
+                  }
+                  onBlur={flush}
+                />
+                {compareOrderInvalid ? (
+                  <span className="overview-filter-error" id={compareErrorId}>
+                    Fim antes do início
+                  </span>
+                ) : null}
+              </label>
+              <label className="filter-field">
+                <span>Itens por página</span>
+                <select
+                  className="filter-control"
+                  name="pageSize"
+                  value={fields.pageSize || defaultPageSize}
+                  onChange={(event) =>
+                    update({ pageSize: event.currentTarget.value })
+                  }
+                >
+                  <option value="10">10 itens</option>
+                  <option value="25">25 itens</option>
+                  <option value="50">50 itens</option>
+                  <option value="100">100 itens</option>
+                </select>
+              </label>
+            </div>
+            <div className="report-filter-footer">
+              <span>
+                {hasFilters
+                  ? "O relatório está usando filtros personalizados."
+                  : "Sem filtros adicionais aplicados."}
+              </span>
+              {hasFilters ? (
+                <Link className="button ghost" href={clearHref}>
+                  Limpar filtros
+                </Link>
+              ) : null}
+            </div>
           </div>
         </details>
       </div>
+      {/* Implicit Enter-submit and the no-JS GET still need a submitter. */}
+      <button className="sr-only" type="submit" tabIndex={-1}>
+        Atualizar filtros
+      </button>
     </form>
   );
 }

@@ -159,7 +159,7 @@ function buildFixture(specs: EntitySpec[]) {
       campaignId: `${prefix}${campaignId}`,
       adSetId: `${prefix}${adSetId}`,
       adId: `${prefix}${adId}`,
-      name: `Anuncio ${name}`,
+      name: `Anúncio ${name}`,
       thumbnailUrl: null,
       previewUrl: null,
     });
@@ -710,8 +710,10 @@ describe("MetaReportingService sort with a large deterministic fixture", () => {
     expect(sorted.calls).toEqual(unsorted.calls);
     // Two of these resolve the first-contact attribution of the leads
     // (paid LeadSubmitted in scope + the leads' first paid conversations);
-    // the count stays constant whatever the number of rows.
-    expect(sorted.calls).toHaveLength(8);
+    // the count stays constant whatever the number of rows. Fase 6.3a: +1 for
+    // the Meta coverage notice (active accounts; its groupBy is not in this
+    // fake and the coverage fails safe).
+    expect(sorted.calls).toHaveLength(9);
   });
 });
 
@@ -738,11 +740,13 @@ function callEndpoint(
   endpoint: "campaigns" | "adsets" | "ads",
   query: { sort?: unknown; dir?: unknown; page?: string; pageSize?: string },
 ) {
+  // Filter params between "until" and the pagination. Fase 6.3b added
+  // whatsappInstanceId to every level and campaignIds to the campaigns one.
   const args = [
     "refresh-token",
     "2026-09-01",
     "2026-09-07",
-    ...Array(11).fill(undefined),
+    ...Array(endpoint === "campaigns" ? 13 : 12).fill(undefined),
   ];
 
   if (endpoint === "campaigns") {
@@ -951,6 +955,6 @@ describe("Reports HTTP sort contract", () => {
       .expect(400);
 
     expect(response.body.statusCode).toBe(400);
-    expect(response.body.message).toMatch(/ordenacao/i);
+    expect(response.body.message).toMatch(/ordenação/i);
   });
 });

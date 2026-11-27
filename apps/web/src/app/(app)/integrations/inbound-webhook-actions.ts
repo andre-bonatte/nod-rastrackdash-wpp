@@ -8,6 +8,7 @@ import {
   inboundWebhookConnectionCreateResultSchema,
   inboundWebhookConnectionRotateSecretResultSchema,
   inboundWebhookConnectionStatusUpdateInputSchema,
+  ghlTokenUpdateInputSchema,
   type InboundWebhookChannelRoutesUpdateInputDto,
   type InboundWebhookProviderDto,
 } from "@wpptrack/shared";
@@ -31,33 +32,42 @@ export type InboundWebhookActionResult = {
 const integrationsPath = "/integrations";
 const invalidFormMessage = "Revise os dados informados e tente novamente.";
 const connectionStatusOperationalErrors = new Set([
-  "Configure META_APP_SECRET do seu proprio app Meta no ambiente da API antes de enviar. Nao use o segredo PalmUP nem cole segredos no chat.",
-  "Certifique o parser antes de ativar o envio automatico. Esta versao da integracao nao e nativa validada ou foi retirada.",
-  "Ative ao menos um canal validado antes da producao",
-  "Certifique o parser antes de ativar o envio automatico",
-  "Controle de vagas dos canais externos indisponivel",
+  "Preencha o App Secret do seu próprio app Meta nesta conexão (Integrações → cartão da conexão → “App do Meta desta conexão”) ou, se a instalação usa um único app Meta, o META_APP_SECRET na configuração da API, antes de enviar. Não use o segredo PalmUP nem cole segredos no chat.",
+  "Certifique o parser antes de ativar o envio automático. Esta versão da integração não é nativa validada ou foi retirada.",
+  "Ative ao menos um canal validado antes da produção",
+  "Certifique o parser antes de ativar o envio automático",
+  "Controle de vagas dos canais externos indisponível",
   "Envio automatico de webhooks ainda nao esta habilitado",
-  "Finalize o replay em andamento antes de ativar a producao",
-  "Todas as vagas do pacote estao ocupadas",
+  "Finalize o replay em andamento antes de ativar a produção",
+  "Todas as vagas do pacote estão ocupadas",
   "Todo canal ativo precisa de uma rota Meta valida",
   "Workspace sem contrato com acesso ativo",
 ]);
 const connectionCreateOperationalErrors = new Set([
   "Conexões Unnichat exigem o número de WhatsApp do cliente",
+  "Conexões ROI Chat exigem o número de WhatsApp do cliente",
+  "Conexões GoHighLevel exigem o ID da localização e o WhatsApp do cliente",
 ]);
 const providerObservationUnavailableApiMessage =
-  "Versao de observacao do provedor indisponivel";
+  "Versão do leitor do provedor indisponível";
 
 function providerObservationUnavailableMessage(provider: string): string {
-  const name = provider === "unnichat" ? "O Unnichat" : "Este provedor";
+  const name =
+    provider === "unnichat"
+      ? "O Unnichat"
+      : provider === "roichat"
+        ? "O ROI Chat"
+        : provider === "gohighlevel"
+          ? "O GoHighLevel"
+          : "Este provedor";
 
   return `${name} ainda não está liberado nesta instalação: rode as migrations da API e tente de novo.`;
 }
 const channelStatusOperationalErrors = new Set([
   "Configure a Meta deste número (página e pixel do workspace ou rotas próprias) antes de ativar o canal",
   "Configure uma rota Meta valida antes de ativar o canal",
-  "Controle de vagas dos canais externos indisponivel",
-  "Todas as vagas do pacote estao ocupadas",
+  "Controle de vagas dos canais externos indisponível",
+  "Todas as vagas do pacote estão ocupadas",
   "Workspace sem contrato com acesso ativo",
 ]);
 
@@ -82,23 +92,39 @@ export async function createInboundWebhookConnectionAction(
   formData: FormData,
 ): Promise<InboundWebhookActionResult> {
   const provider = formText(formData, "provider");
-  // Unnichat: o webhook de entrada não traz o canal, então a conexão nasce
-  // com o número de WhatsApp do cliente (nunca o telefone do lead).
+  // Unnichat e ROI Chat: o webhook de entrada não traz o canal, então a
+  // conexão nasce com o número de WhatsApp do cliente (nunca o telefone do
+  // lead).
+  // GoHighLevel: uma conexão por localização (location.id) com o WhatsApp
+  // do cliente atendido nela (porte do SaaS #131/#132).
+  const gohighlevel = provider === "gohighlevel";
+  const bindsPhone =
+    provider === "unnichat" || provider === "roichat" || gohighlevel;
   const input = inboundWebhookConnectionCreateInputSchema.safeParse(
-    provider === "unnichat"
+    bindsPhone
       ? {
           provider,
           displayName: formText(formData, "displayName"),
           connectedPhone: formText(formData, "connectedPhone"),
+          ...(gohighlevel
+            ? {
+                providerChannelId:
+                  formText(formData, "providerChannelId") ?? undefined,
+              }
+            : {}),
         }
       : { provider, displayName: formText(formData, "displayName") },
   );
 
   if (!input.success) {
     return failure(
-      provider === "unnichat" && formText(formData, "displayName")
-        ? "Informe o número de WhatsApp do cliente atendido pelo Unnichat, com DDI e DDD."
-        : invalidFormMessage,
+      gohighlevel && formText(formData, "displayName")
+        ? (input.error.issues.find((issue) => issue.code === "custom")
+            ?.message ??
+            "Informe o ID da localização e o WhatsApp do cliente, com DDI e DDD.")
+        : bindsPhone && formText(formData, "displayName")
+          ? `Informe o número de WhatsApp do cliente atendido pelo ${provider === "roichat" ? "ROI Chat" : "Unnichat"}, com DDI e DDD.`
+          : invalidFormMessage,
     );
   }
 
@@ -121,7 +147,7 @@ export async function createInboundWebhookConnectionAction(
     return {
       ok: true,
       message:
-        "Conexao de webhook criada. Copie a URL agora; ela nao sera exibida novamente.",
+        "Conexão de webhook criada. Copie a URL agora; ela não será exibida novamente.",
       oneTimeSecret: oneTimeSecretForProvider({
         connectionId: result.data.connection.id,
         provider: result.data.connection.provider,
@@ -168,14 +194,14 @@ export async function rotateInboundWebhookSecretAction(
       inboundWebhookConnectionRotateSecretResultSchema.safeParse(response);
 
     if (!result.success || result.data.connectionId !== connectionId) {
-      return failure("Nao foi possivel rotacionar o segredo desta conexao.");
+      return failure("Não foi possível rotacionar o segredo desta conexão.");
     }
 
     revalidatePath(integrationsPath);
     return {
       ok: true,
       message:
-        "Segredo rotacionado. Copie a nova URL agora; ela nao sera exibida novamente.",
+        "Segredo rotacionado. Copie a nova URL agora; ela não será exibida novamente.",
       oneTimeSecret: oneTimeSecretForProvider({
         connectionId: result.data.connectionId,
         provider: result.data.provider,
@@ -184,7 +210,45 @@ export async function rotateInboundWebhookSecretAction(
       }),
     };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel rotacionar o segredo desta conexao.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível rotacionar o segredo desta conexão.");
+  }
+}
+
+/**
+ * GoHighLevel (porte do SaaS #277): salva (ou remove, com remove=1) o Private
+ * Integration Token opcional da localização da conexão. Só escrita: a API só
+ * responde se está configurado; o token nunca volta nem vai para log.
+ */
+export async function updateInboundWebhookGoHighLevelTokenAction(
+  formData: FormData,
+): Promise<InboundWebhookActionResult> {
+  const connectionId = formId(formData, "connectionId");
+  const remove = formData.get("remove") === "1";
+  const input = ghlTokenUpdateInputSchema.safeParse({
+    token: remove ? null : formText(formData, "token"),
+  });
+  if (!connectionId || !input.success) {
+    return failure(
+      "Cole o token completo gerado em Configurações → Private Integrations do GoHighLevel.",
+    );
+  }
+  try {
+    await serverApiFetch<unknown>(
+      `/integrations/inbound-webhooks/${encodeURIComponent(connectionId)}/gohighlevel-token`,
+      { method: "PUT", body: JSON.stringify(input.data) },
+    );
+    revalidatePath(integrationsPath);
+    return {
+      ok: true,
+      message: remove
+        ? "Token removido. O filtro de etapa continua valendo pelo nome salvo; sem token, a lista de etapas não é atualizada."
+        : "Token salvo. Agora dá para escolher pipeline e etapa nas regras.",
+    };
+  } catch (error) {
+    return failure(
+      licenseLockedMessageFor(error) ??
+        "Não foi possível salvar o token do GoHighLevel.",
+    );
   }
 }
 
@@ -214,15 +278,15 @@ export async function setInboundWebhookConnectionStatusAction(
       ok: true,
       message:
         input.data.status === "paused"
-          ? "Conexao pausada. Novas entregas nao serao processadas."
+          ? "Conexão pausada. Novas entregas não serão processadas."
           : input.data.status === "production"
-            ? "Envio automatico ativado nos canais habilitados."
-            : "Conexao mantida em modo de observacao.",
+            ? "Envio automático ativado nos canais habilitados."
+            : "Envio da conexão desligado.",
     };
   } catch (error) {
     return failure(
       knownOperationalError(error, connectionStatusOperationalErrors) ??
-        "Nao foi possivel alterar o status desta conexao.",
+        "Não foi possível alterar o status desta conexão.",
     );
   }
 }
@@ -244,10 +308,10 @@ export async function removeInboundWebhookConnectionAction(
     revalidatePath(integrationsPath);
     return {
       ok: true,
-      message: "Conexao removida. O historico de observacao foi preservado.",
+      message: "Conexão removida. O histórico foi preservado.",
     };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel remover esta conexao.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível remover esta conexão.");
   }
 }
 
@@ -277,10 +341,10 @@ export async function createInboundWebhookChannelAction(
     return {
       ok: true,
       message:
-        "Canal cadastrado. Ja e possivel criar regras de conversao para ele antes de qualquer mensagem chegar.",
+        "Canal cadastrado. Já é possível criar regras de conversão para ele antes de qualquer mensagem chegar.",
     };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel cadastrar o canal.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível cadastrar o canal.");
   }
 }
 
@@ -311,12 +375,12 @@ export async function setInboundWebhookChannelStatusAction(
       message:
         input.data.status === "paused"
           ? "Canal pausado. Os demais canais continuam inalterados."
-          : "Canal habilitado para envio quando a conexao estiver em producao.",
+          : "Canal com o envio ativo. Ele envia enquanto a conexão estiver enviando.",
     };
   } catch (error) {
     return failure(
       knownOperationalError(error, channelStatusOperationalErrors) ??
-        "Nao foi possivel alterar o status deste canal.",
+        "Não foi possível alterar o status deste canal.",
     );
   }
 }
@@ -343,11 +407,11 @@ export async function saveInboundWebhookChannelRoutesAction(
     revalidatePath(integrationsPath);
     return {
       ok: true,
-      message: "Rotas do canal salvas e validadas.",
+      message: "Rotas do canal salvas é validadas.",
     };
   } catch (error) {
     return failure(
-      knownRouteError(error) ?? "Nao foi possivel salvar as rotas deste canal.",
+      knownRouteError(error) ?? "Não foi possível salvar as rotas deste canal.",
     );
   }
 }
@@ -373,7 +437,7 @@ export async function removeInboundWebhookChannelRouteAction(
       message: "Rota removida do canal.",
     };
   } catch (error) {
-    return failure(licenseLockedMessageFor(error) ?? "Nao foi possivel remover esta rota.");
+    return failure(licenseLockedMessageFor(error) ?? "Não foi possível remover esta rota.");
   }
 }
 

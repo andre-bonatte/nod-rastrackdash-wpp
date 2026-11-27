@@ -1,9 +1,13 @@
-import { inboundParserProductionEligible } from "./inbound-webhook-parser-eligibility";
+import {
+  inboundParserProductionEligible,
+  metaCloudSigningConfigured,
+} from "./inbound-webhook-parser-eligibility";
 import { Inject, Injectable } from "@nestjs/common";
 import { PrismaService } from "../common/prisma/prisma.service";
 import { RUNTIME_ENV, type RuntimeEnv } from "../common/runtime/runtime.module";
 import { parseInboundWebhooksConfig } from "../config/deployment-config";
 import { InboundWebhookProductionQueueService } from "./inbound-webhook-production-queue.service";
+import { ctwaDestinationProviderValues } from "./authorized-ctwa-destination";
 
 export const INBOUND_WEBHOOK_PRODUCTION_RECOVERY_TTL_MS = 5 * 60 * 1_000;
 export const INBOUND_WEBHOOK_PRODUCTION_RECOVERY_BATCH_SIZE = 100;
@@ -65,7 +69,8 @@ export class InboundWebhookProductionIntakeService {
         OR: [
           { adId: { not: null } },
           {
-            provider: "unnichat",
+            // Unnichat and GoHighLevel no-ad CTWA entries (page/pixel).
+            provider: { in: ctwaDestinationProviderValues() },
             adId: null,
             classificationReason: "authorized_ctwa_destination",
           },
@@ -87,6 +92,7 @@ export class InboundWebhookProductionIntakeService {
             status: true,
             removedAt: true,
             productionActivatedAt: true,
+            metaAppSecretEncrypted: true,
             parserRelease: {
               select: {
                 status: true, provider: true, version: true,
@@ -285,6 +291,7 @@ export class InboundWebhookProductionIntakeService {
       status: string;
       removedAt: Date | null;
       productionActivatedAt: Date | null;
+      metaAppSecretEncrypted: string | null;
       parserRelease: { status: string; provider: string; version: string };
     };
     channel: {
@@ -300,7 +307,7 @@ export class InboundWebhookProductionIntakeService {
       event.connection.removedAt === null &&
       event.connection.parserRelease.provider === event.connection.provider &&
       inboundParserProductionEligible(event.connection.parserRelease) &&
-      (event.connection.provider !== "meta_cloud" || Boolean(this.env.META_APP_SECRET?.trim())) &&
+      metaCloudSigningConfigured(event.connection, this.env) &&
       event.channel.status === "active" &&
       connectionActivatedAt &&
       channelActivatedAt &&

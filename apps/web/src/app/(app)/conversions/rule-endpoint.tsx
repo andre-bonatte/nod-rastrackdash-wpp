@@ -1,6 +1,8 @@
 "use client";
 
 import type {
+  IntegrationEndpointDto,
+  IntegrationEndpointProviderDto,
   ProviderConversionRuleCapabilitiesDto,
   ProviderConversionRuleDto,
   ProviderConversionRuleOriginDto,
@@ -10,9 +12,31 @@ import { useState } from "react";
 import type { ProviderConversionRuleActionResult } from "./actions";
 import { originBetaEvents } from "./conversion-origins";
 import { PaytSetupPanel } from "./payt-setup";
+import { XmaxPayloadExample } from "./xmax-payload-example";
 import { UmblerAutomationPayloadPanel } from "./umbler-automation-payload";
-import { UnnichatAutomationSetupPanel } from "../integrations/unnichat-setup";
-import { ruleEventLabel } from "./event-copy";
+import {
+  UnnichatAutomationSetupPanel,
+  UnnichatWebhookBody,
+} from "../integrations/unnichat-setup";
+import {
+  disableLegacyUrlConfirmText,
+  goHighLevelSetupSteps,
+  isSalesPlatform,
+  singleUrlLicenseLockedNote,
+  singleUrlSetupSteps,
+} from "../integrations/single-url/single-url-copy";
+import {
+  EnsureUrlButton,
+  IntegrationUrlBox,
+  type SingleUrlActions,
+} from "../integrations/single-url/single-url-panels";
+import { ruleEventLabelForOrigin, ruleEventLabel } from "./event-copy";
+import {
+  WEBHOOK_N8N_FLOW_PATH,
+  webhookBodyExample,
+  webhookSetupSteps,
+  xmaxSetupSteps,
+} from "./webhook-view";
 
 type RuleAction = (formData: FormData) => Promise<ProviderConversionRuleActionResult>;
 
@@ -20,11 +44,21 @@ const platformNames: Partial<Record<ProviderConversionRuleOriginDto, string>> = 
   automation_umbler: "Umbler Talk",
   automation_unnichat: "Unnichat",
   automation_payt: "Payt",
+  automation_braip: "Braip",
+  automation_roichat: "ROI Chat",
+  automation_yampi: "Yampi",
+  automation_webhook: "n8n",
+  automation_gohighlevel: "GoHighLevel",
+  automation_xmax: "XMAX",
 };
 
 // Artigo por plataforma: "na Umbler Talk", "na Payt", mas "no Unnichat".
 const platformLocatives: Partial<Record<ProviderConversionRuleOriginDto, string>> = {
   automation_unnichat: "no Unnichat",
+  automation_roichat: "no ROI Chat",
+  automation_webhook: "no n8n",
+  automation_gohighlevel: "no GoHighLevel",
+  automation_xmax: "na XMAX",
 };
 
 function inPlatform(origin: ProviderConversionRuleOriginDto): string {
@@ -90,6 +124,19 @@ function SetupSteps({
       />
     );
   }
+  if (origin === "automation_braip" || origin === "automation_yampi") {
+    // Fase 6.5/6.7: só pela URL única da Braip ou da Yampi (uma para a conta
+    // toda).
+    return (
+      <ol className="integration-steps">
+        {singleUrlSetupSteps(
+          origin === "automation_yampi" ? "yampi" : "braip",
+        ).map((step) => (
+          <li key={step}>{step}</li>
+        ))}
+      </ol>
+    );
+  }
   if (origin === "automation_umbler") {
     return (
       <>
@@ -109,7 +156,244 @@ function SetupSteps({
       />
     );
   }
+  if (origin === "automation_gohighlevel") {
+    return (
+      <ol className="integration-steps">
+        {goHighLevelSetupSteps(rule.conversionRule.eventName).map((step) => (
+          <li key={step}>{step}</li>
+        ))}
+      </ol>
+    );
+  }
+  if (origin === "automation_xmax") {
+    // XMAX CRM: a automação da etapa chama a URL da regra (corpo fictício).
+    return (
+      <>
+        <ol className="integration-steps">
+          {xmaxSetupSteps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ol>
+        <XmaxPayloadExample />
+      </>
+    );
+  }
+  if (origin === "automation_webhook") {
+    // Porte do SaaS 098d0950: passo a passo, corpo de exemplo (fictício) e o
+    // fluxo pronto do n8n (o guia completo fica em docs/setup/n8n).
+    return (
+      <>
+        <ol className="integration-steps">
+          {webhookSetupSteps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ol>
+        <pre className="payload-block">
+          {webhookBodyExample(rule.conversionRule.eventName)}
+        </pre>
+        <p className="action-note">
+          <a href={WEBHOOK_N8N_FLOW_PATH} download="webhook-conversao.json">
+            Baixar fluxo pronto do n8n
+          </a>
+        </p>
+      </>
+    );
+  }
   return null;
+}
+
+const singleUrlProviders: Partial<
+  Record<ProviderConversionRuleOriginDto, IntegrationEndpointProviderDto>
+> = {
+  automation_payt: "payt",
+  automation_braip: "braip",
+  automation_yampi: "yampi",
+  automation_unnichat: "unnichat",
+  automation_umbler: "umbler",
+  automation_gohighlevel: "gohighlevel",
+};
+
+/**
+ * Fase 5.3: a URL nova da regra (URL única da Payt ou URL do evento no
+ * Unnichat e na Umbler, válida para todos os números).
+ */
+function SingleUrlSection({
+  rule,
+  origin,
+  canManage,
+  licenseLocked,
+  integrationEndpoint,
+  actions,
+  onReadyChange,
+}: {
+  rule: ProviderConversionRuleDto;
+  origin: ProviderConversionRuleOriginDto;
+  canManage: boolean;
+  licenseLocked: boolean;
+  integrationEndpoint: IntegrationEndpointDto | null;
+  actions: SingleUrlActions;
+  /** Fase 6.1a (#160): whether the event URL exists (copy of the old URL). */
+  onReadyChange?: (ready: boolean) => void;
+}) {
+  const provider = singleUrlProviders[origin]!;
+  const [created, setCreated] = useState<IntegrationEndpointDto | null>(null);
+  const [removed, setRemoved] = useState(false);
+  const endpoint = removed ? null : (created ?? integrationEndpoint);
+  const eventName = rule.conversionRule.eventName;
+  // Fase 6.1a (#159): a URL do evento vale para todos os números do
+  // provedor, de todas as conexões.
+  const sales = isSalesPlatform(provider);
+  const label = sales
+    ? `URL única da ${provider === "braip" ? "Braip" : provider === "yampi" ? "Yampi" : "Payt"} (todas as regras e números)`
+    : `URL do evento “${ruleEventLabelForOrigin(origin, eventName)}” (todos os números ${provider === "umbler" ? "da Umbler" : "do Unnichat"}, de todas as conexões)`;
+
+  return (
+    <section className="conversion-endpoint-single-url" aria-label="URL nova">
+      <h3>{sales ? "URL única" : "URL por evento"}</h3>
+      {endpoint ? (
+        <IntegrationUrlBox
+          key={endpoint.id}
+          endpoint={endpoint}
+          label={label}
+          canManage={canManage}
+          licenseLocked={licenseLocked}
+          actions={actions}
+          onRemoved={() => {
+            setCreated(null);
+            setRemoved(true);
+            onReadyChange?.(false);
+          }}
+        />
+      ) : canManage ? (
+        <>
+          <EnsureUrlButton
+            provider={provider}
+            eventName={sales ? null : eventName}
+            ensure={actions.ensure}
+            label={sales ? "Gerar URL única" : "Gerar URL do evento"}
+            disabled={licenseLocked}
+            onReady={(next) => {
+              setRemoved(false);
+              setCreated(next);
+              onReadyChange?.(true);
+            }}
+          />
+          {licenseLocked ? (
+            <p className="action-note warn" role="note">
+              {singleUrlLicenseLockedNote}
+            </p>
+          ) : null}
+        </>
+      ) : (
+        <p className="action-note">
+          Ainda não há URL gerada. Peça a quem gerencia integrações para gerar.
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Estado da URL antiga (a própria da regra) e "Desativar URL antiga", com
+ * confirmação: o que a plataforma ainda mandar por ela deixa de ser recebido.
+ * Dá para reativar.
+ */
+function LegacyUrlSwitch({
+  ruleId,
+  provider,
+  eventUrlReady = true,
+  disabled,
+  lastDeliveryAt,
+  canManage,
+  licenseLocked,
+  setPublicUrl,
+  onChanged,
+}: {
+  ruleId: string;
+  provider: IntegrationEndpointProviderDto;
+  /** Fase 6.1a (#160): the event URL of this rule already exists. */
+  eventUrlReady?: boolean;
+  disabled: boolean;
+  lastDeliveryAt: string | null;
+  canManage: boolean;
+  licenseLocked: boolean;
+  setPublicUrl: SingleUrlActions["setPublicUrl"];
+  onChanged: (disabled: boolean) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const sameThing = isSalesPlatform(provider) ? "uma venda" : "um evento";
+  const automation = provider === "unnichat" || provider === "umbler";
+  const inProvider = provider === "umbler" ? "na Umbler" : "no Unnichat";
+
+  async function apply(next: boolean) {
+    setPending(true);
+    setConfirming(false);
+    const formData = new FormData();
+    formData.set("ruleId", ruleId);
+    formData.set("disabled", String(next));
+    const result = await setPublicUrl(formData).catch(() => null);
+    setPending(false);
+    setMessage(result?.message ?? "Não deu para alterar agora.");
+    if (result?.ok) onChanged(next);
+  }
+
+  return (
+    <div className="conversion-endpoint-legacy">
+      <p className="action-note">
+        {disabled
+          ? "A URL antiga desta regra está desativada: a regra só recebe pela URL nova."
+          : automation
+            ? eventUrlReady
+              ? `Esta regra ainda recebe pela URL antiga desta conexão (último recebimento por ela: ${formatDateTime(lastDeliveryAt)}). Depois de colar a URL do evento ${inProvider} em todos os números, desative a antiga aqui; ${sameThing} que chegue pelas duas é enviado à Meta uma vez só.`
+              : `Esta regra ainda recebe pela URL antiga desta conexão (último recebimento por ela: ${formatDateTime(lastDeliveryAt)}). Gere a URL do evento acima, cole ${inProvider} em todos os números e depois desative a antiga.`
+            : `A URL antiga desta regra ainda funciona (último recebimento por ela: ${formatDateTime(lastDeliveryAt)}). Depois de colar a URL nova na plataforma, apague a antiga lá e desative aqui; ${sameThing} que chegue pelas duas é enviado à Meta uma vez só.`}
+      </p>
+      {canManage && confirming ? (
+        <div className="conversion-inline-confirm" role="alert">
+          <p>{disableLegacyUrlConfirmText(provider)}</p>
+          <div className="conversion-flow-actions">
+            <button
+              className="button"
+              type="button"
+              onClick={() => setConfirming(false)}
+              disabled={pending}
+            >
+              Cancelar
+            </button>
+            <button
+              className="button primary"
+              type="button"
+              onClick={() => void apply(true)}
+              disabled={pending || licenseLocked}
+            >
+              Desativar URL antiga
+            </button>
+          </div>
+        </div>
+      ) : canManage ? (
+        <button
+          className="button ghost"
+          type="button"
+          disabled={pending || licenseLocked}
+          onClick={() => (disabled ? void apply(false) : setConfirming(true))}
+        >
+          {disabled ? "Reativar URL antiga" : "Desativar URL antiga"}
+        </button>
+      ) : null}
+      {canManage && licenseLocked ? (
+        <p className="action-note warn" role="note">
+          {singleUrlLicenseLockedNote}
+        </p>
+      ) : null}
+      {message ? (
+        <p className="action-note" role="status">
+          {message}
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -128,7 +412,17 @@ export function RuleEndpoint({
   capabilities = null,
   onRotated,
   onDismiss,
+  integrationEndpoint = null,
+  singleUrlActions,
+  urlsCanManage = canManage,
+  licenseLocked = false,
 }: {
+  /** Fase 5.3: a URL única/por evento desta regra (sem a chave). */
+  integrationEndpoint?: IntegrationEndpointDto | null;
+  singleUrlActions?: SingleUrlActions;
+  /** Quem gerencia integrações (mesmo com a licença bloqueada). */
+  urlsCanManage?: boolean;
+  licenseLocked?: boolean;
   capabilities?: ProviderConversionRuleCapabilitiesDto | null;
   rule: ProviderConversionRuleDto;
   origin: ProviderConversionRuleOriginDto;
@@ -144,6 +438,18 @@ export function RuleEndpoint({
   const newUrl = freshUrl;
   const where = inPlatform(origin);
   const endpoint = rule.endpoint;
+  const singleUrlProvider = singleUrlProviders[origin];
+  const singleUrl = Boolean(singleUrlActions) && Boolean(singleUrlProvider);
+  const [legacyClosed, setLegacyClosed] = useState(
+    Boolean(endpoint?.publicUrlDisabledAt),
+  );
+  const [eventUrlReady, setEventUrlReady] = useState(
+    Boolean(integrationEndpoint),
+  );
+  // Regra criada já para a URL nova (URL própria fechada e nunca chamada): não
+  // há URL antiga que valha mencionar.
+  const legacyNeverUsed =
+    Boolean(endpoint?.publicUrlDisabledAt) && !endpoint?.lastDeliveryAt;
 
   async function rotate() {
     if (pending) return;
@@ -168,17 +474,23 @@ export function RuleEndpoint({
     }
   }
 
-  return (
-    <div className="conversion-endpoint">
+  // Endereço DESTA regra (a URL antiga, por regra/conexão): o último
+  // recebimento dela e, sem URL única/por evento, a troca do endereço com o
+  // novo exibido uma vez. Fase 6.1a (porte do #159/#160): com a URL nova ativa,
+  // ele fica dentro da seção "URL antiga", sem botão de gerar URL antiga.
+  const ruleUrlDetails = (
+    <>
       <dl className="conversion-flow-summary">
         <div>
-          <dt>Último evento recebido</dt>
+          <dt>{singleUrl ? "Último evento recebido nela" : "Último evento recebido"}</dt>
           <dd>{formatDateTime(endpoint?.lastDeliveryAt ?? null)}</dd>
         </div>
-        <div>
-          <dt>Endereço gerado de novo em</dt>
-          <dd>{endpoint?.rotatedAt ? formatDateTime(endpoint.rotatedAt) : "nunca foi trocado"}</dd>
-        </div>
+        {singleUrl ? null : (
+          <div>
+            <dt>Endereço gerado de novo em</dt>
+            <dd>{endpoint?.rotatedAt ? formatDateTime(endpoint.rotatedAt) : "nunca foi trocado"}</dd>
+          </div>
+        )}
       </dl>
 
       {newUrl ? (
@@ -204,7 +516,7 @@ export function RuleEndpoint({
             Já copiei
           </button>
         </div>
-      ) : (
+      ) : singleUrl ? null : (
         <p className="action-note">
           Por segurança, o endereço só aparece uma vez, quando é criado. Se você
           perdeu, gere um novo e cole de novo {where}.
@@ -217,7 +529,7 @@ export function RuleEndpoint({
         </p>
       ) : null}
 
-      {canManage && endpoint && !newUrl ? (
+      {canManage && endpoint && !newUrl && !singleUrl ? (
         confirming ? (
           <div className="conversion-inline-confirm" role="alert">
             <p>{rotateConfirmText(origin)}</p>
@@ -247,14 +559,80 @@ export function RuleEndpoint({
           </button>
         )
       ) : null}
+    </>
+  );
+  const automationOrigin =
+    origin === "automation_unnichat" || origin === "automation_umbler";
 
-      {!endpoint ? (
-        <p className="action-note warn">Esta regra não tem um endereço ativo.</p>
+  return (
+    <div className="conversion-endpoint">
+      {singleUrl && singleUrlActions ? (
+        <SingleUrlSection
+          rule={rule}
+          origin={origin}
+          canManage={urlsCanManage}
+          licenseLocked={licenseLocked}
+          integrationEndpoint={integrationEndpoint}
+          actions={singleUrlActions}
+          onReadyChange={setEventUrlReady}
+        />
       ) : null}
+      {singleUrl && singleUrlActions && singleUrlProvider ? (
+        // A URL nova acima é a ativa; o endereço da própria regra aparece à
+        // parte, com o seu estado, só quando existe e já foi usado (nunca
+        // "sem endereço ativo" ao lado de uma URL ativa).
+        endpoint && !legacyNeverUsed ? (
+          <section
+            className="conversion-endpoint-legacy-section"
+            aria-label={automationOrigin ? "URL antiga desta conexão" : "URL antiga desta regra"}
+          >
+            <h3>{automationOrigin ? "URL antiga (desta conexão)" : "URL antiga desta regra"}</h3>
+            <LegacyUrlSwitch
+              ruleId={rule.id}
+              provider={singleUrlProvider}
+              eventUrlReady={eventUrlReady}
+              disabled={legacyClosed}
+              lastDeliveryAt={endpoint.lastDeliveryAt}
+              canManage={urlsCanManage}
+              licenseLocked={licenseLocked}
+              setPublicUrl={singleUrlActions.setPublicUrl}
+              onChanged={setLegacyClosed}
+            />
+            {ruleUrlDetails}
+          </section>
+        ) : null
+      ) : (
+        <>
+          {ruleUrlDetails}
+          {!endpoint ? (
+            <p className="action-note warn">Esta regra não tem um endereço ativo.</p>
+          ) : null}
+        </>
+      )}
 
       <section className="conversion-endpoint-setup" aria-label={`Como configurar ${where}`}>
         <h3>Como configurar {where}</h3>
-        <SetupSteps origin={origin} rule={rule} capabilities={capabilities} />
+        {singleUrl && singleUrlProvider ? (
+          <>
+            <ol className="integration-steps">
+              {singleUrlSetupSteps(
+                singleUrlProvider,
+                rule.conversionRule.eventName,
+              ).map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+            {origin === "automation_umbler" ? (
+              <UmblerAutomationPayloadPanel
+                eventName={rule.conversionRule.eventName}
+              />
+            ) : origin === "automation_unnichat" ? (
+              <UnnichatWebhookBody />
+            ) : null}
+          </>
+        ) : (
+          <SetupSteps origin={origin} rule={rule} capabilities={capabilities} />
+        )}
       </section>
     </div>
   );

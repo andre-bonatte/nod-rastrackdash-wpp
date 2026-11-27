@@ -59,6 +59,12 @@ enum DiagnosticSource {
   data_crazy
   payt
   unnichat
+  braip
+  roichat
+  yampi
+  webhook
+  gohighlevel
+  xmax
 }
 
 enum DiagnosticSeverity {
@@ -295,6 +301,13 @@ enum InboundWebhookProvider {
   data_crazy
   payt
   unnichat
+  waha
+  braip
+  roichat
+  yampi
+  webhook
+  gohighlevel
+  xmax
 }
 
 enum InboundWebhookParserReleaseStatus {
@@ -377,6 +390,13 @@ enum InboundWebhookReplaySelection {
   remaining
 }
 
+/// Moedas suportadas nas conversões e na correção por conta de anúncio.
+enum CurrencyCode {
+  BRL
+  USD
+  EUR
+}
+
 model User {
   id              String        @id @default(cuid())
   email           String        @unique
@@ -407,22 +427,28 @@ model User {
   createdProviderConversionRules   ProviderConversionRuleConfig[]    @relation("ProviderConversionRuleCreator")
   decidedPurchaseReviews           PurchaseReview[]                  @relation("PurchaseReviewDecisionActor")
   purchaseValueAdjustments         PurchaseValueAdjustment[]         @relation("PurchaseValueAdjustmentActor")
+  createdIntegrationEndpoints      IntegrationEndpoint[]             @relation("IntegrationEndpointCreator")
 
   @@index([lastWorkspaceId])
 }
 
 model Workspace {
-  id                String                     @id @default(cuid())
-  name              String
-  slug              String                     @unique
-  asaasCustomerId   String?
-  operationalStatus WorkspaceOperationalStatus @default(active)
-  createdAt         DateTime                   @default(now())
-  updatedAt         DateTime                   @updatedAt
+  id                 String                     @id @default(cuid())
+  name               String
+  slug               String                     @unique
+  asaasCustomerId    String?
+  operationalStatus  WorkspaceOperationalStatus @default(active)
+  /// "Moeda das conversões": padrão quando a venda e a regra não informam moeda.
+  conversionCurrency CurrencyCode               @default(BRL)
+  createdAt          DateTime                   @default(now())
+  updatedAt          DateTime                   @updatedAt
 
   members                          WorkspaceMember[]
   invites                          WorkspaceInvite[]
   whatsappInstances                WhatsappInstance[]
+  /// Sem uso desde a 1.3.1; mantido para não gerar drift; decisão futura do Samuel.
+  metaLeadFormConnections          MetaLeadFormConnection[]
+  metaLeadSubmissions              MetaLeadSubmission[]
   uazapiChatLabelStates            UazapiChatLabelState[]
   diagnosticEvents                 DiagnosticEvent[]
   webhookLogs                      WebhookLog[]
@@ -447,6 +473,7 @@ model Workspace {
   metaAdSetDailyInsights           MetaAdSetDailyInsight[]
   metaAds                          MetaAd[]
   metaAdDailyInsights              MetaAdDailyInsight[]
+  metaCreativeThumbnails           MetaCreativeThumbnail[]
   externalDataConnectors           ExternalDataConnector[]
   externalIngestionRecords         ExternalIngestionRecord[]
   activeSessions                   AuthSession[]                        @relation("AuthSessionActiveWorkspace")
@@ -464,6 +491,8 @@ model Workspace {
   providerConversionRules          ProviderConversionRuleConfig[]
   providerConversionRuleChannels   ProviderConversionRuleChannel[]
   providerConversionRuleEndpoints  ProviderConversionRuleEndpoint[]
+  integrationEndpoints             IntegrationEndpoint[]
+  integrationEndpointEvents        IntegrationEndpointEvent[]
   providerRuleCreateClaims         ProviderRuleCreateClaim[]
   providerPurchaseClaims           ProviderPurchaseClaim[]
   providerConversionExecutions     ProviderConversionRuleExecution[]
@@ -1005,12 +1034,28 @@ model ProviderConversionRuleConfig {
   connectionId              String?
   parserReleaseId           String?
   scope                     ProviderConversionRuleScope           @default(specific_numbers)
+  /// Fase 6.1a (porte do #159): Umbler/Unnichat "Todos os números da
+  /// <plataforma> (todas as conexões)". true só para regras criadas/editadas
+  /// com a opção nova ou geradas pelo "Unificar" de automações. NULL/false =
+  /// números da conexão da regra.
+  crossConnectionScope      Boolean?
   /// Set when "Unificar" replaced this rule by a workspace-wide one; the rule
   /// is kept (paused) with its whole history.
   unifiedIntoProviderRuleId String?
   mode                      ProviderConversionRuleMode            @default(observation)
   messageTriggerPhrases     String[]                              @default([])
   messageAuthorScope        ProviderConversionMessageAuthorScope?
+  /// Fase 5.3: códigos de produto/oferta aceitos (vazio = qualquer produto).
+  /// Só plataformas de venda (Payt); comparados por código, sem caixa.
+  productFilterCodes        String[]                              @default([])
+  /// GoHighLevel automation-v2 (opcional): só converte a etapa escolhida na
+  /// lista do GHL. NULL = qualquer pipeline/etapa. A chamada traz `pipeline_id`
+  /// e o NOME da etapa (`pipleline_stage`, grafia da própria GHL); o id da
+  /// etapa só serve para mostrar o nome atualizado quando ela for renomeada.
+  ghlPipelineId             String?                               @db.VarChar(255)
+  ghlPipelineName           String?                               @db.VarChar(255)
+  ghlStageId                String?                               @db.VarChar(255)
+  ghlStageName              String?                               @db.VarChar(255)
   productionActivatedAt     DateTime?
   removedAt                 DateTime?
   createdByUserId           String?
@@ -1110,6 +1155,10 @@ model ProviderConversionRuleEndpoint {
   lastSuccessfulParseAt DateTime?
   rotatedAt             DateTime?
   removedAt             DateTime?
+  /// Fase 5.3 ("Desativar URL antiga"): a URL pública da regra responde 404,
+  /// mas o registro continua como âncora interna das entregas roteadas pela
+  /// URL única (auditoria e reprocessamento da regra). Reversível (null).
+  publicUrlDisabledAt   DateTime?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
@@ -1120,6 +1169,99 @@ model ProviderConversionRuleEndpoint {
   @@unique([workspaceId, id])
   @@unique([workspaceId, providerRuleId])
   @@index([workspaceId, removedAt])
+}
+
+enum IntegrationEndpointKind {
+  sales_platform
+  automation_event
+}
+
+/// Fase 5.3: URL única de uma integração no workspace. Plataforma de venda
+/// (Payt): uma URL por workspace; o evento vem do payload. Automação
+/// (Unnichat/Umbler): uma URL por evento, válida para todos os números. O
+/// roteador entrega cada callback ao processamento da regra dona.
+model IntegrationEndpoint {
+  id               String                  @id @default(cuid())
+  workspaceId      String
+  provider         InboundWebhookProvider
+  kind             IntegrationEndpointKind
+  /// Evento fixo da URL (automation_event); null na plataforma de venda.
+  eventName        String?
+  parserReleaseId  String
+  /// sha256 do token; a URL pública compara em tempo constante.
+  secretHash       String
+  /// Token cifrado (AES-GCM, chave dos payloads) para reexibir a URL com auditoria.
+  secretCiphertext String
+  secretIv         String
+  secretTag        String
+  secretKeyVersion Int
+  secretVersion    Int                     @default(1)
+  lastDeliveryAt   DateTime?
+  lastRoutedAt     DateTime?
+  rotatedAt        DateTime?
+  removedAt        DateTime?
+  createdByUserId  String?
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+
+  workspace     Workspace                   @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  parserRelease InboundWebhookParserRelease @relation(fields: [parserReleaseId], references: [id], onDelete: Restrict)
+  createdBy     User?                       @relation("IntegrationEndpointCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  deliveries    InboundWebhookDelivery[]
+  events        IntegrationEndpointEvent[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, provider, removedAt])
+  @@index([parserReleaseId])
+  @@index([createdByUserId])
+}
+
+/// Fase 5.3: recibo idempotente de cada evento recebido por uma URL única,
+/// com o produto visto (produtos detectados) e o destino ou o motivo (vendas
+/// sem atribuição). routed* são referências de exibição, sem FK.
+model IntegrationEndpointEvent {
+  id                    String                 @id @default(cuid())
+  workspaceId           String
+  integrationEndpointId String
+  provider              InboundWebhookProvider
+  ingressKey            String
+  externalKey           String?
+  eventName             String?
+  providerStatus        String?
+  /// pending | routed | unattributed | ignored | invalid | rejected (6.5)
+  status                String
+  reasonCode            String?
+  productCode           String?
+  productName           String?
+  offerCode             String?
+  offerName             String?
+  valueCents            Int?
+  currency              String?
+  contactIdentityHash   String?
+  occurredAt            DateTime?
+  firstReceivedAt       DateTime               @default(now())
+  lastReceivedAt        DateTime               @default(now())
+  attemptCount          Int                    @default(1)
+  routedProviderRuleId  String?
+  routedDeliveryId      String?
+  routedChannelId       String?
+  routingOutcome        String?
+  encryptedPayload      String?
+  payloadIv             String?
+  payloadTag            String?
+  encryptionKeyVersion  Int?
+  payloadExpiresAt      DateTime
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+
+  workspace           Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  integrationEndpoint IntegrationEndpoint @relation(fields: [workspaceId, integrationEndpointId], references: [workspaceId, id], onDelete: Restrict, map: "IntegrationEndpointEvent_integrationEndpointId_fkey")
+
+  @@unique([workspaceId, id])
+  @@unique([integrationEndpointId, ingressKey], map: "IntegrationEndpointEvent_endpoint_ingress_key")
+  @@index([workspaceId, status, lastReceivedAt])
+  @@index([workspaceId, provider, productCode])
+  @@index([payloadExpiresAt])
 }
 
 model ConversionCatalog {
@@ -1225,6 +1367,9 @@ model ProviderConversionRuleExecution {
   @@unique([providerDecisionWorkspaceId, providerDecisionId], map: "ProviderConversionRuleExecution_decision_key")
   @@index([workspaceId, status, occurredAt])
   @@index([workspaceId, contactIdentityHash, occurredAt])
+  /// "Reprocessar bloqueadas": execuções bloqueadas/observadas de uma regra
+  /// na janela de 7 dias (contagem do painel e varredura do reprocessamento).
+  @@index([workspaceId, providerRuleId, status, occurredAt], map: "ProviderConversionRuleExecution_rule_status_occurredAt_idx")
   @@index([sourceDeliveryId])
   @@index([channelId])
   @@index([matchedCatalogVariantId])
@@ -1369,6 +1514,8 @@ model Lead {
   purchaseReviews             PurchaseReview[]
   providerConversionDecisions ProviderConversionDecisionAudit[]
   pipedriveWebhookEvents      PipedriveWebhookEvent[]
+  /// Sem uso desde a 1.3.1; mantido para não gerar drift; decisão futura do Samuel.
+  metaLeadSubmissions         MetaLeadSubmission[]
 
   @@unique([workspaceId, id])
   @@unique([workspaceId, phoneHash])
@@ -1543,6 +1690,8 @@ model MetaReportingAccount {
   adAccountId             String
   adAccountName           String
   currency                String?
+  /// Correção manual da moeda do investimento. Efetiva = correção ?? currency ?? BRL.
+  currencyOverride        CurrencyCode?
   timezoneName            String?
   businessConnectionId    String?
   conversionDestinationId String?
@@ -1552,6 +1701,9 @@ model MetaReportingAccount {
   lastSyncSince           String?
   lastSyncUntil           String?
   syncError               String?
+  /// Disjuntor só da sincronização de relatórios. Nunca lido pelo envio CAPI/CTWA.
+  reportingSyncBlockedAt  DateTime?
+  reportingSyncBlockReason String?
   createdAt               DateTime            @default(now())
   updatedAt               DateTime            @updatedAt
 
@@ -1568,9 +1720,29 @@ model MetaReportingAccount {
   @@index([workspaceId, active])
   @@index([workspaceId, active, businessId, adAccountId])
   @@index([workspaceId, businessConnectionId, active])
+  @@index([workspaceId, reportingSyncBlockedAt])
   @@index([businessConnectionId])
   @@index([conversionDestinationId])
   @@index([businessId])
+}
+
+/// Cotação PTAX do Banco Central (venda, boletim de fechamento do dia):
+/// 1 baseCurrency = rate quoteCurrency. Hoje só USD e EUR contra BRL; USD<->EUR
+/// passa por BRL. Só é preenchida com PTAX_SYNC_ENABLED ligada (Fase 5.2).
+model ExchangeRate {
+  id            String       @id @default(cuid())
+  /// Dia do boletim (dia útil, horário de Brasília).
+  date          DateTime     @db.Date
+  baseCurrency  CurrencyCode
+  quoteCurrency CurrencyCode
+  rate          Decimal      @db.Decimal(18, 8)
+  source        String       @default("bcb_ptax")
+  bulletinAt    DateTime?
+  fetchedAt     DateTime     @default(now())
+  createdAt     DateTime     @default(now())
+
+  @@unique([date, baseCurrency, quoteCurrency])
+  @@index([baseCurrency, quoteCurrency, date])
 }
 
 model MetaReportingAccountDestination {
@@ -1633,6 +1805,7 @@ model InboundWebhookParserRelease {
   certifiedBy             User?                          @relation("InboundWebhookParserReleaseCertifier", fields: [certifiedByUserId], references: [id], onDelete: SetNull)
   connections             InboundWebhookConnection[]
   providerConversionRules ProviderConversionRuleConfig[]
+  integrationEndpoints    IntegrationEndpoint[]
 
   @@unique([provider, version], map: "InboundWebhookParserRelease_provider_version_key")
   @@index([provider, status])
@@ -1652,6 +1825,21 @@ model InboundWebhookConnection {
   lastDeliveryAt        DateTime?
   lastSuccessfulParseAt DateTime?
   removedAt             DateTime?
+  /// GoHighLevel: Private Integration Token da localização (escopo
+  /// opportunities.readonly), só para listar pipelines/etapas na regra
+  /// (AES-GCM, chave de payload). Opcional; nunca volta em texto puro.
+  ghlTokenCiphertext    String?
+  ghlTokenIv            String?
+  ghlTokenTag           String?
+  ghlTokenKeyVersion    Int?
+  /// Meta Cloud only: App ID of the student's own Meta app that delivers this
+  /// connection's webhooks (agencies: one app per client BM). Not secret.
+  metaAppId             String?
+  /// Meta Cloud only: that app's App Secret, AES-256-GCM encrypted with
+  /// INBOUND_WEBHOOK_ENCRYPTION_KEY. Never returned, logged or audited.
+  /// NULL = fall back to META_APP_SECRET from the API environment.
+  metaAppSecretEncrypted String?
+  metaAppSecretUpdatedAt DateTime?
   createdAt             DateTime                       @default(now())
   updatedAt             DateTime                       @updatedAt
 
@@ -1756,6 +1944,10 @@ model InboundWebhookDelivery {
   purpose                         InboundWebhookDeliveryPurpose      @default(message_observation)
   providerRuleEndpointWorkspaceId String?
   providerRuleEndpointId          String?
+  /// Fase 5.3: preenchido quando o callback chegou pela URL única do
+  /// workspace e foi roteado para esta regra.
+  integrationEndpointWorkspaceId  String?
+  integrationEndpointId           String?
   status                          InboundWebhookDeliveryStatus       @default(pending)
   classification                  InboundWebhookEventClassification?
   firstReceivedAt                 DateTime                           @default(now())
@@ -1779,6 +1971,7 @@ model InboundWebhookDelivery {
   workspace                     Workspace                            @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   connection                    InboundWebhookConnection             @relation(fields: [workspaceId, connectionId], references: [workspaceId, id], onDelete: Restrict, map: "InboundWebhookDelivery_connectionId_fkey")
   providerRuleEndpoint          ProviderConversionRuleEndpoint?      @relation(fields: [providerRuleEndpointWorkspaceId, providerRuleEndpointId], references: [workspaceId, id], onDelete: SetNull, map: "InboundWebhookDelivery_providerRuleEndpointId_fkey")
+  integrationEndpoint           IntegrationEndpoint?                 @relation(fields: [integrationEndpointWorkspaceId, integrationEndpointId], references: [workspaceId, id], onDelete: SetNull, map: "InboundWebhookDelivery_integrationEndpointId_fkey")
   events                        InboundWebhookEvent[]
   providerConversionExecutions  ProviderConversionRuleExecution[]
   providerConversionDecisions   ProviderConversionDecisionAudit[]
@@ -1792,6 +1985,7 @@ model InboundWebhookDelivery {
   @@index([connectionId, lastReceivedAt])
   @@index([workspaceId, purpose, createdAt])
   @@index([providerRuleEndpointId])
+  @@index([integrationEndpointId])
   @@index([payloadExpiresAt], map: "InboundWebhookDelivery_payloadExpiresAt_idx")
   @@index([status, lastReceivedAt, queuedAt], map: "InboundWebhookDelivery_recovery_idx")
   @@index([externalDeliveryId])
@@ -2161,6 +2355,8 @@ model MetaAd {
   creativeId               String?
   thumbnailUrl             String?
   previewUrl               String?
+  /// Marcador persistido: não pedir de novo à Meta o preview deste criativo antes desta data.
+  previewMissUntil         DateTime?
   callToActionType         String?
   detectedPixelIds         String[]                    @default([])
   detectedPageIds          String[]                    @default([])
@@ -2183,6 +2379,38 @@ model MetaAd {
   @@index([workspaceId, adSetId])
   @@index([workspaceId, businessId, adAccountId, whatsappClassification])
   @@index([workspaceId, status])
+}
+
+/// Miniatura guardada do criativo (uma linha por workspace + criativo Meta).
+/// Criativos da Meta não mudam: os bytes são buscados uma vez e servidos pelo
+/// nosso endpoint autenticado; URLs assinadas do fbcdn (expiram em oe=) ficam
+/// só como origem/fallback. Nunca rebuscada em toda sincronização.
+model MetaCreativeThumbnail {
+  id                 String    @id @default(cuid())
+  workspaceId        String
+  creativeId         String
+  /// image | video
+  source             String?
+  /// ready | url_only | missing | failed
+  status             String
+  sourceUrl          String?
+  sourceUrlExpiresAt DateTime?
+  contentType        String?
+  imageBytes         Bytes?
+  byteSize           Int?
+  /// Hash curto do conteúdo, usado como versão (cache) da URL da imagem.
+  version            String?
+  fetchedAt          DateTime?
+  nextAttemptAt      DateTime?
+  attemptCount       Int       @default(0)
+  lastError          String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, creativeId])
+  @@index([workspaceId, status, nextAttemptAt])
 }
 
 model MetaAdDailyInsight {
@@ -2621,4 +2849,70 @@ model KommoConversionDedupe {
   @@unique([workspaceId, verifiedAccountId, dealId, eventName])
   @@index([workspaceId, sourceEventId])
   @@index([publicationStatus, publicationNextAttemptAt])
+}
+
+/// Sem uso desde a 1.3.1; mantido para não gerar drift; decisão futura do
+/// Samuel. Tabela criada pela migration 20261027145000 (1.3.0): conexões de
+/// formulários instantâneos da Meta por Página, com tokens cifrados.
+model MetaLeadFormConnection {
+  id                  String    @id @default(cuid())
+  workspaceId         String
+  label               String
+  pageId              String
+  /// Vazio: todos os formulários da Página não reservados por outra conexão.
+  formIds             String[]  @default([])
+  crmDatasetId        String?
+  qualifiedEventName  String    @default("LeadQualificado")
+  graphTokenEncrypted String
+  graphTokenIv        String
+  graphTokenTag       String
+  graphTokenLast4     String
+  capiTokenEncrypted  String?
+  capiTokenIv         String?
+  capiTokenTag        String?
+  capiTokenLast4      String?
+  active              Boolean   @default(true)
+  pageSubscribedAt    DateTime?
+  createdByUserId     String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  workspace   Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  submissions MetaLeadSubmission[]
+
+  @@unique([workspaceId, pageId])
+  @@index([pageId, active])
+}
+
+/// Sem uso desde a 1.3.1; mantido para não gerar drift; decisão futura do
+/// Samuel. Tabela criada pela migration 20261027145000 (1.3.0): envios de
+/// formulário instantâneo lidos na 1.3.0 (dados pessoais).
+model MetaLeadSubmission {
+  id            String    @id @default(cuid())
+  workspaceId   String
+  connectionId  String
+  leadId        String?
+  metaLeadId    String    @unique
+  pageId        String
+  formId        String?
+  campaignId    String?
+  adSetId       String?
+  adId          String?
+  fullName      String?
+  email         String?
+  phone         String?
+  fieldData     Json?
+  metaCreatedAt DateTime?
+  /// fetched | fetch_failed (o webhook chegou, mas a leitura na Graph falhou).
+  fetchStatus   String
+  fetchError    String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  workspace  Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  connection MetaLeadFormConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  lead       Lead?                  @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, leadId, metaCreatedAt])
+  @@index([workspaceId, createdAt])
 }

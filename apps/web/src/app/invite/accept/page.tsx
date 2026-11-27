@@ -1,5 +1,7 @@
+import { BrandMark } from "../../../components/brand";
 import type { WorkspaceInviteInspectionDto } from "@wpptrack/shared";
 import { cookies } from "next/headers";
+import { getBrandConfig } from "../../../lib/brand";
 import { serverApiFetch } from "../../../lib/server-api";
 import { InviteAcceptForm } from "./invite-accept-form";
 
@@ -52,13 +54,11 @@ export default async function WorkspaceInviteAcceptPage({
       <main className="standalone-page login-page">
         <section className="login-panel" aria-labelledby="invite-title">
           <div>
-            <span className="brand-mark" aria-hidden="true">
-              W
-            </span>
+            <BrandMark brand={getBrandConfig()} />
             <p className="eyebrow">Convite de workspace</p>
-            <h1 id="invite-title">Convite indisponivel</h1>
+            <h1 id="invite-title">Convite indisponível</h1>
             <p>
-              Este link e invalido, expirou, foi revogado ou ja foi utilizado.
+              Este link é inválido, expirou, foi revogado ou já foi utilizado.
             </p>
           </div>
           <div className="login-form">
@@ -78,9 +78,7 @@ export default async function WorkspaceInviteAcceptPage({
     <main className="standalone-page login-page">
       <section className="login-panel" aria-labelledby="invite-title">
         <div>
-          <span className="brand-mark" aria-hidden="true">
-            W
-          </span>
+          <BrandMark brand={getBrandConfig()} />
           <p className="eyebrow">Convite de workspace</p>
           <h1 id="invite-title">{inspection.workspaceName}</h1>
           <p>
@@ -94,7 +92,7 @@ export default async function WorkspaceInviteAcceptPage({
               <strong>{inspection.workspaceName}</strong>
             </div>
             <div className="quality-card">
-              <span className="micro-label">Nivel de acesso</span>
+              <span className="micro-label">Nível de acesso</span>
               <strong>{roleLabel(inspection.role)}</strong>
             </div>
           </div>

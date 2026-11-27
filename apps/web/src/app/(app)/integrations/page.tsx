@@ -22,6 +22,7 @@ import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
 import { Fragment } from "react";
 import { SubmitButton } from "../../../components/submit-button";
+import { PageBar } from "../../../components/page-bar";
 import { PresentationMask } from "../../../components/presentation-mask";
 import { displayTimeZone } from "../../../lib/date-time";
 import {
@@ -43,6 +44,24 @@ import {
   listPipedriveConnectionsAction,
   type PipedriveConnectionDetailDto,
 } from "./pipedrive-actions";
+import {
+  ensureIntegrationEndpointAction,
+  loadIntegrationEventPayloadAction,
+  removeIntegrationEndpointAction,
+  retryIntegrationEventAction,
+  revealIntegrationEndpointAction,
+  rotateIntegrationEndpointAction,
+  setRulePublicUrlAction,
+} from "./single-url/single-url-actions";
+import { XmaxPayloadExample } from "../conversions/xmax-payload-example";
+import { legacyUrlsFor } from "./single-url/single-url-copy";
+import { loadSingleUrlData } from "./single-url/single-url-data";
+import {
+  AutomationEventUrlsPanel,
+  PaytSingleUrlPanel,
+  SalesPlatformSingleUrlPanel,
+  type SingleUrlActions,
+} from "./single-url/single-url-panels";
 import { buildIntegrationCards } from "./hub/integration-cards";
 import { integrationsHubInitialState } from "./hub/initial-state";
 import { IntegrationsHub } from "./hub/integrations-hub";
@@ -56,6 +75,7 @@ import {
   saveInboundWebhookChannelRoutesAction,
   setInboundWebhookChannelStatusAction,
   setInboundWebhookConnectionStatusAction,
+  updateInboundWebhookGoHighLevelTokenAction,
 } from "./inbound-webhook-actions";
 import {
   InboundWebhookPanel,
@@ -63,6 +83,7 @@ import {
 } from "./inbound-webhook-panel";
 import {
   createWhatsappConnectionAction,
+  configureWahaWebhookAction,
   deleteWhatsappConnectionAction,
   loadWhatsappConnectionForEditAction,
   rotateWhatsappWebhookTokenAction,
@@ -94,6 +115,7 @@ import {
   setMetaOAuthAdvancedAdDestinationAction,
   setMetaOAuthAdvancedConnectionStatusAction,
   setMetaOAuthAdvancedRoutingAction,
+  simulateMetaAccountDeactivationAction,
   startMetaPalmupConnectAction,
   testMetaManualConnectionAction,
   testMetaOAuthAdvancedConnectionAction,
@@ -105,6 +127,12 @@ import {
   resolveMetaStatus,
 } from "./meta-connection-state";
 import { MetaReportingAccountsForm } from "./meta-reporting-accounts-form";
+import {
+  whatsappInstanceActivityView,
+  type WhatsappInstanceActivities,
+} from "./whatsapp-instance-activity";
+import { WorkspaceCurrencyProvider } from "../../../components/workspace-currency";
+import { getWorkspaceCurrencySettings } from "../../../lib/currency-settings";
 
 type ResourceResult<T> = {
   data: T;
@@ -363,6 +391,10 @@ async function getInboundWebhookData(): Promise<
                 },
           channels:
             channelsResult.status === "fulfilled" ? channelsResult.value : [],
+          channelsState:
+            channelsResult.status === "fulfilled"
+              ? ("real" as const)
+              : ("error" as const),
           detailState:
             overviewResult.status === "fulfilled" &&
             channelsResult.status === "fulfilled"
@@ -409,6 +441,48 @@ async function getWhatsappConnections(): Promise<
   } catch {
     return { data: [], state: "error" };
   }
+}
+
+/** Fase 6.3b (SaaS #125/#126): conexões com atividade por número. */
+const activityProviders = new Set(["uazapi_byo", "waha"]);
+
+function providerStatusTimeoutMs(): number {
+  const configuredTimeout = Number(
+    process.env.WPPTRACK_WEB_PROVIDER_STATUS_TIMEOUT_MS ?? 2000,
+  );
+
+  return Number.isFinite(configuredTimeout) && configuredTimeout > 0
+    ? configuredTimeout
+    : 2000;
+}
+
+/**
+ * Fase 6.3b (porte do SaaS #126): uma leitura em paralelo por conexão Uazapi
+ * BYO ou WAHA (um número cada). Falha vira "indisponível", nunca zero.
+ */
+async function getWhatsappConnectionActivities(
+  connectionIds: Iterable<string>,
+): Promise<WhatsappInstanceActivities> {
+  const timeoutMs = providerStatusTimeoutMs();
+  const entries = await Promise.all(
+    [...new Set(connectionIds)].map(async (connectionId) => {
+      try {
+        const payload = await serverApiFetch<unknown>(
+          `/integrations/whatsapp-connections/${encodeURIComponent(connectionId)}/activity`,
+          { signal: AbortSignal.timeout(timeoutMs) },
+        );
+
+        return [
+          connectionId,
+          whatsappInstanceActivityView(payload, new Date()),
+        ] as const;
+      } catch {
+        return [connectionId, { state: "unavailable" }] as const;
+      }
+    }),
+  );
+
+  return Object.fromEntries(entries);
 }
 
 async function getAccountUser(): Promise<AccountUserSummary | null> {
@@ -686,7 +760,7 @@ async function setMetaReportingAccountStatus(formData: FormData) {
 
 function money(cents: number | null | undefined) {
   if (!cents) {
-    return "Aguardando preco";
+    return "Aguardando preço";
   }
 
   return (cents / 100).toLocaleString("pt-BR", {
@@ -716,17 +790,17 @@ function statusLabel(status: string) {
   const labels: Record<string, string> = {
     connected: "Configurado",
     disconnected: "Configurar",
-    not_connected: "Nao conectado",
+    not_connected: "Não conectado",
     error: "Erro",
     pending_payment: "Aguardando ativação",
     active: "Ativa",
     needs_reconnect: "Reconectar",
-    not_configured: "Nao configurado",
+    not_configured: "Não configurado",
     pending: "Aguardando",
     qr_required: "QR pendente",
     syncing: "Sincronizando",
     completed: "Sincronizado",
-    failed: "Falha na sincronizacao",
+    failed: "Falha na sincronização",
     configured: "Configurado",
     needs_configuration: "Configurar",
   };
@@ -736,7 +810,7 @@ function statusLabel(status: string) {
 
 function sourceSyncLabel(value: string | null | undefined) {
   if (!value) {
-    return "Aguardando primeira sincronizacao";
+    return "Aguardando primeira sincronização";
   }
 
   return new Date(value).toLocaleString("pt-BR", {
@@ -767,7 +841,7 @@ function integrationsNotice(
       tone: "success",
       title: "Meta conectada",
       message:
-        "A conexao foi salva. Selecione BM, Pixel, pagina e contas de relatorio.",
+        "A conexão foi salva. Selecione BM, Pixel, página e contas de relatório.",
     };
   }
 
@@ -776,7 +850,7 @@ function integrationsNotice(
       tone: "warn",
       title: "Falha ao conectar Meta",
       message:
-        "Tente conectar novamente ou revise o retorno do OAuth no diagnostico.",
+        "Tente conectar novamente ou revise o retorno do OAuth no diagnóstico.",
     };
   }
 
@@ -785,54 +859,54 @@ function integrationsNotice(
       tone: "success",
       title: "Destino salvo",
       message:
-        "Pixel e pagina principal foram salvos para o envio de conversoes.",
+        "Pixel e página principal foram salvos para o envio de conversões.",
     },
     "meta-destination-error": {
       tone: "warn",
-      title: "Destino nao salvo",
-      message: "Nao foi possivel salvar Pixel e pagina agora. Tente novamente.",
+      title: "Destino não salvo",
+      message: "Não foi possível salvar Pixel e página agora. Tente novamente.",
     },
     "meta-destination-missing": {
       tone: "warn",
       title: "Destino incompleto",
-      message: "Selecione BM, Pixel e pagina antes de salvar.",
+      message: "Selecione BM, Pixel e página antes de salvar.",
     },
     "meta-assets-refreshed": {
       tone: "success",
       title: "Ativos Meta atualizados",
       message:
-        "BMs, contas, Pixels e paginas foram salvos para carregamento rapido.",
+        "BMs, contas, Pixels e páginas foram salvos para carregamento rápido.",
     },
     "meta-assets-refresh-error": {
       tone: "warn",
-      title: "Ativos nao atualizados",
+      title: "Ativos não atualizados",
       message:
-        "Nao foi possivel sincronizar ativos Meta agora. Tente novamente.",
+        "Não foi possível sincronizar ativos Meta agora. Tente novamente.",
     },
     "meta-reporting-saved": {
       tone: "success",
       title: "Conta adicionada",
-      message: "A conta de anuncio foi adicionada aos relatorios.",
+      message: "A conta de anúncio foi adicionada aos relatórios.",
     },
     "meta-reporting-error": {
       tone: "warn",
-      title: "Conta nao adicionada",
-      message: "Nao foi possivel adicionar a conta aos relatorios agora.",
+      title: "Conta não adicionada",
+      message: "Não foi possível adicionar a conta aos relatórios agora.",
     },
     "meta-reporting-missing": {
       tone: "warn",
       title: "Conta incompleta",
-      message: "Selecione BM e conta de anuncio antes de adicionar.",
+      message: "Selecione BM e conta de anúncio antes de adicionar.",
     },
     "meta-reporting-status-saved": {
       tone: "success",
       title: "Status atualizado",
-      message: "A conta de anuncio foi atualizada nos relatorios.",
+      message: "A conta de anúncio foi atualizada nos relatórios.",
     },
     "meta-reporting-status-error": {
       tone: "warn",
-      title: "Status nao atualizado",
-      message: "Nao foi possivel alterar o status da conta agora.",
+      title: "Status não atualizado",
+      message: "Não foi possível alterar o status da conta agora.",
     },
     "meta-license-locked": {
       tone: "warn",
@@ -864,7 +938,7 @@ function metaConnectionTitle(
     return "Meta com status desconhecido";
   }
 
-  return "Meta nao conectado";
+  return "Meta não conectado";
 }
 
 function metaAssetsDetail(
@@ -873,12 +947,12 @@ function metaAssetsDetail(
 ) {
   if (!metaAssets) {
     return state === "error"
-      ? "Nao foi possivel ler os ativos Meta agora."
+      ? "Não foi possível ler os ativos Meta agora."
       : "Conecte a conta Meta para carregar os ativos.";
   }
 
   if (metaAssets.status === "not_connected") {
-    return "Conecte a conta Meta para carregar BMs, contas de anuncio e Pixels.";
+    return "Conecte a conta Meta para carregar BMs, contas de anúncio e Pixels.";
   }
 
   if (metaAssets.syncError) {
@@ -890,7 +964,7 @@ function metaAssetsDetail(
     metaAssets.status === "connected" &&
     metaAssets.businesses.length === 0
   ) {
-    return "A Meta nao retornou nenhum BM para este usuario. Confirme o acesso ao Business Manager e conecte novamente.";
+    return "A Meta não retornou nenhum BM para este usuário. Confirme o acesso ao Business Manager e conecte novamente.";
   }
 
   if (
@@ -900,7 +974,7 @@ function metaAssetsDetail(
     metaAssets.pixels.length === 0 &&
     (metaAssets.pages ?? []).length === 0
   ) {
-    return "Os BMs foram carregados, mas o BM selecionado nao retornou conta de anuncio, Pixel ou Pagina. Selecione outro BM ou revise as permissoes Meta.";
+    return "Os BMs foram carregados, mas o BM selecionado não retornou conta de anúncio, Pixel ou Página. Selecione outro BM ou revise as permissões Meta.";
   }
 
   if (
@@ -908,15 +982,15 @@ function metaAssetsDetail(
     metaAssets.adAccounts.length === 0 &&
     metaAssets.pixels.length === 0
   ) {
-    return "Conta conectada. Clique em Atualizar ativos Meta para buscar BMs, contas, Pixels e paginas.";
+    return "Conta conectada. Clique em Atualizar ativos Meta para buscar BMs, contas, Pixels e páginas.";
   }
 
-  return "Ativos disponiveis para selecionar no proximo passo do fluxo operacional.";
+  return "Ativos disponíveis para selecionar no próximo passo do fluxo operacional.";
 }
 
 function metaLastSyncedAt(metaAssets: MetaAssetsDto | null) {
   if (!metaAssets?.lastSyncedAt) {
-    return "Ativos ainda nao sincronizados neste workspace.";
+    return "Ativos ainda não sincronizados neste workspace.";
   }
 
   return `Ativos atualizados em ${new Date(
@@ -992,6 +1066,7 @@ export default async function IntegrationsPage({
     legacyWhatsappInstancesResult,
     kommoSettings,
     pipedriveSettings,
+    singleUrlData,
   ] = await Promise.all([
     oauthConnected
       ? getMetaOAuthAdvancedConfiguration()
@@ -1010,11 +1085,29 @@ export default async function IntegrationsPage({
       workspace?.id ?? null,
       canManageKommo && Boolean(kommoViewerId),
     ),
+    // Fase 5.3: cada leitura falha sozinha (uma API antiga não derruba a tela).
+    loadSingleUrlData(),
   ]);
   const licenseLocked = Boolean(
     licenseStatus && licenseLockReason(licenseStatus) !== null,
   );
   const inboundWebhookData = inboundWebhookResult.data;
+  // Fase 6.3b: atividade das conexões Uazapi BYO e WAHA (as listadas e as
+  // pontes das regras de frase, que apontam para a mesma conexão).
+  const whatsappConnectionActivities = await getWhatsappConnectionActivities([
+    ...whatsappConnectionsResult.data
+      .filter((connection) => activityProviders.has(connection.provider))
+      .map((connection) => connection.id),
+    ...(inboundWebhookData?.connections ?? []).flatMap(
+      ({ overview, channels }) =>
+        overview.connection.provider === "uazapi" ||
+        overview.connection.provider === "waha"
+          ? channels.flatMap((channel) =>
+              channel.whatsappInstanceId ? [channel.whatsappInstanceId] : [],
+            )
+          : [],
+    ),
+  ]);
   const pipeline = pipelineResult.data;
   const isPlatformOperator = Boolean(workspace?.platformRole);
   const workspacePermissionsUnavailable = workspaceResult.state === "error";
@@ -1070,7 +1163,7 @@ export default async function IntegrationsPage({
       tone: item.status === "connected" ? "" : "warn",
       description:
         item.message ??
-        "Credenciais encontradas. Proxima etapa depende do fluxo operacional do provedor.",
+        "Credenciais encontradas. Próxima etapa depende do fluxo operacional do provedor.",
       detail: `Verificado em ${new Date(item.checkedAt).toLocaleTimeString(
         "pt-BR",
         {
@@ -1082,14 +1175,14 @@ export default async function IntegrationsPage({
     })) ?? [];
   const metaStatusLabel =
     metaAssetsResult.state === "error" && metaConnectionResult.state === "error"
-      ? "API indisponivel"
+      ? "API indisponível"
       : manualConfigured && metaManualResult.data?.connectionMode === "manual"
         ? "Conectado por token"
         : oauthAdvancedEnabled
           ? "OAuth com destinos por BM"
           : metaStatus
             ? statusLabel(metaStatus)
-            : "Meta nao conectado";
+            : "Meta não conectado";
   const inboundConnectionCount =
     inboundWebhookData?.connections.filter(
       ({ overview }) => overview.connection.status !== "paused",
@@ -1099,6 +1192,11 @@ export default async function IntegrationsPage({
   const allInboundChannels = inboundConnections.flatMap(
     ({ channels }) => channels,
   );
+  // Kommo/Pipedrive channel bindings (porte do #165): a failed numbers read is
+  // "unknown", never "no number" (and must not let saving drop bindings).
+  const inboundChannelsUnavailable =
+    (inboundWebhookResult.state === "error" && inboundWebhookData === null) ||
+    inboundConnections.some(({ channelsState }) => channelsState === "error");
   const inboundConnectionsFor = (provider: string) =>
     inboundConnections.filter(
       ({ overview }) => overview.connection.provider === provider,
@@ -1135,6 +1233,72 @@ export default async function IntegrationsPage({
   const paytRules = (inboundWebhookData?.providerRules ?? []).filter(
     (rule) => rule.automationSource === "payt",
   );
+  // Fase 6.5: Braip, same base as Payt (only through the single URL).
+  const braipRules = (inboundWebhookData?.providerRules ?? []).filter(
+    (rule) => rule.automationSource === "braip",
+  );
+  // Fase 6.7: Yampi, same base as Braip (only through the single URL). Open
+  // to every workspace in the student edition (no private-integration gate).
+  const yampiRules = (inboundWebhookData?.providerRules ?? []).filter(
+    (rule) => rule.automationSource === "yampi",
+  );
+
+  // XMAX CRM: no connection, only rules in Conversões (one URL per rule).
+  const xmaxRules = (inboundWebhookData?.providerRules ?? []).filter(
+    (rule) =>
+      rule.automationSource === "xmax" || rule.origin === "automation_xmax",
+  );
+
+  // Fase 5.3: URL única (Payt) e URLs por evento (Unnichat e Umbler).
+  const singleUrlEnabled = Boolean(singleUrlData.endpoints?.enabled);
+  const singleUrlEndpoints = singleUrlData.endpoints?.endpoints ?? [];
+  const singleUrlLegacy = singleUrlData.endpoints?.legacyUrls ?? [];
+  // A API é a fonte da permissão (membros só leem); a sessão confirma.
+  const canManageSingleUrl =
+    canManageIntegrations && (singleUrlData.endpoints?.canManage ?? true);
+  const singleUrlActions: SingleUrlActions = {
+    ensure: ensureIntegrationEndpointAction,
+    reveal: revealIntegrationEndpointAction,
+    rotate: rotateIntegrationEndpointAction,
+    remove: removeIntegrationEndpointAction,
+    retry: retryIntegrationEventAction,
+    setPublicUrl: setRulePublicUrlAction,
+    loadPayload: loadIntegrationEventPayloadAction,
+  };
+  const paytIntegrationUrl =
+    singleUrlEndpoints.find((endpoint) => endpoint.provider === "payt") ??
+    null;
+  const braipIntegrationUrl =
+    singleUrlEndpoints.find((endpoint) => endpoint.provider === "braip") ??
+    null;
+  const yampiIntegrationUrl =
+    singleUrlEndpoints.find((endpoint) => endpoint.provider === "yampi") ??
+    null;
+  const ruleEventsFor = (origin: string) => [
+    ...new Set(
+      (inboundWebhookData?.providerRules ?? [])
+        .filter(
+          (rule) =>
+            (rule.origin === origin ||
+              (origin === "automation_payt" &&
+                rule.automationSource === "payt") ||
+              (origin === "automation_braip" &&
+                rule.automationSource === "braip") ||
+              (origin === "automation_yampi" &&
+                rule.automationSource === "yampi")) &&
+            rule.conversionRule.active,
+        )
+        .map((rule) => rule.conversionRule.eventName),
+    ),
+  ];
+  const singleUrlNumberNames = Object.fromEntries(
+    inboundConnections
+      .flatMap(({ channels }) => channels)
+      .map((channel) => [
+        channel.id,
+        channel.channelName ?? channel.connectedPhone ?? "Número",
+      ]),
+  );
 
   const cards = buildIntegrationCards({
     inbound: inboundWebhookData
@@ -1162,6 +1326,30 @@ export default async function IntegrationsPage({
         Boolean(inboundWebhookData) && inboundWebhookData!.providerRulesEnabled,
       ruleCount: paytRules.length,
       activeRuleCount: paytRules.filter((rule) => rule.conversionRule.active)
+        .length,
+      integrationUrl: Boolean(paytIntegrationUrl),
+    },
+    braip: {
+      loaded:
+        Boolean(inboundWebhookData) && inboundWebhookData!.providerRulesEnabled,
+      ruleCount: braipRules.length,
+      activeRuleCount: braipRules.filter((rule) => rule.conversionRule.active)
+        .length,
+      integrationUrl: Boolean(braipIntegrationUrl),
+    },
+    yampi: {
+      loaded:
+        Boolean(inboundWebhookData) && inboundWebhookData!.providerRulesEnabled,
+      ruleCount: yampiRules.length,
+      activeRuleCount: yampiRules.filter((rule) => rule.conversionRule.active)
+        .length,
+      integrationUrl: Boolean(yampiIntegrationUrl),
+    },
+    xmax: {
+      loaded:
+        Boolean(inboundWebhookData) && inboundWebhookData!.providerRulesEnabled,
+      ruleCount: xmaxRules.length,
+      activeRuleCount: xmaxRules.filter((rule) => rule.conversionRule.active)
         .length,
     },
     crm: {
@@ -1205,7 +1393,9 @@ export default async function IntegrationsPage({
         editAction={updateWhatsappConnectionAction}
         loadEditAction={loadWhatsappConnectionForEditAction}
         deleteAction={deleteWhatsappConnectionAction}
+        configureWebhookAction={configureWahaWebhookAction}
         licenseLocked={licenseLocked}
+        activities={whatsappConnectionActivities}
       />
     );
   }
@@ -1244,13 +1434,132 @@ export default async function IntegrationsPage({
         createChannelAction={createInboundWebhookChannelAction}
         setChannelStatusAction={setInboundWebhookChannelStatusAction}
         saveRoutesAction={saveInboundWebhookChannelRoutesAction}
+        updateGoHighLevelTokenAction={
+          updateInboundWebhookGoHighLevelTokenAction
+        }
         licenseLocked={licenseLocked}
+        instanceActivities={whatsappConnectionActivities}
       />
     );
   }
 
   const hasWhatsappNumber = inboundConnections.length > 0;
-  const paytPanel = (
+  const automationUrlsPanel = (provider: "unnichat" | "umbler") =>
+    singleUrlEnabled ? (
+      <div className="integration-modal-stack">
+        <AutomationEventUrlsPanel
+          provider={provider}
+          endpoints={singleUrlEndpoints.filter(
+            (endpoint) => endpoint.provider === provider,
+          )}
+          unattributed={singleUrlData.unattributed[provider]}
+          legacyUrls={legacyUrlsFor(singleUrlLegacy, provider)}
+          ruleEvents={ruleEventsFor(`automation_${provider}`)}
+          canManage={canManageSingleUrl}
+          licenseLocked={licenseLocked}
+          actions={singleUrlActions}
+          numberNames={singleUrlNumberNames}
+        />
+        {inboundPanel(provider)}
+      </div>
+    ) : (
+      inboundPanel(provider)
+    );
+  // Fase 6.8 (porte do #183): ROI Chat, uma conexão por número; a URL de
+  // cada número recebe a entrada do lead E a compra (regra "Compra no ROI
+  // Chat"). Produção direta: nasce enviando, sem passo de liberação.
+  const roichatPanel = (
+    <div className="integration-modal-stack">
+      <div className="integration-modal-note">
+        <strong>Uma URL por número, para a entrada e a compra</strong>
+        <p className="muted">
+          Crie uma conexão para cada número do ROI Chat e cadastre a URL dele
+          no ROI Chat. A mesma URL recebe a entrada do lead que veio do anúncio
+          e a compra (com <code>event_name: "Purchase"</code>, valor e moeda).
+          A compra vira conversão pela regra “Compra no ROI Chat”, em
+          Conversões. Com a rota Meta do número configurada, tudo já segue
+          para a Meta.
+        </p>
+      </div>
+      {inboundPanel("roichat", {
+        scopeDescription:
+          "Informe o nome e o número, gere a URL do número e cadastre-a no ROI Chat.",
+      })}
+    </div>
+  );
+  // GoHighLevel (porte do SaaS e279af76): a conexão recebe a entrada do lead
+  // (Workflow da localização); as etapas do Workflow enviam conversões pela
+  // URL de cada regra "Etapa no GoHighLevel" (mesmo modelo do Unnichat).
+  const goHighLevelPanel = (
+    <div className="integration-modal-stack">
+      <div className="integration-modal-note">
+        <strong>Entrada do lead e conversões das etapas do Workflow</strong>
+        <p className="muted">
+          Crie uma conexão por localização do GoHighLevel, com o ID da
+          localização e o WhatsApp do cliente. A URL da conexão recebe a
+          entrada do lead que veio do anúncio. Para enviar as etapas do
+          Workflow como conversão (Lead, lead qualificado ou compra), crie uma
+          regra “Etapa no GoHighLevel” em Conversões: cada regra tem a própria
+          URL, que você cola na ação Webhook (POST) do Workflow. Só conta o
+          contato que veio de um anúncio. Com o token do GoHighLevel salvo na
+          conexão, a regra também pode converter pela etapa do pipeline da
+          oportunidade.
+        </p>
+      </div>
+      {inboundPanel("gohighlevel")}
+    </div>
+  );
+  const paytRulesBlock = (
+    <div className="integration-modal-note">
+      <strong>Regras de venda</strong>
+      <p className="muted">
+        Crie uma regra por evento (compra aprovada, Pix/boleto gerado,
+        carrinho abandonado), para todos os números ou só para alguns, e, se
+        quiser, só para certos produtos. A venda segue para a regra do número
+        por onde o comprador chegou.
+      </p>
+      {hasWhatsappNumber ? (
+        <Link
+          className="button primary"
+          href={
+            paytRules.length > 0
+              ? "/conversions"
+              : "/conversions?nova=automation_payt"
+          }
+        >
+          {paytRules.length > 0
+            ? "Gerenciar regras da Payt"
+            : "Criar regra de venda da Payt"}
+        </Link>
+      ) : (
+        <>
+          <p className="muted">
+            Antes, conecte um número de WhatsApp para saber de qual anúncio veio
+            cada comprador.
+          </p>
+          <a className="button" href="#integracao-whatsapp">
+            Ir para WhatsApp
+          </a>
+        </>
+      )}
+    </div>
+  );
+  const paytPanel = singleUrlEnabled ? (
+    <div className="integration-modal-stack">
+      <PaytSingleUrlPanel
+        endpoint={paytIntegrationUrl}
+        products={singleUrlData.paytProducts}
+        unattributed={singleUrlData.unattributed.payt}
+        legacyUrls={legacyUrlsFor(singleUrlLegacy, "payt")}
+        ruleEvents={ruleEventsFor("automation_payt")}
+        canManage={canManageSingleUrl}
+        licenseLocked={licenseLocked}
+        actions={singleUrlActions}
+        numberNames={singleUrlNumberNames}
+      />
+      {paytRulesBlock}
+    </div>
+  ) : (
     <div className="integration-modal-stack">
       <div className="integration-modal-note">
         <strong>
@@ -1274,8 +1583,8 @@ export default async function IntegrationsPage({
             única vez.
           </li>
           <li>
-            A regra começa em observação; ative o envio quando conferir as
-            primeiras vendas.
+            A regra já começa enviando: cada venda reconhecida vai para a Meta
+            pelo destino do número do comprador.
           </li>
         </ol>
         {hasWhatsappNumber ? (
@@ -1306,17 +1615,183 @@ export default async function IntegrationsPage({
     </div>
   );
 
+  // Fase 6.5: Braip, mesma base da Payt. Só pela URL única da conta (não há
+  // URL por regra); o leitor já entra em uso, nada a liberar.
+  const braipRulesLink = hasWhatsappNumber ? (
+    <Link
+      className="button primary"
+      href={
+        braipRules.length > 0
+          ? "/conversions"
+          : "/conversions?nova=automation_braip"
+      }
+    >
+      {braipRules.length > 0
+        ? "Gerenciar regras da Braip"
+        : "Criar regra de venda da Braip"}
+    </Link>
+  ) : (
+    <>
+      <p className="muted">
+        Antes, conecte um número de WhatsApp para saber de qual anúncio veio
+        cada comprador.
+      </p>
+      <a className="button" href="#integracao-whatsapp">
+        Ir para WhatsApp
+      </a>
+    </>
+  );
+  const braipPanel = singleUrlEnabled ? (
+    <div className="integration-modal-stack">
+      <SalesPlatformSingleUrlPanel
+        provider="braip"
+        endpoint={braipIntegrationUrl}
+        products={singleUrlData.braipProducts}
+        unattributed={singleUrlData.unattributed.braip}
+        legacyUrls={legacyUrlsFor(singleUrlLegacy, "braip")}
+        ruleEvents={ruleEventsFor("automation_braip")}
+        canManage={canManageSingleUrl}
+        licenseLocked={licenseLocked}
+        actions={singleUrlActions}
+        numberNames={singleUrlNumberNames}
+      />
+      <div className="integration-modal-note">
+        <strong>Regras de venda</strong>
+        <p className="muted">
+          Crie uma regra por evento (compra aprovada, boleto/Pix gerado,
+          checkout abandonado), para todos os números ou só para alguns, e, se
+          quiser, só para certos produtos. A regra já começa enviando: a venda
+          segue para a regra do número por onde o comprador chegou.
+        </p>
+        {braipRulesLink}
+      </div>
+    </div>
+  ) : (
+    <div className="integration-modal-stack">
+      <div className="integration-modal-note">
+        <strong>Como funciona</strong>
+        <p className="muted">
+          A Braip avisa cada venda numa URL única da conta. Essa URL só existe
+          com os webhooks de entrada e as regras de conversão ligados nesta
+          instalação; peça a quem administra a instalação para conferir.
+        </p>
+        {braipRulesLink}
+      </div>
+    </div>
+  );
+
+  // Fase 6.7: Yampi, mesma base da Braip. Só pela URL única da conta (não há
+  // URL por regra); o leitor já entra em uso, nada a liberar. Liberada para
+  // todos os workspaces.
+  const yampiRulesLink = hasWhatsappNumber ? (
+    <Link
+      className="button primary"
+      href={
+        yampiRules.length > 0
+          ? "/conversions"
+          : "/conversions?nova=automation_yampi"
+      }
+    >
+      {yampiRules.length > 0
+        ? "Gerenciar regras da Yampi"
+        : "Criar regra de venda da Yampi"}
+    </Link>
+  ) : (
+    <>
+      <p className="muted">
+        Antes, conecte um número de WhatsApp para saber de qual anúncio veio
+        cada comprador.
+      </p>
+      <a className="button" href="#integracao-whatsapp">
+        Ir para WhatsApp
+      </a>
+    </>
+  );
+  const yampiPanel = singleUrlEnabled ? (
+    <div className="integration-modal-stack">
+      <SalesPlatformSingleUrlPanel
+        provider="yampi"
+        endpoint={yampiIntegrationUrl}
+        products={singleUrlData.yampiProducts}
+        unattributed={singleUrlData.unattributed.yampi}
+        legacyUrls={legacyUrlsFor(singleUrlLegacy, "yampi")}
+        ruleEvents={ruleEventsFor("automation_yampi")}
+        canManage={canManageSingleUrl}
+        licenseLocked={licenseLocked}
+        actions={singleUrlActions}
+        numberNames={singleUrlNumberNames}
+      />
+      <div className="integration-modal-note">
+        <strong>Regras de venda</strong>
+        <p className="muted">
+          Crie uma regra por evento (pedido pago, pedido aguardando pagamento,
+          carrinho abandonado), para todos os números ou só para alguns, e, se
+          quiser, só para certos produtos. A regra já começa enviando: a venda
+          segue para a regra do número por onde o comprador chegou.
+        </p>
+        {yampiRulesLink}
+      </div>
+    </div>
+  ) : (
+    <div className="integration-modal-stack">
+      <div className="integration-modal-note">
+        <strong>Como funciona</strong>
+        <p className="muted">
+          A Yampi avisa cada venda numa URL única da conta. Essa URL só existe
+          com os webhooks de entrada e as regras de conversão ligados nesta
+          instalação; peça a quem administra a instalação para conferir.
+        </p>
+        {yampiRulesLink}
+      </div>
+    </div>
+  );
+
+  // XMAX CRM: a regra (uma por evento) gera a URL que a automação da XMAX
+  // chama. `?nova=automation_xmax` abre o fluxo de nova regra já na XMAX.
+  const xmaxRulesHref =
+    xmaxRules.length > 0 ? "/conversions" : "/conversions?nova=automation_xmax";
+  const xmaxPanel = (
+    <div className="integration-modal-stack">
+      <div className="integration-modal-note">
+        <strong>
+          {xmaxRules.length > 0
+            ? `${xmaxRules.length} ${xmaxRules.length === 1 ? "regra configurada" : "regras configuradas"}`
+            : "Como funciona"}
+        </strong>
+        <p className="muted">
+          A XMAX não tem conexão própria. Ela funciona por regra em Conversões:
+          quando a oportunidade entra numa etapa, a automação da XMAX chama a
+          URL da regra e o contato que veio do anúncio vira conversão.
+        </p>
+        <ol className="muted">
+          <li>Crie uma regra por evento, em Conversões.</li>
+          <li>Copie a URL da regra.</li>
+          <li>
+            No CRM da XMAX, na automação &ldquo;oportunidade entrou na
+            etapa&rdquo;, chame essa URL (POST).
+          </li>
+        </ol>
+        <XmaxPayloadExample />
+        <Link className="button primary" href={xmaxRulesHref}>
+          {xmaxRules.length > 0
+            ? "Gerenciar regras da XMAX"
+            : "Configurar regra da XMAX"}
+        </Link>
+      </div>
+    </div>
+  );
+
   const uazapiPanel = (
     <div className="integration-modal-stack">
       {whatsappProviderPanel("uazapi_byo")}
       {!usesExternalWhatsapp ? (
         <div className="surface-panel whatsapp-instance-panel">
           <span className="eyebrow">Instância por variável de ambiente</span>
-          <h2>Instancia Uazapi (BYO)</h2>
+          <h2>Instância Uazapi (BYO)</h2>
           <p className="muted">
-            Esta edicao tambem le uma instancia Uazapi configurada por variavel
-            de ambiente (UAZAPI_BASE_URL/UAZAPI_TOKEN). Nao ha marketplace de
-            instancias nem cobranca dentro do painel.
+            Esta edição também lê uma instância Uazapi configurada pelo
+            administrador na configuração da API. Não há marketplace de
+            instâncias nem cobrança dentro do painel.
           </p>
           <div className="metric-grid compact">
             <div className="metric-card">
@@ -1339,7 +1814,7 @@ export default async function IntegrationsPage({
             </div>
           </div>
           {legacyWhatsappInstancesResult.state === "error" ? (
-            <p className="muted">Nao foi possivel carregar instancias.</p>
+            <p className="muted">Não foi possível carregar instâncias.</p>
           ) : legacyWhatsappInstances.length > 0 ? (
             <div className="inbound-connection-list">
               {legacyWhatsappInstances.map((instance) => (
@@ -1357,7 +1832,7 @@ export default async function IntegrationsPage({
         ? inboundPanel("uazapi", {
             allowCreate: false,
             scopeDescription:
-              "Conexoes recebidas da Uazapi: confira os numeros e escolha quais canais enviam conversoes.",
+              "Conexões recebidas da Uazapi: confira os números e escolha quais canais enviam conversões.",
           })
         : null}
     </div>
@@ -1394,7 +1869,7 @@ export default async function IntegrationsPage({
                     : metaConnectionTitle(metaStatus)}
                 </strong>
                 <p className="muted">
-                  Use o OAuth oficial para autorizar BM, contas de anuncio e
+                  Use o OAuth oficial para autorizar BM, contas de anúncio e
                   Pixels. O token nasce no backend e fica criptografado.
                 </p>
               </div>
@@ -1417,28 +1892,28 @@ export default async function IntegrationsPage({
                     </form>
                   ) : (
                     <span className="action-note warn">
-                      Permissoes temporariamente indisponiveis. A API validara a
-                      acao ao continuar.
+                      Permissões temporariamente indisponíveis. A API validara a
+                      ação ao continuar.
                     </span>
                   )}
                 </div>
               ) : (
                 <span className="event-chip warn">
                   {workspacePermissionsUnavailable
-                    ? "permissoes indisponiveis"
-                    : "sem permissao"}
+                    ? "permissões indisponíveis"
+                    : "sem permissão"}
                 </span>
               )}
             </div>
           ) : manualEnabled ? (
             <div className="connection-callout integration-meta-manual">
               <div>
-                <span className="micro-label">Conexao manual Meta</span>
+                <span className="micro-label">Conexão manual Meta</span>
                 <strong>Configure a estrutura Meta manualmente</strong>
                 <p className="muted">
-                  Use o App ID e o token permanente do usuario do sistema.
-                  Depois informe manualmente o BM, Pixel, Pagina e conta de
-                  anuncios.
+                  Use o App ID e o token permanente do usuário do sistema.
+                  Depois informe manualmente o BM, Pixel, Página e conta de
+                  anúncios.
                 </p>
               </div>
             </div>
@@ -1446,12 +1921,12 @@ export default async function IntegrationsPage({
             <div className="connection-callout integration-meta-unavailable">
               <div>
                 <span className="micro-label">
-                  Configuracao Meta indisponivel
+                  Configuração Meta indisponível
                 </span>
-                <strong>Nao foi possivel confirmar os modos de conexao</strong>
+                <strong>Não foi possível confirmar os modos de conexão</strong>
                 <p className="muted">
-                  Tente novamente quando a configuracao da Meta estiver
-                  disponivel.
+                  Tente novamente quando a configuração da Meta estiver
+                  disponível.
                 </p>
               </div>
             </div>
@@ -1462,8 +1937,8 @@ export default async function IntegrationsPage({
                 <span className="micro-label">Conta Meta</span>
                 <strong>Trocar conta Meta</strong>
                 <p className="muted">
-                  Aguarde a confirmacao das permissoes para trocar a conta. A
-                  API validara a acao antes de qualquer alteracao.
+                  Aguarde a confirmação das permissões para trocar a conta. A
+                  API validara a ação antes de qualquer alteração.
                 </p>
               </div>
             </div>
@@ -1543,11 +2018,11 @@ export default async function IntegrationsPage({
                     ? `${metaManualResult.data?.destinations.length ?? 0} por BM`
                     : metaAssets?.conversionDestination
                       ? statusLabel(metaAssets.conversionDestination.status)
-                      : "Nao configurado"}
+                      : "Não configurado"}
               </strong>
             </div>
             <div className="metric-card">
-              <span className="micro-label">Contas em relatorios</span>
+              <span className="micro-label">Contas em relatórios</span>
               <strong>
                 {manualConfigured
                   ? manualActiveReportingAccounts
@@ -1572,12 +2047,12 @@ export default async function IntegrationsPage({
                   <span className="eyebrow">
                     {oauthAdvancedEnabled
                       ? "Rota de retorno"
-                      : "Destino de conversao"}
+                      : "Destino de conversão"}
                   </span>
                   <h2>
                     {oauthAdvancedEnabled
-                      ? "Pixel e Pagina do destino principal"
-                      : "Pixel e Pagina Facebook principal"}
+                      ? "Pixel e Página do destino principal"
+                      : "Pixel e Página Facebook principal"}
                   </h2>
                 </div>
                 <div className="metric-grid compact">
@@ -1592,12 +2067,12 @@ export default async function IntegrationsPage({
                   </div>
                   <div className="metric-card">
                     <span className="micro-label">
-                      Pagina Facebook principal
+                      Página Facebook principal
                     </span>
                     <strong>
-                      <PresentationMask placeholder="Pagina oculta">
+                      <PresentationMask placeholder="Página oculta">
                         {metaAssets.conversionDestination?.pageName ??
-                          "Sem Pagina"}
+                          "Sem Página"}
                       </PresentationMask>
                     </strong>
                   </div>
@@ -1606,7 +2081,7 @@ export default async function IntegrationsPage({
                     <strong>
                       {metaAssets.conversionDestination
                         ? statusLabel(metaAssets.conversionDestination.status)
-                        : "Nao configurado"}
+                        : "Não configurado"}
                     </strong>
                   </div>
                 </div>
@@ -1619,12 +2094,12 @@ export default async function IntegrationsPage({
                 ) : !oauthAdvancedEnabled ? (
                   <p className="muted">
                     {workspacePermissionsUnavailable
-                      ? "Nao foi possivel confirmar as permissoes agora."
-                      : "Sem permissao para alterar destino Meta"}
+                      ? "Não foi possível confirmar as permissões agora."
+                      : "Sem permissão para alterar destino Meta"}
                   </p>
                 ) : (
                   <p className="muted">
-                    O roteamento por BM esta ativo. Este destino volta a ser
+                    O roteamento por BM está ativo. Este destino volta a ser
                     usado somente ao escolher Usar destino principal.
                   </p>
                 )}
@@ -1633,8 +2108,8 @@ export default async function IntegrationsPage({
               {!oauthAdvancedEnabled ? (
                 <div className="meta-config-section">
                   <div>
-                    <span className="eyebrow">Contas para relatorios</span>
-                    <h2>Contas Meta sincronizadas nos relatorios</h2>
+                    <span className="eyebrow">Contas para relatórios</span>
+                    <h2>Contas Meta sincronizadas nos relatórios</h2>
                   </div>
                   {canManageIntegrations ? (
                     <MetaReportingAccountsForm
@@ -1642,12 +2117,15 @@ export default async function IntegrationsPage({
                       action={saveMetaReportingAccount}
                       loadBusinessAssetsAction={loadMetaBusinessReportingAssets}
                       statusAction={setMetaReportingAccountStatus}
+                      simulateDeactivationAction={
+                        simulateMetaAccountDeactivationAction
+                      }
                     />
                   ) : (
                     <p className="muted">
                       {workspacePermissionsUnavailable
-                        ? "Nao foi possivel confirmar as permissoes agora."
-                        : "Sem permissao para alterar contas de relatorio"}
+                        ? "Não foi possível confirmar as permissões agora."
+                        : "Sem permissão para alterar contas de relatório"}
                     </p>
                   )}
                 </div>
@@ -1656,17 +2134,18 @@ export default async function IntegrationsPage({
           ) : null}
           <p className="muted integration-domain-note">
             {oauthAdvancedEnabled
-              ? "A conexao Meta fica protegida no backend. Cada conta ativa usa o Pixel e a Pagina vinculados a sua BM."
-              : "A conexao Meta fica protegida no backend. Esta tela mostra apenas o destino principal e as contas ativas usadas nos relatorios."}
+              ? "A conexão Meta fica protegida no backend. Cada conta ativa usa o Pixel e a Página vinculados a sua BM."
+              : "A conexão Meta fica protegida no backend. Esta tela mostra apenas o destino principal e as contas ativas usadas nos relatórios."}
           </p>
     </div>
   );
 
-  // WAHA, Z-API and NOD API are "Em breve": no new connections, but a workspace
+  // Z-API and NOD API are "Em breve": no new connections, but a workspace
   // that already has one keeps managing it (existing data is never hidden).
+  // WAHA (GoWS) is released: its panel mounts even without a connection.
   const comingSoonPanels: Partial<Record<IntegrationProviderId, ReactNode>> =
     {};
-  for (const provider of ["waha", "zapi", "nod_api"] as const) {
+  for (const provider of ["zapi", "nod_api"] as const) {
     if (
       whatsappConnectionsResult.data.some(
         (connection) => connection.provider === provider,
@@ -1678,13 +2157,19 @@ export default async function IntegrationsPage({
 
   const panels: Partial<Record<IntegrationProviderId, ReactNode>> = {
     uazapi_byo: uazapiPanel,
+    waha: whatsappProviderPanel("waha"),
     ...comingSoonPanels,
     meta_cloud: inboundPanel("meta_cloud"),
-    umbler: inboundPanel("umbler"),
+    roichat: roichatPanel,
+    gohighlevel: goHighLevelPanel,
+    umbler: automationUrlsPanel("umbler"),
     gupshup: inboundPanel("gupshup"),
     data_crazy: inboundPanel("data_crazy"),
-    unnichat: inboundPanel("unnichat"),
+    unnichat: automationUrlsPanel("unnichat"),
     payt: paytPanel,
+    braip: braipPanel,
+    yampi: yampiPanel,
+    xmax: xmaxPanel,
     meta: metaPanel,
     kommo:
       workspace && kommoViewerId && canManageKommo ? (
@@ -1695,6 +2180,7 @@ export default async function IntegrationsPage({
             connections={kommoSettings.connections}
             loadState={kommoSettings.state}
             allChannels={allInboundChannels}
+            channelsUnavailable={inboundChannelsUnavailable}
             canManage={canManageKommo}
             licenseLocked={licenseLocked}
           />
@@ -1713,6 +2199,7 @@ export default async function IntegrationsPage({
             connections={pipedriveSettings.connections}
             loadState={pipedriveSettings.state}
             allChannels={allInboundChannels}
+            channelsUnavailable={inboundChannelsUnavailable}
             canManage={canManageKommo}
             licenseLocked={licenseLocked}
           />
@@ -1749,15 +2236,15 @@ export default async function IntegrationsPage({
       {inboundErrorBanner}
       {usesExternalWhatsapp ? (
         <div className="surface-panel whatsapp-instance-panel">
-          <span className="eyebrow">Integracao externa MySQL</span>
-          <h2>Dados recebidos por integracao externa do MySQL</h2>
+          <span className="eyebrow">Integração externa MySQL</span>
+          <h2>Dados recebidos por integração externa do MySQL</h2>
           <p className="muted">
-            Esta fonte e monitorada pelo conector externo; nao ha instancia ou
-            cobranca para configurar neste painel.
+            Esta fonte é monitorada pelo conector externo; não há instância ou
+            cobrança para configurar neste painel.
           </p>
           <div className="metric-grid compact">
             <div className="metric-card">
-              <span className="micro-label">Ultima sincronizacao</span>
+              <span className="micro-label">Última sincronização</span>
               <strong>
                 {sourceSyncLabel(pipeline?.whatsappSource?.lastSyncCompletedAt)}
               </strong>
@@ -1776,38 +2263,42 @@ export default async function IntegrationsPage({
     </>
   );
 
+  // Formulários de regra oferecem "Padrão do workspace (X)" e as moedas padrão
+  // dos CRMs. Lido por último para manter a ordem das requisições anteriores.
+  const currencySettings = await getWorkspaceCurrencySettings();
+
   return (
+    <WorkspaceCurrencyProvider currency={currencySettings?.conversionCurrency}>
     <section className="page-stack page-standard integrations-page">
-      <header className="page-header">
-        <div>
-          <span className="eyebrow">Integracoes</span>
-          <h1>Central de integracoes</h1>
-          <p>
-            {usesExternalWhatsapp
-              ? "Acompanhe a origem das conversas, as contas Meta, o CRM e o caminho dos eventos desta conta."
-              : "Conecte seus numeros de WhatsApp, plataformas de atendimento, CRM e a conta de anuncios. Clique em um card para conectar ou gerenciar."}
-          </p>
-        </div>
+      <PageBar
+        title="Integrações"
+        helpLabel="Sobre as integrações"
+        help={
+          usesExternalWhatsapp
+            ? "Acompanhe a origem das conversas, as contas Meta, o CRM e o caminho dos eventos desta conta."
+            : "Conecte seus números de WhatsApp, plataformas de atendimento, CRM e a conta de anúncios. Clique em um card para conectar ou gerenciar."
+        }
+      >
         {isPlatformOperator ? (
-          <div className="header-actions">
+          <>
             <span
               className={`status-chip${hasIntegrationError ? " warn" : ""}`}
             >
-              {hasIntegrationError ? "API indisponivel" : "API conectada"}
+              {hasIntegrationError ? "API indisponível" : "API conectada"}
             </span>
             <span className="status-chip">
               {integrations.length} provedores
             </span>
-          </div>
+          </>
         ) : null}
-      </header>
+      </PageBar>
 
       {workspacePermissionsUnavailable ? (
         <div className="feedback-banner warn" role="alert">
-          <strong>Permissoes temporariamente indisponiveis</strong>
+          <strong>Permissões temporariamente indisponíveis</strong>
           <span>
-            Nao foi possivel confirmar as permissoes agora. A API validara a
-            acao ao continuar.
+            Não foi possível confirmar as permissões agora. A API validara a
+            ação ao continuar.
           </span>
           <a className="button" href="/integrations">
             Tentar novamente
@@ -1820,7 +2311,7 @@ export default async function IntegrationsPage({
           <summary>
             <span>
               <Activity size={17} aria-hidden="true" />
-              Saude tecnica dos provedores
+              Saúde técnica dos provedores
             </span>
             <small>{integrations.length} provedores monitorados</small>
           </summary>
@@ -1839,7 +2330,7 @@ export default async function IntegrationsPage({
                   </div>
                   <p className="muted">{item.description}</p>
                   <button className="button" type="button">
-                    Ver diagnostico
+                    Ver diagnóstico
                   </button>
                 </article>
               ))
@@ -1847,19 +2338,19 @@ export default async function IntegrationsPage({
               <article className="integration-card">
                 <span className="status-chip warn">
                   {healthResult.state === "error"
-                    ? "API indisponivel"
+                    ? "API indisponível"
                     : "Sem provedores"}
                 </span>
                 <div>
-                  <span className="micro-label">Integracoes</span>
+                  <span className="micro-label">Integrações</span>
                   <strong>
                     {healthResult.state === "error"
-                      ? "Nao foi possivel carregar integracoes"
-                      : "Nenhuma integracao retornada"}
+                      ? "Não foi possível carregar integrações"
+                      : "Nenhuma integração retornada"}
                   </strong>
                 </div>
                 <p className="muted">
-                  A lista sera preenchida somente com provedores retornados pelo
+                  A lista será preenchida somente com provedores retornados pelo
                   backend.
                 </p>
               </article>
@@ -1877,11 +2368,24 @@ export default async function IntegrationsPage({
           waha: [rulesLink],
           zapi: [rulesLink],
           meta_cloud: [rulesLink],
+          roichat: [rulesLink],
+          gohighlevel: [rulesLink],
           umbler: [rulesLink],
           gupshup: [rulesLink],
           data_crazy: [rulesLink],
           unnichat: [rulesLink],
           payt: [rulesLink],
+          braip: [rulesLink],
+          yampi: [rulesLink],
+          xmax: [
+            {
+              label:
+                xmaxRules.length > 0
+                  ? "Gerenciar regras da XMAX"
+                  : "Configurar regra da XMAX",
+              href: xmaxRulesHref,
+            },
+          ],
         }}
         tabIntro={{
           whatsapp: whatsappIntro,
@@ -1908,14 +2412,13 @@ export default async function IntegrationsPage({
       >
         <header className="integration-domain-heading">
           <div>
-            <span className="eyebrow">Pipeline de sinal</span>
             <h2 id="integration-flow-title">
-              Do clique no anuncio ao evento enviado
+              Do clique no anúncio ao evento enviado
             </h2>
             <p>
               {pipeline
                 ? `${pipeline.rangeLabel} com dados reais do workspace.`
-                : "Nao foi possivel carregar o pipeline operacional agora."}
+                : "Não foi possível carregar o pipeline operacional agora."}
             </p>
           </div>
           <span className="status-chip">
@@ -1928,9 +2431,9 @@ export default async function IntegrationsPage({
           <p className="muted integration-flow-note">
             {pipeline
               ? `${pipeline.rangeLabel} com dados reais do workspace.`
-              : "Nao foi possivel carregar o pipeline operacional agora."}
+              : "Não foi possível carregar o pipeline operacional agora."}
           </p>
-          <div className="funnel-row" aria-label="Pipeline das integracoes">
+          <div className="funnel-row" aria-label="Pipeline das integrações">
             {pipeline?.stages.length ? (
               pipeline.stages.map((stage) => (
                 <div className="funnel-step" key={stage.key}>
@@ -1951,7 +2454,7 @@ export default async function IntegrationsPage({
                 <span>Pipeline</span>
                 <strong>
                   {pipelineResult.state === "error"
-                    ? "API indisponivel"
+                    ? "API indisponível"
                     : "Aguardando eventos reais"}
                 </strong>
                 <div className="signal-bar">
@@ -1963,5 +2466,6 @@ export default async function IntegrationsPage({
         </div>
       </section>
     </section>
+    </WorkspaceCurrencyProvider>
   );
 }

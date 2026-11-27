@@ -1,3 +1,5 @@
+import { BrandMark } from "../../../components/brand";
+import { getBrandConfig } from "../../../lib/brand";
 import { AccountActivationForm } from "../account-activation-form";
 
 type ActivationSearchParams = Record<string, string | string[] | undefined>;
@@ -24,14 +26,12 @@ export default async function AccountActivationPage({
           aria-labelledby="activation-token-title"
         >
           <div>
-            <span className="brand-mark" aria-hidden="true">
-              W
-            </span>
+            <BrandMark brand={getBrandConfig()} />
             <p className="eyebrow">Primeiro acesso</p>
-            <h1 id="activation-token-title">Link indisponivel</h1>
+            <h1 id="activation-token-title">Link indisponível</h1>
             <p>
-              Este link e invalido, expirou ou ja foi utilizado. Solicite um
-              novo envio ao responsavel pelo seu acesso.
+              Este link é inválido, expirou ou já foi utilizado. Solicite um
+              novo envio ao responsável pelo seu acesso.
             </p>
           </div>
 
@@ -50,13 +50,11 @@ export default async function AccountActivationPage({
     <main className="standalone-page login-page">
       <section className="login-panel" aria-labelledby="activation-title">
         <div>
-          <span className="brand-mark" aria-hidden="true">
-            W
-          </span>
+          <BrandMark brand={getBrandConfig()} />
           <p className="eyebrow">Primeiro acesso</p>
           <h1 id="activation-title">Crie sua senha</h1>
           <p>
-            Defina uma senha pessoal. Ao concluir, voce entrara diretamente no
+            Defina uma senha pessoal. Ao concluir, você entrara diretamente no
             workspace liberado para sua conta.
           </p>
         </div>

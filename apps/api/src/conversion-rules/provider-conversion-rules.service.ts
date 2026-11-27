@@ -1,3 +1,4 @@
+import { conversionSendingSwitchedOff } from "../config/deployment-config";
 import { effectiveInboundParserStatus } from "../inbound-webhooks/inbound-webhook-parser-eligibility";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -6,6 +7,7 @@ import {
   HttpException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from "@nestjs/common";
@@ -13,14 +15,19 @@ import { Prisma } from "@prisma/client";
 import {
   conversionEventCarriesValue,
   conversionEventNameSchema,
+  isSalesPlatformProvider,
   messagePhraseConfigKind,
-  paytSaleEventNames,
+  salesPlatformEventNames,
+  salesPlatformLabels,
   providerConversionRuleIdempotentCreateInputSchema,
   providerConversionTechnicalDeliveryStateSchema,
   providerRuleCreateRequestKeySchema,
   readMessagePhraseConfig,
 } from "@wpptrack/shared";
+import { GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION } from "../inbound-webhooks/providers/gohighlevel/gohighlevel-automation-v2.parser";
 import type {
+  GhlStageFilterDto,
+  SalesPlatformProviderDto,
   MessagePhraseConfigDto,
   MessagePhraseValueModeDto,
   ProviderConversionCatalogDto,
@@ -35,7 +42,11 @@ import type {
   ProviderConversionRuleExecutionAuditQueryDto,
   ProviderConversionRuleCapabilitiesDto,
   ProviderConversionRuleDto,
+  ProviderConversionRuleBulkRemoveResultDto,
   ProviderConversionRuleIdempotentCreateResultDto,
+  ProviderConversionRuleNumberActivationResultDto,
+  ProviderConversionRulePendingNumberDto,
+  ProviderConversionRulePendingNumberReasonDto,
   ProviderConversionRuleScopeDto,
   ProviderConversionRuleUnifyCandidatesDto,
   ProviderConversionRuleUnifyInputDto,
@@ -60,12 +71,39 @@ import {
   providerRuleCreateLockId,
 } from "./provider-rule-create-intent";
 import {
+  activationErrorCode,
+  channelConnectable,
+  GLOBAL_AUTO_ACTIVATED_ACTION,
+  GLOBAL_AUTO_ACTIVATION_BACKOFF_MS,
+  GLOBAL_RULE_CASCADE_LIMIT,
+  OPERATOR_CHANNEL_ACTIONS,
+  OPERATOR_CONNECTION_ACTIONS,
+  pendingChannelSelect,
+  type PendingChannelRow,
+  pendingNumberState,
+  pendingReasonFromError,
+} from "./provider-rule-global-activation";
+import {
+  BLOCKED_REPROCESS_SCAN_LIMIT,
+  BLOCKED_REPROCESS_WINDOW_DAYS,
+  blockedReprocessCutoff,
+  blockedReprocessWhere,
+  findReprocessableExecutions,
+  partitionAlreadyConverted,
+  ruleAcceptsReprocess,
+} from "./provider-rule-blocked-reprocess";
+import { InboundWebhookMetaRouteReaderService } from "../inbound-webhooks/inbound-webhook-meta-route-reader.service";
+import { isBridgedWhatsappProvider } from "../inbound-webhooks/bridged-whatsapp-providers";
+import {
   listWorkspaceScopeChannels,
   PROVIDER_RULE_GLOBAL_PRECEDENCE,
   providerRuleCapabilities,
   providerRuleChannelProviders,
   scanWorkspaceScopeChannels,
   providerRuleCoversChannel,
+  providerRuleGateConnectionId,
+  providerRuleIsSalesPlatform,
+  providerRuleNumberGateConnectionId,
   providerRuleOrigin,
   providerRuleOriginRequiresConnection,
   providerRuleOriginUnifiable,
@@ -75,11 +113,30 @@ import {
   type ProviderRuleOrigin,
   type ScopedChannel,
   type ScopedProviderRule,
+  WHATSAPP_CHANNEL_PROVIDERS,
 } from "./provider-rule-scope";
+import {
+  assertWebhookCreate,
+  assertWebhookEventFree,
+  assertWebhookUpdate,
+  isWebhookRule,
+  webhookFamilyProviderOf,
+  lockWebhookRules,
+} from "./webhook-rule-policy";
+import {
+  readWebhookValueSource,
+  webhookRuleConfig,
+} from "../inbound-webhooks/providers/webhook/webhook-automation-v1.parser";
+import {
+  LEAD_SUBMITTED_AWAITING_RULE_DAYS,
+  LEAD_SUBMITTED_AWAITING_RULE_SCAN,
+  LEAD_SUBMITTED_DEFERRED_TO_RULE,
+  leadSubmittedRuleOverrideEnabled,
+} from "./lead-submitted-rule-override";
 
 const ruleNotFoundMessage = "Regra de conversao do provedor nao encontrada";
 const connectionNotFoundMessage = "Conexao nao encontrada";
-const endpointNotFoundMessage = "Endpoint de automacao nao encontrado";
+const endpointNotFoundMessage = "Endpoint de automação não encontrado";
 
 const providerRuleInclude = {
   conversionRule: true,
@@ -87,6 +144,17 @@ const providerRuleInclude = {
   parserRelease: true,
   channels: {
     orderBy: { createdAt: "asc" },
+    // "Número removido": whether the chosen number still exists (its
+    // connection, and in the nod the WhatsApp connection of a Uazapi/WAHA
+    // bridge, which Integrations "removes" by suspending it).
+    include: {
+      channel: {
+        select: {
+          connection: { select: { removedAt: true } },
+          whatsappInstance: { select: { status: true } },
+        },
+      },
+    },
   },
   endpoint: true,
   catalog: {
@@ -117,8 +185,201 @@ type ScopeInfo = {
   observationCanonicalChannels: Array<{ canonicalChannelId: string; productionChannelIds: string[] }>;
 };
 
+/** Umbler/Unnichat automations: "Unificar" folds them per provider + event. */
+function isUnifiableAutomationOrigin(
+  origin: ProviderRuleOrigin | null | undefined,
+): boolean {
+  return origin === "automation_unnichat" || origin === "automation_umbler";
+}
+
+/**
+ * Origins that may take "Todos os numeros da <plataforma> (todas as
+ * conexoes)": the unifiable automations plus the ROI Chat purchase (one
+ * connection per number). ROI Chat is new, so it has no legacy per-connection
+ * duplicates to "Unificar". GoHighLevel (one connection per location) is new
+ * too: its rule is born for every GHL location of the workspace.
+ */
+function supportsCrossConnectionScope(
+  origin: ProviderRuleOrigin | null | undefined,
+): boolean {
+  return (
+    isUnifiableAutomationOrigin(origin) ||
+    origin === "automation_roichat" ||
+    origin === "automation_gohighlevel"
+  );
+}
+
+/** Columns of the optional GoHighLevel "Pipeline + etapa" filter (null clears). */
+function ghlStageColumns(stage: GhlStageFilterDto | null) {
+  return {
+    ghlPipelineId: stage?.pipelineId ?? null,
+    ghlPipelineName: stage?.pipelineName ?? null,
+    ghlStageId: stage?.stageId ?? null,
+    ghlStageName: stage?.stageName ?? null,
+  };
+}
+
+/**
+ * Events a GoHighLevel rule WITHOUT the pipeline + stage filter (reader
+ * automation-v1) may convert. A rule with the filter (opportunity reader,
+ * automation-v2) takes every message-pixel event.
+ */
+const GOHIGHLEVEL_RULE_EVENTS: readonly string[] = [
+  "LeadSubmitted",
+  "QualifiedLead",
+  "Purchase",
+];
+
+/**
+ * "Numero removido": the rule can no longer receive anything because the
+ * number it belongs to was removed. Endpoint automations: their connection
+ * (anchor of the URL) was removed. Specific rules: every chosen number's
+ * connection was removed. Read-only: the rule itself is never changed here.
+ */
+export function providerRuleNumberRemoved(rule: {
+  scope?: string | null;
+  connectionId: string | null;
+  connection?: { provider: string; removedAt: Date | null } | null;
+  conversionRule: { triggerType: string; eventName: string };
+  parserRelease?: { provider: string } | null;
+  channels: ReadonlyArray<{
+    channel?: {
+      connection?: { removedAt: Date | null } | null;
+      whatsappInstance?: { status: string } | null;
+    } | null;
+  }>;
+}): boolean {
+  const origin = providerRuleOrigin({
+    conversionRule: rule.conversionRule,
+    parserRelease: rule.parserRelease ?? null,
+    connection: rule.connection ?? null,
+  });
+  if (
+    origin &&
+    providerRuleOriginRequiresConnection(origin) &&
+    rule.connectionId &&
+    rule.connection?.removedAt
+  )
+    return true;
+  if (providerRuleScope(rule) !== "specific_numbers") return false;
+  return (
+    rule.channels.length > 0 &&
+    rule.channels.every(
+      (scope) =>
+        Boolean(scope.channel?.connection?.removedAt) ||
+        // nod: a Uazapi/WAHA number deleted in Integrations (suspended).
+        scope.channel?.whatsappInstance?.status === "suspended",
+    )
+  );
+}
+
+/** The rule's own connection (anchor of its deliveries and URL) is live. */
+function unifyTargetAnchorLive(rule: PersistedProviderRule): boolean {
+  return Boolean(rule.connectionId && rule.connection && !rule.connection.removedAt);
+}
+
+/** An existing automation rule "todas as conexoes" that can be the target. */
+function unifyAutomationTargetEligible(rule: PersistedProviderRule): boolean {
+  return (
+    providerRuleScope(rule) === "all_numbers" &&
+    rule.crossConnectionScope === true &&
+    unifyTargetAnchorLive(rule) &&
+    Boolean(rule.endpoint)
+  );
+}
+
+/**
+ * Automation "Unificar" without a target yet: the requested rule that will
+ * become "todas as conexoes" (keeps its URL, history, value and mode). A
+ * live connection and URL first; an "all numbers" rule before a specific
+ * one; then the oldest.
+ */
+function automationPromotionTarget(
+  rules: readonly PersistedProviderRule[],
+): PersistedProviderRule | null {
+  return (
+    [...rules]
+      .filter((rule) => unifyTargetAnchorLive(rule) && rule.endpoint)
+      .sort((left, right) => {
+        const leftCross = left.crossConnectionScope === true ? 0 : 1;
+        const rightCross = right.crossConnectionScope === true ? 0 : 1;
+        if (leftCross !== rightCross) return leftCross - rightCross;
+        const leftGlobal = providerRuleScope(left) === "all_numbers" ? 0 : 1;
+        const rightGlobal = providerRuleScope(right) === "all_numbers" ? 0 : 1;
+        if (leftGlobal !== rightGlobal) return leftGlobal - rightGlobal;
+        return left.createdAt.getTime() - right.createdAt.getTime();
+      })[0] ?? null
+  );
+}
+
+/** What differs between automation rules being unified. */
+function unifyDifferences(
+  rules: readonly PersistedProviderRule[],
+): Array<"mode" | "value" | "currency" | "contentName"> {
+  const distinct = (values: unknown[]) => new Set(values.map((v) => v ?? null)).size > 1;
+  const result: Array<"mode" | "value" | "currency" | "contentName"> = [];
+  if (distinct(rules.map((rule) => rule.mode))) result.push("mode");
+  if (distinct(rules.map((rule) => rule.conversionRule.defaultValueCents)))
+    result.push("value");
+  if (distinct(rules.map((rule) => rule.conversionRule.defaultCurrency)))
+    result.push("currency");
+  if (distinct(rules.map((rule) => rule.conversionRule.defaultContentName)))
+    result.push("contentName");
+  return result;
+}
+
+function unifyMemberDto(rule: PersistedProviderRule) {
+  return {
+    ruleId: rule.id,
+    name: rule.conversionRule.name,
+    connectionId: rule.connectionId,
+    scope: providerRuleScope(rule),
+    crossConnectionScope: rule.crossConnectionScope === true,
+    mode: rule.mode,
+    defaultValueCents: rule.conversionRule.defaultValueCents ?? null,
+    defaultCurrency: rule.conversionRule.defaultCurrency ?? null,
+    defaultContentName: rule.conversionRule.defaultContentName ?? null,
+    numberRemoved: providerRuleNumberRemoved(rule),
+  };
+}
+
+type GlobalNumberActivation = {
+  channelId: string;
+  outcome: "promoted" | "already_live" | "pending";
+  reason: ProviderConversionRulePendingNumberReasonDto | null;
+  errorCode?: string;
+};
+
+/**
+ * Fase 6.5/6.7: a Braip or Yampi rule has no per-rule URL to reopen or rotate
+ * (the platform receives only through the workspace single URL).
+ */
+type SingleUrlOnlyPlatform = "braip" | "yampi";
+function isSingleUrlOnlyPlatform(
+  platform: string | null,
+): platform is SingleUrlOnlyPlatform {
+  return platform === "braip" || platform === "yampi";
+}
+function singleUrlOnlyMessage(platform: SingleUrlOnlyPlatform): string {
+  const name = salesPlatformLabels[platform];
+  return `A ${name} recebe só pela URL única da conta: gere, mostre ou gire a URL em Integrações → ${name}`;
+}
+const roichatNumberUrlOnlyMessage =
+  "O ROI Chat manda a compra pela URL de cada número: confira em Integrações → ROI Chat";
+
 @Injectable()
 export class ProviderConversionRulesService {
+  private readonly logger = new Logger(ProviderConversionRulesService.name);
+  /**
+   * Last FAILED automatic attempt per number (epoch ms), kept in memory by
+   * this API instance. The audit of a repeated failure is deduplicated, so
+   * the audit trail alone would pin the backoff to the FIRST failure and the
+   * number would be retried on every sweep after 6 h; this map makes the
+   * backoff follow the latest real attempt without writing more audit rows.
+   * Per instance and lost on restart: the durable audit stays the floor.
+   */
+  private readonly autoActivationFailures = new Map<string, number>();
+
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(RUNTIME_ENV) private readonly env: RuntimeEnv = process.env,
@@ -200,11 +461,21 @@ export class ProviderConversionRulesService {
       summary[statusCount.status] = statusCount._count._all;
       summary.total += statusCount._count._all;
     }
+    const blockedReprocess = await this.blockedReprocessSummary(
+      workspaceId,
+      rule,
+    );
+    const leadsAwaitingRule = await this.leadsAwaitingRuleSummary(
+      workspaceId,
+      rule,
+    );
 
     return {
       providerRuleId,
       eventName: conversionEventNameSchema.parse(rule.conversionRule.eventName),
       summary,
+      blockedReprocess,
+      ...(leadsAwaitingRule ? { leadsAwaitingRule } : {}),
       items: executions.map((execution) => {
         const lead = execution.leadId
           ? (leadsById.get(execution.leadId) ?? null)
@@ -250,6 +521,134 @@ export class ProviderConversionRulesService {
         totalItems,
         totalPages: Math.max(1, Math.ceil(totalItems / query.pageSize)),
       },
+    };
+  }
+
+  /**
+   * Tarefa 20 observability: entries deferred to THIS rule more than
+   * LEAD_SUBMITTED_AWAITING_RULE_DAYS ago whose lead still has no
+   * LeadSubmitted sent by a rule. Read-only (never sends anything); logged
+   * as `lead_submitted_awaiting_rule` for the backoffice. Flag off or another
+   * event: undefined, no query.
+   */
+  private async leadsAwaitingRuleSummary(
+    workspaceId: string,
+    rule: PersistedProviderRule,
+  ): Promise<ProviderConversionRuleExecutionAuditDto["leadsAwaitingRule"]> {
+    if (
+      !leadSubmittedRuleOverrideEnabled(this.env) ||
+      rule.conversionRule.eventName !== "LeadSubmitted"
+    )
+      return undefined;
+    const olderThanDays = LEAD_SUBMITTED_AWAITING_RULE_DAYS;
+    const before = new Date(Date.now() - olderThanDays * 24 * 3600_000);
+    const receipts = await this.prisma.conversionEventLog.findMany({
+      where: {
+        workspaceId,
+        eventName: "LeadSubmitted",
+        errorCode: LEAD_SUBMITTED_DEFERRED_TO_RULE,
+        leadId: { not: null },
+        eventOccurredAt: { lt: before },
+        sourcePayload: {
+          path: ["leadSubmittedDeferredToRuleIds"],
+          array_contains: [rule.id],
+        },
+      },
+      select: { leadId: true },
+      orderBy: { eventOccurredAt: "desc" },
+      take: LEAD_SUBMITTED_AWAITING_RULE_SCAN,
+    });
+    const leadIds = [
+      ...new Set(receipts.flatMap((row) => (row.leadId ? [row.leadId] : []))),
+    ];
+    if (leadIds.length === 0)
+      return { count: 0, olderThanDays, capped: false };
+    const sent = await this.prisma.conversionEventLog.findMany({
+      where: {
+        workspaceId,
+        eventName: "LeadSubmitted",
+        leadId: { in: leadIds },
+        status: { notIn: ["shadow_observed", "imported", "not_eligible", "skipped"] },
+        OR: [
+          { sourceTrigger: { endsWith: ":message_phrase" } },
+          { sourceTrigger: { endsWith: ":structured_catalog" } },
+          { sourceTrigger: { endsWith: ":provider_automation" } },
+          // nod: a Lead recebido registered manually on the lead (#158) also
+          // means the lead is no longer waiting for the rule.
+          { sourceTrigger: "manual_conversion" },
+        ],
+      },
+      select: { leadId: true },
+    });
+    const sentIds = new Set(sent.map((row) => row.leadId));
+    const count = leadIds.filter((id) => !sentIds.has(id)).length;
+    const capped = receipts.length >= LEAD_SUBMITTED_AWAITING_RULE_SCAN;
+    if (count > 0) {
+      this.logger.warn(
+        JSON.stringify({
+          event: "lead_submitted_awaiting_rule",
+          workspaceId,
+          providerRuleId: rule.id,
+          leadsAwaitingRule: count,
+          olderThanDays,
+          capped,
+        }),
+      );
+    }
+    return { count, olderThanDays, capped };
+  }
+
+  /**
+   * Counts behind "Reprocessar bloqueadas": executions stopped only because
+   * their number was not live yet. `ready` is what a reprocess would retry
+   * now (number live, inside the Meta window); the button is enabled only
+   * when it is above zero.
+   */
+  private async blockedReprocessSummary(
+    workspaceId: string,
+    rule: PersistedProviderRule,
+  ): Promise<
+    NonNullable<ProviderConversionRuleExecutionAuditDto["blockedReprocess"]>
+  > {
+    const base = blockedReprocessWhere(workspaceId, rule.id);
+    const cutoff = blockedReprocessCutoff(new Date());
+    const [inWindow, expired, ready] = await Promise.all([
+      this.prisma.providerConversionRuleExecution.count({
+        where: { ...base, occurredAt: { gte: cutoff } },
+      }),
+      this.prisma.providerConversionRuleExecution.count({
+        where: { ...base, occurredAt: { lt: cutoff } },
+      }),
+      // Exactly what a reprocess would retry (same filters, same scan).
+      findReprocessableExecutions(this.prisma, {
+        workspaceId,
+        rule,
+        cutoff,
+        limit: BLOCKED_REPROCESS_SCAN_LIMIT,
+      }),
+    ]);
+    // Same split as the reprocess run: would-be duplicates are not "ready".
+    const split = await partitionAlreadyConverted(this.prisma, {
+      workspaceId,
+      executions: ready,
+      includeAutoLead: leadSubmittedRuleOverrideEnabled(this.env),
+      previewRoute: (route) =>
+        new InboundWebhookMetaRouteReaderService(this.prisma).previewRoute(
+          route,
+        ),
+    });
+    const readyCount = Math.min(split.ready.length, inWindow);
+    const alreadyConverted = Math.min(
+      split.alreadyConverted.length,
+      Math.max(0, inWindow - readyCount),
+    );
+    return {
+      windowDays: BLOCKED_REPROCESS_WINDOW_DAYS,
+      ready: readyCount,
+      stillBlocked: Math.max(0, inWindow - readyCount - alreadyConverted),
+      alreadyConverted,
+      expired,
+      ruleSendsNow: ruleAcceptsReprocess(rule),
     };
   }
 
@@ -337,7 +736,7 @@ export class ProviderConversionRulesService {
       this.requireCreateRequestKey(requestKey);
       const parsed =
         providerConversionRuleIdempotentCreateInputSchema.safeParse(input);
-      if (!parsed.success) throw new BadRequestException("Payload invalido");
+      if (!parsed.success) throw new BadRequestException("Payload inválido");
       input = parsed.data;
     }
     const requestHash =
@@ -346,6 +745,10 @@ export class ProviderConversionRulesService {
         : providerRuleCreateIntentHash(workspaceId, input);
     this.assertUniqueCatalogVariants(input);
     let secret: string | null = null;
+    let ruleMode: "observation" | "production" = "observation";
+    // Fase 5.3: a rule created for the workspace URL (perRuleUrl: false) keeps
+    // its endpoint only as the internal anchor of the routed callbacks.
+    let perRuleUrlDisabled = false;
 
     const result = await this.prisma
       .$transaction(
@@ -356,8 +759,21 @@ export class ProviderConversionRulesService {
             const lockId = providerRuleCreateLockId(workspaceId, requestKey);
             await transaction.$queryRaw`SELECT pg_advisory_xact_lock(${lockId}::bigint)::text`;
           }
+          // Webhook / n8n (porte do SaaS 098d0950): anchored on a live
+          // WhatsApp connection of the workspace (all numbers), URL per rule.
+          // XMAX CRM follows the same model (URL per rule, every number,
+          // one rule per event), with its own reader and a fixed value.
+          const webhookProvider =
+            input.triggerType === "provider_automation" &&
+            (input.automationSource === "webhook" ||
+              input.automationSource === "xmax")
+              ? input.automationSource
+              : null;
+          const webhookRule = webhookProvider !== null;
           // Message/catalog/label rules may span connections and then carry no
           // connection; the Umbler automation always names its connection.
+          // Webhook / n8n without a connection informed: the API picks the
+          // anchor (it only stores the deliveries and owns the URL).
           const connection = input.connectionId
             ? await transaction.inboundWebhookConnection.findFirst({
                 where: {
@@ -367,7 +783,9 @@ export class ProviderConversionRulesService {
                 },
                 include: { parserRelease: true },
               })
-            : null;
+            : webhookRule
+              ? await this.webhookAnchorConnection(transaction, workspaceId)
+              : null;
 
           if (input.connectionId && !connection) {
             throw new NotFoundException(connectionNotFoundMessage);
@@ -378,9 +796,14 @@ export class ProviderConversionRulesService {
               where: { workspaceId_requestKey: { workspaceId, requestKey } },
             });
             if (claim) {
+              // Webhook / n8n without a connection informed: the claim holds
+              // the anchor the API picked, never sent by the client (the body
+              // hash still has to match).
+              const apiPickedAnchor = webhookRule && !input.connectionId;
               if (
                 claim.requestHash !== requestHash ||
                 (claim.connectionId !== null &&
+                  !apiPickedAnchor &&
                   claim.connectionId !== (input.connectionId ?? null))
               ) {
                 throw this.createReceiptConflict(
@@ -395,37 +818,104 @@ export class ProviderConversionRulesService {
             }
           }
 
-          // Fase 4a: a Payt rule sits on a WhatsApp connection (the one of its
-          // numbers) only as the anchor of its signed URL; the parser release
-          // stored with the rule identifies the Payt contract.
-          const isPaytAutomation =
+          // Fase 4a: a sales-platform rule (Payt; Braip since 6.5) sits on a
+          // WhatsApp connection (the one of its numbers) only as the anchor
+          // of its signed URL; the parser release stored with the rule
+          // identifies the platform contract.
+          const salesPlatform =
             input.triggerType === "provider_automation" &&
-            input.automationSource === "payt";
+            isSalesPlatformProvider(input.automationSource)
+              ? input.automationSource
+              : null;
+          const isPaytAutomation = salesPlatform !== null;
           if (
-            isPaytAutomation &&
-            !(paytSaleEventNames as readonly string[]).includes(
+            salesPlatform &&
+            !(salesPlatformEventNames as readonly string[]).includes(
               input.eventName,
             )
           ) {
             // The HTTP schema enforces this too. Keep the invariant at the
             // service boundary for internal callers and future entry points.
             throw new BadRequestException(
-              "A Payt envia compra aprovada, Pix/boleto gerado ou carrinho abandonado",
+              `A ${salesPlatformLabels[salesPlatform]} envia compra aprovada, Pix/boleto gerado ou carrinho abandonado`,
             );
           }
+          // Fase 6.8 (porte do #183): the ROI Chat purchase rule belongs to a
+          // ROI Chat connection (its numbers' URLs receive the purchase) and
+          // only sends Purchase. No private-integration gate in the nod.
+          const automationSource =
+            input.triggerType === "provider_automation"
+              ? input.automationSource
+              : undefined;
+          // A sales-platform rule may be anchored on a ROI Chat number's
+          // connection: that does not make it a ROI Chat purchase rule.
+          const roichatRule =
+            input.triggerType === "provider_automation" &&
+            salesPlatform === null &&
+            !webhookRule &&
+            (automationSource === "roichat" ||
+              connection?.provider === "roichat");
+          if (roichatRule) {
+            if (
+              connection?.provider !== "roichat" ||
+              automationSource !== "roichat"
+            ) {
+              throw new BadRequestException(
+                "A compra do ROI Chat pertence a uma conexão ROI Chat",
+              );
+            }
+            if (input.eventName !== "Purchase") {
+              throw new BadRequestException("O ROI Chat envia somente compra");
+            }
+          }
+          if (webhookRule) {
+            assertWebhookCreate({ connection, scope: input.scope });
+            await lockWebhookRules(transaction, workspaceId);
+            await assertWebhookEventFree(
+              transaction,
+              workspaceId,
+              input.eventName,
+              webhookProvider ?? "webhook",
+            );
+          }
+
+          const productFilterCodes =
+            input.triggerType === "provider_automation"
+              ? (input.productFilterCodes ?? [])
+              : [];
+          if (productFilterCodes.length > 0 && !isPaytAutomation) {
+            throw new BadRequestException(
+              "Filtro de produto só existe para plataformas de venda",
+            );
+          }
+          // Fase 6.5/6.7: the Braip and the Yampi receive only through their
+          // workspace single URL: the per-rule URL is always born disabled
+          // (internal anchor).
+          perRuleUrlDisabled =
+            input.triggerType === "provider_automation" &&
+            (input.perRuleUrl === false ||
+              isSingleUrlOnlyPlatform(salesPlatform) ||
+              // Fase 6.8: the ROI Chat purchase arrives on each number's own URL.
+              roichatRule);
 
           if (
             input.triggerType === "provider_automation" &&
             !isPaytAutomation &&
+            !webhookRule &&
             connection &&
-            !["umbler", "uazapi", "unnichat"].includes(connection.provider)
+            !["umbler", "uazapi", "unnichat", "roichat", "gohighlevel"].includes(
+              connection.provider,
+            )
           ) {
             throw new BadRequestException(
-              "Automacao por tag ainda so esta disponivel para este provedor",
+              "Automação por tag ainda só está disponível para este provedor",
             );
           }
-          if (isPaytAutomation && connection?.provider === "payt") {
-            // A Payt connection has no WhatsApp number to activate: the rule
+          if (
+            isPaytAutomation &&
+            isSalesPlatformProvider(connection?.provider)
+          ) {
+            // A sales platform has no WhatsApp number to activate: the rule
             // is bound to the connection of its numbers (as in the SaaS).
             throw new BadRequestException(
               "Escolha a conexão de WhatsApp dos números desta regra",
@@ -434,7 +924,34 @@ export class ProviderConversionRulesService {
 
           const scope: ProviderConversionRuleScopeDto =
             input.scope ?? "specific_numbers";
-          const origin = this.createOrigin(input, connection, isPaytAutomation);
+          const origin: ProviderRuleOrigin = webhookRule
+            ? webhookProvider === "xmax"
+              ? "automation_xmax"
+              : "automation_webhook"
+            : this.createOrigin(input, connection, salesPlatform);
+          // "Todos os numeros da <plataforma> (todas as conexoes)": explicit,
+          // only for Umbler/Unnichat automations (and, since 6.8, the ROI
+          // Chat purchase) for all numbers.
+          const crossConnectionScope =
+            input.triggerType === "provider_automation" &&
+            input.crossConnectionScope === true;
+          if (
+            crossConnectionScope &&
+            (!supportsCrossConnectionScope(origin) || scope !== "all_numbers")
+          ) {
+            throw new BadRequestException(
+              "Todas as conexões só existe para automações Unnichat/Umbler/ROI Chat/GoHighLevel em todos os números",
+            );
+          }
+          if (
+            origin === "automation_gohighlevel" &&
+            !(input.triggerType === "provider_automation" && input.ghlStage) &&
+            !GOHIGHLEVEL_RULE_EVENTS.includes(input.eventName)
+          ) {
+            throw new BadRequestException(
+              "A etapa do GoHighLevel envia Lead recebido, lead qualificado ou compra",
+            );
+          }
           if (!connection && providerRuleOriginRequiresConnection(origin)) {
             throw new BadRequestException(
               "Informe a conexao que recebe o webhook desta automacao",
@@ -455,15 +972,21 @@ export class ProviderConversionRulesService {
                   input.channelIds,
                 ))));
 
-          // Endpoint automations (signed URL of the rule): Umbler, Payt and,
-          // since Fase 4b, Unnichat.
+          // Endpoint automations (signed URL of the rule): Umbler, Payt (and
+          // Braip, 6.5) and, since Fase 4b, Unnichat.
           const endpointAutomationProvider =
             input.triggerType !== "provider_automation"
               ? null
-              : isPaytAutomation
-                ? "payt"
-                : connection?.provider === "umbler" ||
-                    connection?.provider === "unnichat"
+              : salesPlatform
+                ? salesPlatform
+                : webhookProvider
+                  ? webhookProvider
+                  : connection?.provider === "umbler" ||
+                    connection?.provider === "unnichat" ||
+                    connection?.provider === "roichat" ||
+                    // GoHighLevel (porte do SaaS e279af76): the Workflow's
+                    // Webhook action calls the rule URL.
+                    connection?.provider === "gohighlevel"
                   ? connection.provider
                   : null;
           if (endpointAutomationProvider) {
@@ -475,7 +998,7 @@ export class ProviderConversionRulesService {
               transaction,
               workspaceId,
               connection.id,
-              isPaytAutomation ? "payt" : connection.provider,
+              salesPlatform ?? webhookProvider ?? connection.provider,
               input.channelIds,
             );
           } else {
@@ -493,17 +1016,46 @@ export class ProviderConversionRulesService {
             );
           }
 
+          const ghlStage =
+            input.triggerType === "provider_automation"
+              ? input.ghlStage
+              : undefined;
           const parserRelease = !bound
             ? null
             : endpointAutomationProvider
-              ? await transaction.inboundWebhookParserRelease.findFirst({
+              ? ((endpointAutomationProvider === "gohighlevel" && ghlStage
+                  ? // GoHighLevel: only a rule that chose pipeline + stage is
+                    // born on the opportunity reader (automation-v2). Without
+                    // the filter the rule stays on automation-v1.
+                    await transaction.inboundWebhookParserRelease.findFirst({
+                      where: {
+                        provider: "gohighlevel",
+                        version: GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION,
+                        status: { not: "retired" },
+                      },
+                    })
+                  : null) ??
+                (await transaction.inboundWebhookParserRelease.findFirst({
                   where: {
                     provider: endpointAutomationProvider,
                     version: "automation-v1",
                     status: { not: "retired" },
                   },
-                })
+                })))
               : (connection?.parserRelease ?? null);
+          // GoHighLevel "Pipeline + etapa" filter: only on a GoHighLevel rule
+          // bound to the opportunity reader.
+          if (
+            ghlStage &&
+            !(
+              connection?.provider === "gohighlevel" &&
+              parserRelease?.version === GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION
+            )
+          ) {
+            throw new BadRequestException(
+              "O filtro de pipeline e etapa só existe nas regras do GoHighLevel",
+            );
+          }
 
           if (bound && !parserRelease) {
             throw new ConflictException(
@@ -532,10 +1084,21 @@ export class ProviderConversionRulesService {
             );
           }
 
-          this.assertModeAllowed(
-            input.mode,
-            parserRelease ? effectiveInboundParserStatus(parserRelease) : null,
-          );
+          // Fase 6.1c (produção direta): sem modo pedido, a regra de uma
+          // integração validada nasce enviando. Observação só para leitor
+          // ainda não validado (ou com o envio desligado no servidor).
+          const parserStatus = parserRelease
+            ? effectiveInboundParserStatus(parserRelease)
+            : null;
+          const modeDefaulted = input.mode === undefined;
+          // Webhook / n8n: every rule starts in observation (as in the SaaS);
+          // the reader itself is certified by migration (production direct).
+          ruleMode =
+            input.mode ??
+            (webhookRule
+              ? "observation"
+              : this.bornRuleMode(config, parserStatus));
+          this.assertModeAllowed(ruleMode, parserStatus);
           let defaultValueCents: number | null = null;
           let defaultCurrency: string | null = null;
           let defaultContentName: string | null = null;
@@ -562,6 +1125,14 @@ export class ProviderConversionRulesService {
                 // Label ids only identify a label inside one instance.
                 nameOnly: !bound,
               });
+            }
+            if (webhookRule) {
+              // XMAX CRM: always the rule's fixed value.
+              defaultItems = webhookRuleConfig(
+                webhookProvider === "xmax"
+                  ? "fixed"
+                  : (input.webhookValueSource ?? "received"),
+              ) as Prisma.InputJsonValue;
             }
           } else if (input.triggerType === "structured_catalog") {
             defaultCurrency = input.catalog.currency;
@@ -596,7 +1167,8 @@ export class ProviderConversionRulesService {
                 connectionId: bound ? connection!.id : null,
                 parserReleaseId: bound ? parserRelease!.id : null,
                 scope,
-                mode: input.mode,
+                ...(crossConnectionScope ? { crossConnectionScope: true } : {}),
+                mode: ruleMode,
                 messageTriggerPhrases:
                   input.triggerType === "provider_automation"
                     ? automationTriggerPhrases
@@ -605,8 +1177,10 @@ export class ProviderConversionRulesService {
                   input.triggerType === "provider_automation"
                     ? null
                     : input.messageAuthorScope,
+                productFilterCodes,
+                ...(ghlStage ? ghlStageColumns(ghlStage) : {}),
                 productionActivatedAt:
-                  input.mode === "production" ? new Date() : null,
+                  ruleMode === "production" ? new Date() : null,
                 createdByUserId: actorUserId,
               },
             });
@@ -627,6 +1201,9 @@ export class ProviderConversionRulesService {
                 workspaceId,
                 providerRuleId: providerRule.id,
                 secretHash: this.hashSecret(secret),
+                ...(perRuleUrlDisabled
+                  ? { publicUrlDisabledAt: new Date() }
+                  : {}),
               },
             });
           }
@@ -640,9 +1217,16 @@ export class ProviderConversionRulesService {
             );
           }
 
-          if (input.mode === "production") {
+          // "Ativar envio" pedido explicitamente: a cascata estrita de sempre
+          // (promove números e conexão, ou recusa com o motivo). Nascendo em
+          // produção por padrão, os números de uma integração validada já
+          // nascem ativos; um número ou conexão que o operador pausou fica
+          // como está (nada é retomado implicitamente) e a regra mostra o
+          // motivo de cada número que ainda não envia.
+          if (ruleMode === "production" && !modeDefaulted) {
             await this.activateScopedProduction(transaction, {
               workspaceId,
+              providerRuleId: providerRule.id,
               boundConnectionId: bound ? connection!.id : null,
               scope,
               channelIds: input.channelIds,
@@ -655,7 +1239,7 @@ export class ProviderConversionRulesService {
             actorUserId,
             action: "provider_conversion_rule.created",
             targetId: providerRule.id,
-            resultStatus: input.mode,
+            resultStatus: ruleMode,
             afterSummary: {
               eventName: input.eventName,
               triggerType: input.triggerType,
@@ -663,8 +1247,15 @@ export class ProviderConversionRulesService {
               scope,
               origin,
               channelCount: input.channelIds.length,
-              mode: input.mode,
+              mode: ruleMode,
+              ...(modeDefaulted && ruleMode === "production"
+                ? { productionDirect: true }
+                : {}),
               endpointCreated: Boolean(secret),
+              ...(productFilterCodes.length > 0
+                ? { productFilterCodes }
+                : {}),
+              ...(perRuleUrlDisabled ? { perRuleUrl: false } : {}),
             },
           });
 
@@ -702,16 +1293,38 @@ export class ProviderConversionRulesService {
           error: "Service Unavailable",
           code: "provider_rule_create_unknown",
           message:
-            "Resultado da criacao desconhecido; reconcilie a mesma tentativa",
+            "Resultado da criação desconhecido; reconcilie a mesma tentativa",
         });
       });
 
-    if (result.outcome === "replayed") return result;
-    const created = result.created;
+    if (result.outcome === "replayed") {
+      // The first attempt may have committed and died before promoting its
+      // numbers: the (idempotent) cascade runs again for the same rule. It
+      // re-reads the rule and does nothing unless it is an active global
+      // rule in production; it never throws.
+      if (result.receipt.ruleId) {
+        await this.cascadeGlobalNumbers(
+          workspaceId,
+          result.receipt.ruleId,
+          actorUserId,
+        );
+      }
+      return result;
+    }
+    let created = result.created;
+    // The rule is committed: promoting its numbers never rolls it back.
+    if (
+      created.mode === "production" &&
+      created.conversionRule.active &&
+      providerRuleScope(created) === "all_numbers"
+    ) {
+      await this.cascadeGlobalNumbers(workspaceId, created.id, actorUserId);
+      created = await this.requireRule(this.prisma, workspaceId, created.id);
+    }
     const response = {
       rule: await this.toScopedDto(workspaceId, created),
       webhookUrl:
-        secret && created.endpoint
+        secret && created.endpoint && !perRuleUrlDisabled
           ? this.buildWebhookUrl(
               config.apiPublicUrl,
               created.endpoint.id,
@@ -736,7 +1349,7 @@ export class ProviderConversionRulesService {
         statusCode: 400,
         error: "Bad Request",
         code: "provider_rule_create_key_invalid",
-        message: "Chave de tentativa invalida",
+        message: "Chave de tentativa inválida",
       });
     }
   }
@@ -849,7 +1462,7 @@ export class ProviderConversionRulesService {
         statusCode: 503,
         error: "Service Unavailable",
         code: "provider_rule_create_receipt_unknown",
-        message: "Nao foi possivel confirmar a tentativa",
+        message: "Não foi possível confirmar a tentativa",
       });
     }
   }
@@ -889,13 +1502,10 @@ export class ProviderConversionRulesService {
           "Somente regras antigas de compra por palavra-chave podem ser adaptadas",
         );
       }
-      if (
-        !legacyRule.defaultValueCents ||
-        legacyRule.defaultValueCents <= 0 ||
-        !legacyRule.defaultCurrency
-      ) {
+      // Moeda é opcional: nula = herdar a "Moeda das conversões" do workspace.
+      if (!legacyRule.defaultValueCents || legacyRule.defaultValueCents <= 0) {
         throw new ConflictException(
-          "Configure produto, valor e moeda antes de adaptar esta regra",
+          "Configure produto e valor antes de adaptar esta regra",
         );
       }
 
@@ -924,7 +1534,16 @@ export class ProviderConversionRulesService {
           "Parser da conexao ainda nao esta disponivel",
         );
       }
-      this.assertModeAllowed("observation", connection.parserRelease.status);
+      // Fase 6.1c (produção direta): a regra adaptada de uma conexão
+      // validada já nasce enviando.
+      const adaptedMode = this.bornRuleMode(
+        this.requireRulesEnabled(),
+        effectiveInboundParserStatus(connection.parserRelease),
+      );
+      this.assertModeAllowed(
+        adaptedMode,
+        effectiveInboundParserStatus(connection.parserRelease),
+      );
 
       await transaction.conversionRule.update({
         where: { id: legacyRule.id },
@@ -943,10 +1562,11 @@ export class ProviderConversionRulesService {
             conversionRuleId: legacyRule.id,
             connectionId: connection.id,
             parserReleaseId: connection.parserRelease.id,
-            mode: "observation",
+            mode: adaptedMode,
             messageTriggerPhrases: input.triggerPhrases,
             messageAuthorScope: input.messageAuthorScope,
-            productionActivatedAt: null,
+            productionActivatedAt:
+              adaptedMode === "production" ? new Date() : null,
             createdByUserId: actorUserId,
           },
         });
@@ -964,7 +1584,7 @@ export class ProviderConversionRulesService {
         actorUserId,
         action: "provider_conversion_rule.adapted",
         targetId: providerRule.id,
-        resultStatus: "observation",
+        resultStatus: adaptedMode,
         afterSummary: {
           conversionRuleId: legacyRule.id,
           previousTriggerType: legacyRule.triggerType,
@@ -972,7 +1592,7 @@ export class ProviderConversionRulesService {
           eventName: legacyRule.eventName,
           connectionId: connection.id,
           channelCount: input.channelIds.length,
-          mode: "observation",
+          mode: adaptedMode,
         },
       });
 
@@ -996,18 +1616,31 @@ export class ProviderConversionRulesService {
       });
     }
 
+    // Fase 6.1a (#159): "Número removido" offers Pausar. A rule whose
+    // connection was removed is otherwise invisible to requireRule, so a
+    // pause-only patch (active: false and nothing else) may reach it.
+    const pauseOnly =
+      input.active === false &&
+      Object.entries(input).every(
+        ([key, value]) => key === "active" || value === undefined,
+      );
+    const lookup = { includeRemovedConnection: pauseOnly };
+
+    let cascadeGlobal = false as boolean;
     const updated = await this.prisma.$transaction(async (transaction) => {
+      cascadeGlobal = false;
       const current = await this.requireRule(
         transaction,
         workspaceId,
         providerRuleId,
+        lookup,
       );
 
       this.assertUpdateMatchesRule(current, input);
 
       const origin = providerRuleOrigin(current);
       if (!origin) {
-        throw new ConflictException("Origem da regra nao suportada");
+        throw new ConflictException("Origem da regra não suportada");
       }
       const currentScope = providerRuleScope(current);
       const nextScope = input.scope ?? currentScope;
@@ -1022,7 +1655,7 @@ export class ProviderConversionRulesService {
       if (nextScope === "all_numbers" && input.channelIds) {
         // Never silently drop the chosen numbers of a global rule.
         throw new BadRequestException(
-          'Regra para todos os numeros nao recebe canais; envie scope "specific_numbers" para escolher numeros',
+          'Regra para todos os números não recebe canais; envie scope "specific_numbers" para escolher números',
         );
       }
       // undefined = keep the chosen channels; [] = "all numbers" (no rows).
@@ -1047,6 +1680,21 @@ export class ProviderConversionRulesService {
               nextChannelIds,
             ))));
       const nextConnectionId = unbind ? null : current.connectionId;
+      // "Ampliar para todas as conexoes" (Umbler/Unnichat): explicit; going
+      // back to specific numbers (or asking false) returns to the rule's
+      // connection only.
+      const currentCross = current.crossConnectionScope === true;
+      const nextCross =
+        nextScope === "all_numbers" &&
+        (input.crossConnectionScope ?? currentCross);
+      if (input.crossConnectionScope === true) {
+        if (!supportsCrossConnectionScope(origin) || nextScope !== "all_numbers") {
+          throw new BadRequestException(
+            "Todas as conexões só existe para automações Unnichat/Umbler/ROI Chat/GoHighLevel em todos os números",
+          );
+        }
+      }
+      const crossChanged = nextCross !== currentCross;
 
       if (nextChannelIds && nextChannelIds.length > 0) {
         if (nextConnectionId !== null) {
@@ -1054,9 +1702,8 @@ export class ProviderConversionRulesService {
             transaction,
             workspaceId,
             nextConnectionId,
-            this.isPaytAutomationRule(current)
-              ? "payt"
-              : (current.connection?.provider ?? ""),
+            this.salesPlatformOfRule(current) ??
+              (current.connection?.provider ?? ""),
             nextChannelIds,
           );
         } else {
@@ -1073,7 +1720,25 @@ export class ProviderConversionRulesService {
         }
       }
 
-      const nextMode = input.active === false ? "observation" : input.mode;
+      // Fase 6.1c (produção direta): "Retomar" uma regra pausada de uma
+      // integração validada volta enviando (não existe mais a etapa de
+      // observação). Sem leitor validado ou com o envio desligado no
+      // servidor, ela volta como antes.
+      const resumeDefaultMode =
+        input.active === true &&
+        input.mode === undefined &&
+        !current.conversionRule.active
+          ? this.bornRuleMode(
+              this.requireRulesEnabled(),
+              unbind || !current.parserRelease
+                ? null
+                : effectiveInboundParserStatus(current.parserRelease),
+            )
+          : undefined;
+      const nextMode =
+        input.active === false
+          ? "observation"
+          : (input.mode ?? resumeDefaultMode);
       if (nextMode === "production") {
         this.assertModeAllowed(
           "production",
@@ -1123,6 +1788,11 @@ export class ProviderConversionRulesService {
               : messagePhrase.exampleMessage,
         });
       }
+      if (input.webhookValueSource !== undefined && isWebhookRule(current)) {
+        conversionRuleData.defaultItems = webhookRuleConfig(
+          input.webhookValueSource,
+        ) as Prisma.InputJsonValue;
+      }
 
       if (Object.keys(conversionRuleData).length > 0) {
         await transaction.conversionRule.update({
@@ -1133,16 +1803,45 @@ export class ProviderConversionRulesService {
 
       if (
         input.mode !== undefined ||
+        resumeDefaultMode !== undefined ||
         input.active === false ||
         input.triggerPhrases !== undefined ||
         input.triggerLabels !== undefined ||
-        input.messageAuthorScope !== undefined
+        input.messageAuthorScope !== undefined ||
+        input.productFilterCodes !== undefined ||
+        input.ghlStage !== undefined
       ) {
         const mode = nextMode ?? current.mode;
+        if (
+          input.ghlStage &&
+          current.parserRelease?.version !==
+            GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION
+        ) {
+          throw new BadRequestException(
+            "O filtro de pipeline e etapa só existe nas regras do GoHighLevel",
+          );
+        }
+        // A regra pela etapa (valor da oportunidade, qualquer evento) sem
+        // etapa enviaria toda mudança de etapa: troque a etapa, não a apague.
+        if (
+          input.ghlStage === null &&
+          current.parserRelease?.version ===
+            GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION
+        ) {
+          throw new BadRequestException(
+            "A regra pela etapa do pipeline precisa de um pipeline e uma etapa. Para valer em todas as etapas, crie uma regra sem etapa.",
+          );
+        }
         await transaction.providerConversionRuleConfig.update({
           where: { id: current.id },
           data: {
             mode,
+            ...(input.productFilterCodes !== undefined
+              ? { productFilterCodes: input.productFilterCodes }
+              : {}),
+            ...(input.ghlStage !== undefined
+              ? ghlStageColumns(input.ghlStage)
+              : {}),
             ...(input.triggerPhrases !== undefined
               ? { messageTriggerPhrases: input.triggerPhrases }
               : {}),
@@ -1164,15 +1863,87 @@ export class ProviderConversionRulesService {
         });
       }
 
+      // Fase 5.3, "Desativar URL antiga" (confirmed by the HTTP contract):
+      // closes or reopens only the rule's own public URL. The rule keeps
+      // receiving through the workspace URL; the endpoint row stays as the
+      // internal anchor. Reversible; an unchanged state is a no-op.
+      let publicUrlChange: "disabled" | "enabled" | null = null;
+      if (input.publicUrlDisabled !== undefined) {
+        if (!current.endpoint || current.endpoint.removedAt) {
+          throw new NotFoundException(endpointNotFoundMessage);
+        }
+        // Fase 6.5/6.7: the Braip and the Yampi receive only through the
+        // workspace single URL; the per-rule address (internal anchor) is
+        // never reopened.
+        const currentPlatform = this.salesPlatformOfRule(current);
+        if (
+          input.publicUrlDisabled === false &&
+          isSingleUrlOnlyPlatform(currentPlatform)
+        ) {
+          throw new ConflictException(singleUrlOnlyMessage(currentPlatform));
+        }
+        // Fase 6.8: the ROI Chat purchase arrives on each number's own URL;
+        // the rule's address (internal anchor) is never reopened either.
+        if (
+          input.publicUrlDisabled === false &&
+          this.isRoichatPurchaseRule(current)
+        ) {
+          throw new ConflictException(roichatNumberUrlOnlyMessage);
+        }
+        // Webhook / n8n only receives through its rule URL: never closed.
+        if (input.publicUrlDisabled === true && isWebhookRule(current)) {
+          throw new ConflictException(
+            "A regra de webhook só recebe pela URL dela; para parar, pause a regra",
+          );
+        }
+        const isDisabled = current.endpoint.publicUrlDisabledAt != null;
+        if (input.publicUrlDisabled && !isDisabled) {
+          // Never close the only way in: the workspace URL of this platform
+          // (and event, for Unnichat/Umbler) must exist first.
+          const provider = current.parserRelease?.provider;
+          const workspaceUrl =
+            provider &&
+            ["payt", "braip", "yampi", "unnichat", "umbler", "gohighlevel"].includes(provider)
+              ? await transaction.integrationEndpoint.findFirst({
+                  where: {
+                    workspaceId,
+                    provider,
+                    removedAt: null,
+                    eventName:
+                      isSalesPlatformProvider(provider)
+                        ? null
+                        : current.conversionRule.eventName,
+                  },
+                  select: { id: true },
+                })
+              : null;
+          if (!workspaceUrl) {
+            throw new ConflictException(
+              "Gere antes a URL única desta plataforma (ou a URL deste evento) e cole na plataforma; sem ela, desativar a URL antiga faria a regra parar de receber",
+            );
+          }
+        }
+        if (input.publicUrlDisabled !== isDisabled) {
+          await transaction.providerConversionRuleEndpoint.update({
+            where: { id: current.endpoint.id },
+            data: {
+              publicUrlDisabledAt: input.publicUrlDisabled ? new Date() : null,
+            },
+          });
+          publicUrlChange = input.publicUrlDisabled ? "disabled" : "enabled";
+        }
+      }
+
       // Reactivating a rule that "Unificar" paused makes it a specific rule
       // again (it then overrides the global rule on its numbers).
       const reactivatesUnified =
         input.active === true && current.unifiedIntoProviderRuleId !== null;
-      if (scopeChanged || unbind || reactivatesUnified) {
+      if (scopeChanged || unbind || reactivatesUnified || crossChanged) {
         await transaction.providerConversionRuleConfig.update({
           where: { id: current.id },
           data: {
             scope: nextScope,
+            ...(crossChanged ? { crossConnectionScope: nextCross } : {}),
             ...(unbind ? { connectionId: null, parserReleaseId: null } : {}),
             ...(reactivatesUnified ? { unifiedIntoProviderRuleId: null } : {}),
           },
@@ -1215,7 +1986,7 @@ export class ProviderConversionRulesService {
               });
             if (result.count !== 1) {
               throw new ConflictException(
-                "Uma variante do catalogo mudou durante a atualizacao",
+                "Uma variante do catálogo mudou durante a atualização",
               );
             }
           }
@@ -1226,7 +1997,7 @@ export class ProviderConversionRulesService {
             });
           if (executions > 0) {
             throw new ConflictException(
-              "O catalogo com historico aceita apenas alteracoes de aliases",
+              "O catálogo com histórico aceita apenas alterações de aliases",
             );
           }
           await this.replaceCatalog(
@@ -1247,12 +2018,15 @@ export class ProviderConversionRulesService {
         effectiveMode === "production" &&
         staysActive &&
         (input.mode !== undefined ||
-          input.active === true ||
+          (input.active === true && resumeDefaultMode === undefined) ||
           input.channelIds !== undefined ||
-          scopeChanged)
+          scopeChanged ||
+          // "Ampliar para todas as conexões" on a rule already sending.
+          crossChanged)
       ) {
         await this.activateScopedProduction(transaction, {
           workspaceId,
+          providerRuleId,
           boundConnectionId: nextConnectionId,
           scope: nextScope,
           channelIds:
@@ -1260,12 +2034,21 @@ export class ProviderConversionRulesService {
             current.channels.map((channel) => channel.channelId),
           actorUserId,
         });
+        // A global rule promotes its covered numbers after this commit, each
+        // in its own transaction (see cascadeGlobalNumbers).
+        cascadeGlobal = nextScope === "all_numbers";
+      } else if (resumeDefaultMode === "production" && staysActive) {
+        // Fase 6.1c: "Retomar" sem pedir modo não retoma números nem
+        // conexões que o operador pausou; os números que nunca enviaram de
+        // uma regra para todos os números seguem a cascata de sempre.
+        cascadeGlobal = nextScope === "all_numbers";
       }
 
       const result = await this.requireRule(
         transaction,
         workspaceId,
         providerRuleId,
+        lookup,
       );
       await this.createAudit(transaction, {
         workspaceId,
@@ -1280,10 +2063,27 @@ export class ProviderConversionRulesService {
         resultStatus: result.conversionRule.active ? result.mode : "paused",
         afterSummary: this.auditSummary(result),
       });
+      if (publicUrlChange && result.endpoint) {
+        await this.createAudit(transaction, {
+          workspaceId,
+          actorUserId,
+          action: `provider_conversion_rule.public_url_${publicUrlChange}`,
+          targetId: result.id,
+          resultStatus: publicUrlChange,
+          afterSummary: { endpointId: result.endpoint.id },
+        });
+      }
 
       return result;
     });
 
+    if (cascadeGlobal) {
+      await this.cascadeGlobalNumbers(workspaceId, providerRuleId, actorUserId);
+      return this.toScopedDto(
+        workspaceId,
+        await this.requireRule(this.prisma, workspaceId, providerRuleId),
+      );
+    }
     return this.toScopedDto(workspaceId, updated);
   }
 
@@ -1307,6 +2107,12 @@ export class ProviderConversionRulesService {
         !rule.endpoint
       ) {
         throw new NotFoundException(endpointNotFoundMessage);
+      }
+      // Fase 6.5/6.7: no per-rule URL for the Braip or the Yampi (the single
+      // URL is rotated in Integrações).
+      const rulePlatform = this.salesPlatformOfRule(rule);
+      if (isSingleUrlOnlyPlatform(rulePlatform)) {
+        throw new ConflictException(singleUrlOnlyMessage(rulePlatform));
       }
 
       const rotatedAt = new Date();
@@ -1353,10 +2159,14 @@ export class ProviderConversionRulesService {
     this.requireRulesEnabled();
 
     await this.prisma.$transaction(async (transaction) => {
+      // Porte do #161: rules whose number/connection was removed are still
+      // listed ("Número removido"), so they must still be deletable (they
+      // used to answer 404 here).
       const current = await this.requireRule(
         transaction,
         workspaceId,
         providerRuleId,
+        { includeRemovedConnection: true },
       );
       const removedAt = new Date();
 
@@ -1391,17 +2201,114 @@ export class ProviderConversionRulesService {
     });
   }
 
+  /**
+   * Porte do #161 (0f6e010d): bulk delete from the Conversions list. Each
+   * rule is removed (and audited) on its own, so a failure never blocks the
+   * others; the result reports every rule. A rule that other unified rules
+   * point to (the "all numbers" target) is only removed when explicitly
+   * confirmed, and only after the rules that point to it in the same batch.
+   */
+  async removeRules(
+    workspaceId: string,
+    input: { ruleIds: string[]; confirmTargetRuleIds?: string[] },
+    actorUserId: string,
+  ): Promise<ProviderConversionRuleBulkRemoveResultDto> {
+    this.requireRulesEnabled();
+    const confirmed = new Set(input.confirmTargetRuleIds ?? []);
+    const pointing = await this.prisma.providerConversionRuleConfig.findMany({
+      where: {
+        workspaceId,
+        removedAt: null,
+        unifiedIntoProviderRuleId: { in: input.ruleIds },
+      },
+      select: { unifiedIntoProviderRuleId: true },
+    });
+    const targetIds = new Set(
+      pointing.map((rule) => rule.unifiedIntoProviderRuleId!),
+    );
+    const ordered = [
+      ...input.ruleIds.filter((id) => !targetIds.has(id)),
+      ...input.ruleIds.filter((id) => targetIds.has(id)),
+    ];
+    const byId = new Map<
+      string,
+      ProviderConversionRuleBulkRemoveResultDto["results"][number]
+    >();
+
+    for (const ruleId of ordered) {
+      try {
+        if (targetIds.has(ruleId)) {
+          const remaining =
+            await this.prisma.providerConversionRuleConfig.count({
+              where: {
+                workspaceId,
+                removedAt: null,
+                unifiedIntoProviderRuleId: ruleId,
+              },
+            });
+          if (remaining > 0 && !confirmed.has(ruleId)) {
+            byId.set(ruleId, {
+              ruleId,
+              status: "needs_target_confirmation",
+              message:
+                "Esta regra recebe os eventos das URLs antigas de outras regras unificadas. Confirme a exclusão dela separadamente.",
+            });
+            continue;
+          }
+        }
+        await this.removeRule(workspaceId, ruleId, actorUserId);
+        byId.set(ruleId, { ruleId, status: "removed", message: null });
+      } catch (error) {
+        byId.set(
+          ruleId,
+          error instanceof NotFoundException
+            ? {
+                ruleId,
+                status: "not_found",
+                message:
+                  "A regra não foi encontrada (talvez já tenha sido excluída).",
+              }
+            : {
+                ruleId,
+                status: "failed",
+                message: "Não foi possível excluir esta regra.",
+              },
+        );
+      }
+    }
+
+    const results = input.ruleIds.map((id) => byId.get(id)!);
+    return {
+      results,
+      removedCount: results.filter((item) => item.status === "removed").length,
+    };
+  }
+
   /** Scope options and capability matrix read by the Conversions screen. */
   getCapabilities(): ProviderConversionRuleCapabilitiesDto {
     this.requireRulesEnabled();
-    return providerRuleCapabilities();
+    return {
+      ...providerRuleCapabilities(),
+      leadSubmittedRuleOverrideEnabled: leadSubmittedRuleOverrideEnabled(
+        this.env,
+      ),
+      // INBOUND_CONVERSION_PRODUCTION_ENABLED=false: as regras aparecem
+      // enviando, mas nada sai. A tela avisa em linguagem simples.
+      conversionSendingOff: conversionSendingSwitchedOff(this.env),
+    };
   }
 
   /**
    * "Unificar": groups of active specific rules that are identical in origin,
-   * event, trigger (phrases/labels/catalog), value and mode. The Umbler
-   * automation is never a candidate: unifying it would retire the webhook URL
-   * configured in Umbler.
+   * event, trigger (phrases/labels/catalog), value and mode. Sales platforms
+   * (Payt) are never candidates. Umbler/Unnichat automations are
+   * (21/10/2026): their per-connection rules of the same event fold into ONE
+   * rule for all numbers of the provider, and the OLD per-rule URLs keep
+   * working (forwarded to the unified rule), so nothing has to be
+   * reconfigured in the platform right away. For them a group may also hold
+   * extra "all numbers" rules (one per connection, from before the scope
+   * spanned connections) and rules whose number was removed; one existing
+   * rule for all numbers with a live connection is the target.
    */
   async listUnifyCandidates(
     workspaceId: string,
@@ -1417,16 +2324,29 @@ export class ProviderConversionRulesService {
     for (const rule of rules) {
       const signature = this.unifySignature(rule);
       if (!signature || !rule.conversionRule.active) continue;
+      const automation = isUnifiableAutomationOrigin(signature.origin);
       if (providerRuleScope(rule) === "all_numbers") {
-        if (!globalsByKey.has(signature.key))
+        // Automations: only a rule already "todas as conexoes" with a live
+        // connection is a target; per-connection "all numbers" rules (the
+        // historical shape) are members.
+        if (
+          !globalsByKey.has(signature.key) &&
+          (!automation || unifyAutomationTargetEligible(rule))
+        ) {
           globalsByKey.set(signature.key, rule);
-        continue;
+          continue;
+        }
+        if (!automation) continue;
       }
       if (rule.unifiedIntoProviderRuleId) continue;
       groups.set(signature.key, [...(groups.get(signature.key) ?? []), rule]);
     }
     const candidates = [...groups.entries()].filter(
-      ([, members]) => members.length >= 2,
+      ([key, members]) =>
+        members.length >= 2 ||
+        (members.length === 1 &&
+          isUnifiableAutomationOrigin(providerRuleOrigin(members[0]!)) &&
+          globalsByKey.has(key)),
     );
     if (candidates.length === 0) return { groups: [] };
 
@@ -1435,7 +2355,24 @@ export class ProviderConversionRulesService {
       groups: candidates.map(([key, members]) => {
         const first = members[0]!;
         const coverage = this.unifyCoverage(members, rules, channels);
+        const existingGlobal = globalsByKey.get(key) ?? null;
+        const automation = isUnifiableAutomationOrigin(providerRuleOrigin(first));
+        const target = automation
+          ? (existingGlobal ?? automationPromotionTarget(members))
+          : existingGlobal;
         return {
+          ...(automation
+            ? {
+                members: [...members, ...(existingGlobal ? [existingGlobal] : [])].map(
+                  (rule) => unifyMemberDto(rule),
+                ),
+                targetRuleId: target?.id ?? null,
+                differences: unifyDifferences([
+                  ...members,
+                  ...(existingGlobal ? [existingGlobal] : []),
+                ]),
+              }
+            : {}),
           key,
           origin: providerRuleOrigin(first)!,
           eventName: conversionEventNameSchema.parse(
@@ -1473,7 +2410,7 @@ export class ProviderConversionRulesService {
   ): Promise<ProviderConversionRuleUnifyResultDto> {
     this.requireRulesEnabled();
     const ruleIds = [...new Set(input.ruleIds)].sort();
-    if (ruleIds.length < 2) {
+    if (ruleIds.length < 1) {
       throw new BadRequestException("Selecione ao menos duas regras");
     }
 
@@ -1487,42 +2424,54 @@ export class ProviderConversionRulesService {
         throw new NotFoundException(ruleNotFoundMessage);
       }
 
-      const unifiedInto = new Set(
-        rules.map((rule) => rule.unifiedIntoProviderRuleId ?? null),
-      );
-      if (!unifiedInto.has(null)) {
-        if (unifiedInto.size !== 1) {
-          throw new ConflictException(
-            "Estas regras foram unificadas em regras diferentes",
-          );
-        }
-        const target = await this.requireRule(
-          transaction,
-          workspaceId,
-          [...unifiedInto][0]!,
+      const linked = rules.filter((rule) => rule.unifiedIntoProviderRuleId);
+      if (linked.length > 0) {
+        const targets = new Set(
+          linked.map((rule) => rule.unifiedIntoProviderRuleId!),
         );
-        return {
-          outcome: "replayed" as const,
-          target,
-          deactivatedRuleIds: ruleIds,
-          newlyCoveredChannelIds: [] as string[],
-        };
-      }
-      if (unifiedInto.size > 1) {
+        const unlinked = rules.filter(
+          (rule) => !rule.unifiedIntoProviderRuleId,
+        );
+        // Replay: every rule points to the same target (an automation
+        // "Unificar" may have promoted one of the requested rules itself).
+        if (
+          targets.size === 1 &&
+          unlinked.every((rule) => targets.has(rule.id))
+        ) {
+          const target = await this.requireRule(
+            transaction,
+            workspaceId,
+            [...targets][0]!,
+          );
+          return {
+            outcome: "replayed" as const,
+            target,
+            deactivatedRuleIds: linked.map((rule) => rule.id).sort(),
+            newlyCoveredChannelIds: [] as string[],
+          };
+        }
         throw new ConflictException(
-          "Algumas destas regras ja foram unificadas; atualize a lista",
+          unlinked.length === 0
+            ? "Estas regras foram unificadas em regras diferentes"
+            : "Algumas destas regras ja foram unificadas; atualize a lista",
         );
       }
 
       const signatures = rules.map((rule) => this.unifySignature(rule));
       const key = signatures[0]?.key;
+      const automation = isUnifiableAutomationOrigin(
+        signatures[0]?.origin ?? null,
+      );
+      // Requested rules that are already the target ("todas as conexoes")
+      // never pause themselves.
       if (
         !key ||
         signatures.some((signature) => signature?.key !== key) ||
         rules.some(
           (rule) =>
             !rule.conversionRule.active ||
-            providerRuleScope(rule) !== "specific_numbers",
+            // Automations may fold extra per-connection "all numbers" rules.
+            (!automation && providerRuleScope(rule) !== "specific_numbers"),
         )
       ) {
         throw new ConflictException(
@@ -1534,9 +2483,6 @@ export class ProviderConversionRulesService {
         (left, right) => left.createdAt.getTime() - right.createdAt.getTime(),
       )[0]!;
       const origin = providerRuleOrigin(first)!;
-      if (first.mode === "production") {
-        this.assertModeAllowed("production", null);
-      }
 
       const peers = await transaction.providerConversionRuleConfig.findMany({
         where: {
@@ -1550,11 +2496,47 @@ export class ProviderConversionRulesService {
         },
         include: providerRuleInclude,
       });
-      const existing = peers.find(
-        (peer) =>
-          providerRuleScope(peer) === "all_numbers" &&
-          this.unifySignature(peer)?.key === key,
-      );
+      const requested = new Set(ruleIds);
+      const existing = peers
+        .filter((peer) => !requested.has(peer.id))
+        .sort(
+          (left, right) => left.createdAt.getTime() - right.createdAt.getTime(),
+        )
+        .find(
+          (peer) =>
+            providerRuleScope(peer) === "all_numbers" &&
+            this.unifySignature(peer)?.key === key &&
+            (!automation || unifyAutomationTargetEligible(peer)),
+        );
+      if (ruleIds.length < 2 && !(automation && existing)) {
+        throw new BadRequestException("Selecione ao menos duas regras");
+      }
+      // Automations of one event may differ in value or mode: the target's
+      // prevail, so the operator must have seen and confirmed it.
+      if (automation) {
+        const differences = unifyDifferences([
+          ...rules,
+          ...(existing ? [existing] : []),
+        ]);
+        if (differences.length > 0 && input.acknowledgeDifferences !== true) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: "Conflict",
+            code: "provider_rule_unify_differences",
+            differences,
+            message:
+              "As regras têm valores ou modos diferentes; confirme quais valores vão valer",
+          });
+        }
+      }
+      const targetMode = existing
+        ? existing.mode
+        : automation
+          ? (automationPromotionTarget(rules)?.mode ?? first.mode)
+          : first.mode;
+      if (targetMode === "production") {
+        this.assertModeAllowed("production", null);
+      }
       // Unificar cria uma regra global: com mais canais do que o limite de
       // avaliação a cobertura não é confiável, então recusa em vez de criar.
       const scan = await scanWorkspaceScopeChannels(transaction, workspaceId);
@@ -1565,8 +2547,22 @@ export class ProviderConversionRulesService {
       }
       const coverage = this.unifyCoverage(rules, peers, scan.channels);
 
+      // Automations keep their connection binding (anchor + signed URL), so
+      // without an existing rule for all numbers one of the requested rules
+      // becomes it (its URL, history and connection stay); never a new
+      // unbound rule without URL.
+      const promoted =
+        !existing && automation
+          ? await this.promoteUnifiedAutomation(transaction, {
+              workspaceId,
+              rules,
+              name: input.name ?? null,
+              actorUserId,
+            })
+          : null;
       const targetId =
         existing?.id ??
+        promoted?.id ??
         (await this.createUnifiedRule(transaction, {
           workspaceId,
           template: first,
@@ -1574,16 +2570,18 @@ export class ProviderConversionRulesService {
           name: input.name ?? first.conversionRule.name,
           actorUserId,
         }));
+      const pausedRules = rules.filter((rule) => rule.id !== targetId);
+      const pausedRuleIds = pausedRules.map((rule) => rule.id).sort();
 
       await transaction.conversionRule.updateMany({
         where: {
           workspaceId,
-          id: { in: rules.map((rule) => rule.conversionRuleId) },
+          id: { in: pausedRules.map((rule) => rule.conversionRuleId) },
         },
         data: { active: false },
       });
       await transaction.providerConversionRuleConfig.updateMany({
-        where: { workspaceId, id: { in: ruleIds } },
+        where: { workspaceId, id: { in: pausedRuleIds } },
         data: {
           mode: "observation",
           productionActivatedAt: null,
@@ -1596,19 +2594,34 @@ export class ProviderConversionRulesService {
         actorUserId,
         action: "provider_conversion_rule.unified",
         targetId,
-        resultStatus: existing ? "reused_existing" : "created",
+        resultStatus: existing
+          ? "reused_existing"
+          : promoted
+            ? "promoted_member"
+            : "created",
         afterSummary: {
           origin,
           eventName: first.conversionRule.eventName,
-          mode: first.mode,
-          sourceRuleIds: ruleIds,
+          mode: targetMode,
+          ...(automation
+            ? {
+                acknowledgedDifferences: unifyDifferences([
+                  ...rules,
+                  ...(existing ? [existing] : []),
+                ]),
+              }
+            : {}),
+          sourceRuleIds: pausedRuleIds,
+          ...(promoted
+            ? { previousChannelIds: promoted.previousChannelIds }
+            : {}),
           sourceChannelIds: coverage.channelIds,
           newlyCoveredChannelIds: coverage.newlyCoveredChannelIds,
           overriddenChannelIds: coverage.overriddenChannelIds,
           duplicatePhoneChannelIds: coverage.duplicatePhoneChannelIds,
         },
       });
-      for (const rule of rules) {
+      for (const rule of pausedRules) {
         await this.createAudit(transaction, {
           workspaceId,
           actorUserId,
@@ -1627,17 +2640,70 @@ export class ProviderConversionRulesService {
       return {
         outcome: existing ? ("reused_existing" as const) : ("created" as const),
         target: await this.requireRule(transaction, workspaceId, targetId),
-        deactivatedRuleIds: ruleIds,
+        deactivatedRuleIds: pausedRuleIds,
         newlyCoveredChannelIds: coverage.newlyCoveredChannelIds,
       };
     });
 
+    // A production global rule produced (or reused) by "Unificar" promotes
+    // the numbers it now covers, exactly as "Envio ativo" does.
+    let target = result.target;
+    if (
+      result.outcome !== "replayed" &&
+      target.mode === "production" &&
+      target.conversionRule.active
+    ) {
+      await this.cascadeGlobalNumbers(workspaceId, target.id, actorUserId);
+      target = await this.requireRule(this.prisma, workspaceId, target.id);
+    }
+
     return {
       outcome: result.outcome,
-      rule: await this.toScopedDto(workspaceId, result.target),
+      rule: await this.toScopedDto(workspaceId, target),
       deactivatedRuleIds: result.deactivatedRuleIds,
       newlyCoveredChannelIds: result.newlyCoveredChannelIds,
     };
+  }
+
+  /**
+   * Automation "Unificar" without a rule for all numbers yet: the oldest
+   * requested rule whose connection is still live (an "all numbers" one
+   * first) becomes the rule for all numbers of the provider. Its chosen
+   * numbers are recorded in the audit before the scope rows go, exactly like
+   * switching a rule to "Todos os numeros" in Gerenciar.
+   */
+  private async promoteUnifiedAutomation(
+    transaction: Prisma.TransactionClient,
+    input: {
+      workspaceId: string;
+      rules: PersistedProviderRule[];
+      name: string | null;
+      actorUserId: string;
+    },
+  ): Promise<{ id: string; previousChannelIds: string[] }> {
+    const target = automationPromotionTarget(input.rules);
+    if (!target) {
+      throw new ConflictException(
+        "Nenhuma destas regras tem uma conexão ativa; conecte o número novo e crie a regra para todos os números",
+      );
+    }
+    const previousChannelIds = target.channels.map(
+      (channel) => channel.channelId,
+    );
+    await transaction.providerConversionRuleConfig.update({
+      where: { id: target.id },
+      data: { scope: "all_numbers", crossConnectionScope: true },
+    });
+    await transaction.providerConversionRuleChannel.deleteMany({
+      where: { workspaceId: input.workspaceId, providerRuleId: target.id },
+    });
+    if (input.name && input.name !== target.conversionRule.name) {
+      await transaction.conversionRule.updateMany({
+        where: { workspaceId: input.workspaceId, id: target.conversionRuleId },
+        data: { name: input.name },
+      });
+    }
+    return { id: target.id, previousChannelIds };
   }
 
   private async createUnifiedRule(
@@ -1732,8 +2798,25 @@ export class ProviderConversionRulesService {
     rule: PersistedProviderRule,
   ): { key: string; origin: ProviderRuleOrigin } | null {
     const origin = providerRuleOrigin(rule);
-    if (!origin || !providerRuleOriginUnifiable(origin) || rule.removedAt) {
+    if (
+      !origin ||
+      (!providerRuleOriginUnifiable(origin) &&
+        !isUnifiableAutomationOrigin(origin)) ||
+      rule.removedAt
+    ) {
       return null;
+    }
+    if (isUnifiableAutomationOrigin(origin)) {
+      // Umbler/Unnichat: one rule per provider and event. Value and mode may
+      // differ; the review shows them and which ones prevail.
+      const key = createHash("sha256")
+        .update(
+          JSON.stringify({ origin, eventName: rule.conversionRule.eventName }),
+          "utf8",
+        )
+        .digest("hex")
+        .slice(0, 32);
+      return { key, origin };
     }
     const normalize = (value: string) =>
       value.normalize("NFKC").trim().toLocaleLowerCase("pt-BR");
@@ -1825,6 +2908,8 @@ export class ProviderConversionRulesService {
       {
         ...first,
         scope: "all_numbers",
+        // Automations: the unified rule spans every connection.
+        crossConnectionScope: true,
         connectionId: null,
         parserRelease: null,
         connection: null,
@@ -1928,11 +3013,13 @@ export class ProviderConversionRulesService {
   private createOrigin(
     input: ProviderConversionRuleCreateInputDto,
     connection: { provider: string } | null,
-    isPaytAutomation: boolean,
+    salesPlatform: SalesPlatformProviderDto | null,
   ): ProviderRuleOrigin {
     if (input.triggerType === "message_phrase") return "message_phrase";
     if (input.triggerType === "structured_catalog") return "structured_catalog";
-    if (isPaytAutomation) return "automation_payt";
+    if (salesPlatform === "braip") return "automation_braip";
+    if (salesPlatform === "yampi") return "automation_yampi";
+    if (salesPlatform === "payt") return "automation_payt";
     // Without a connection, a provider automation can only be a WhatsApp
     // label rule (the Umbler automation always names its connection).
     const origin = providerRuleOrigin({
@@ -1942,7 +3029,7 @@ export class ProviderConversionRulesService {
     });
     if (!origin) {
       throw new BadRequestException(
-        "Automacao por tag ainda so esta disponivel para este provedor",
+        "Automação por tag ainda só está disponível para este provedor",
       );
     }
     return origin;
@@ -2000,7 +3087,10 @@ export class ProviderConversionRulesService {
           rule.origin === "whatsapp_label" ||
           rule.origin === "automation_umbler" ||
           rule.origin === "automation_payt" ||
-          rule.origin === "automation_unnichat"
+          rule.origin === "automation_braip" ||
+          rule.origin === "automation_yampi" ||
+          rule.origin === "automation_unnichat" ||
+          rule.origin === "automation_gohighlevel"
             ? "provider_automation"
             : rule.origin,
         eventName: "",
@@ -2010,8 +3100,14 @@ export class ProviderConversionRulesService {
           ? { provider: "umbler" }
           : rule.origin === "automation_payt"
             ? { provider: "payt" }
+            : rule.origin === "automation_braip"
+              ? { provider: "braip" }
+            : rule.origin === "automation_yampi"
+              ? { provider: "yampi" }
             : rule.origin === "automation_unnichat"
               ? { provider: "unnichat" }
+            : rule.origin === "automation_gohighlevel"
+              ? { provider: "gohighlevel" }
               : null,
       connection: null,
       messageAuthorScope: rule.messageAuthorScope,
@@ -2034,15 +3130,19 @@ export class ProviderConversionRulesService {
    *  - bound + specific: the historical cascade (connection and channels);
    *  - unbound + specific: the same cascade for each connection of the
    *    chosen numbers;
-   *  - all numbers: only the rule switches. A global rule never promotes
-   *    every number of the workspace; each occurrence is gated by the live
-   *    production state of its own number (and of the Umbler connection for
-   *    the automation).
+   *  - all numbers: only the rule switches inside this transaction. After the
+   *    commit, cascadeGlobalNumbers promotes the covered numbers that can be
+   *    promoted (WhatsApp connection active, Meta route present, nothing
+   *    paused by an operator), each in its own transaction; the others are
+   *    reported as `pendingNumbers` and each occurrence keeps being gated by
+   *    the live production state of its own number (and of the Umbler
+   *    connection for the automation).
    */
   private async activateScopedProduction(
     transaction: Prisma.TransactionClient,
     input: {
       workspaceId: string;
+      providerRuleId: string;
       boundConnectionId: string | null;
       scope: ProviderConversionRuleScopeDto;
       channelIds: string[];
@@ -2056,6 +3156,7 @@ export class ProviderConversionRulesService {
     if (input.boundConnectionId !== null) {
       await this.cascadeProductionActivation(transaction, {
         workspaceId: input.workspaceId,
+        providerRuleId: input.providerRuleId,
         connectionId: input.boundConnectionId,
         channelIds: input.channelIds,
         actorUserId: input.actorUserId,
@@ -2064,10 +3165,45 @@ export class ProviderConversionRulesService {
     }
     const channels = await transaction.inboundWebhookChannel.findMany({
       where: { workspaceId: input.workspaceId, id: { in: input.channelIds } },
-      select: { id: true, connectionId: true },
+      select: {
+        id: true,
+        connectionId: true,
+        connection: { select: { removedAt: true } },
+        whatsappInstance: { select: { status: true } },
+      },
     });
+    // nod (porte do #66): a rule without a bound connection groups its
+    // numbers by connection. A number whose connection was removed (any
+    // removed inbound connection, including a Uazapi/WAHA bridge connection)
+    // used to send the whole activation to a 404 on that connection; its scope
+    // row is an orphan and is dropped here, the live numbers keep going.
+    const orphanIds = [
+      ...new Set([
+        ...input.channelIds.filter(
+          (channelId) => !channels.some((channel) => channel.id === channelId),
+        ),
+        ...channels
+          .filter((channel) => channel.connection.removedAt !== null)
+          .map((channel) => channel.id),
+      ]),
+    ];
+    if (orphanIds.length > 0) {
+      await this.dropOrphanChannelScopes(transaction, {
+        workspaceId: input.workspaceId,
+        providerRuleId: input.providerRuleId,
+        connectionId: null,
+        orphanIds,
+        remainingChannelIds: channels
+          .filter((channel) => channel.connection.removedAt === null)
+          .map((channel) => channel.id),
+        actorUserId: input.actorUserId,
+      });
+    }
     const byConnection = new Map<string, string[]>();
     for (const channel of channels) {
+      if (channel.connection.removedAt !== null) continue;
+      // nod: a Uazapi/WAHA number deleted in Integrations is never activated.
+      if (channel.whatsappInstance?.status === "suspended") continue;
       byConnection.set(channel.connectionId, [
         ...(byConnection.get(channel.connectionId) ?? []),
         channel.id,
@@ -2081,6 +3217,7 @@ export class ProviderConversionRulesService {
     for (const [connectionId, channelIds] of byConnection) {
       await this.cascadeProductionActivation(transaction, {
         workspaceId: input.workspaceId,
+        providerRuleId: input.providerRuleId,
         connectionId,
         channelIds,
         actorUserId: input.actorUserId,
@@ -2124,14 +3261,723 @@ export class ProviderConversionRulesService {
     rules: PersistedProviderRule[],
     peers: PersistedProviderRule[],
   ): Promise<ProviderConversionRuleDto[]> {
-    const channels = rules.some(
+    const hasGlobal = rules.some(
       (rule) => providerRuleScope(rule) === "all_numbers",
-    )
+    );
+    const channels = hasGlobal
       ? await listWorkspaceScopeChannels(client, workspaceId)
       : [];
-    return rules.map((rule) =>
-      this.toDto(rule, this.effectiveScope(rule, peers, channels)),
+    const scopes = rules.map((rule) =>
+      this.effectiveScope(rule, peers, channels),
     );
+    const pending = hasGlobal
+      ? await this.pendingNumbersByRule(client, workspaceId, rules, scopes)
+      : new Map<string, ProviderConversionRulePendingNumberDto[]>();
+    return rules.map((rule, index) =>
+      this.toDto(rule, scopes[index], pending.get(rule.id)),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // "Todos os números": production cascade of the covered numbers
+  // ------------------------------------------------------------------
+
+  /**
+   * Numbers covered by each active global rule (its effective channels) that
+   * do not send yet: gate connection not in production or channel not
+   * active. Read-only; the reason says what would unblock each number.
+   */
+  private async pendingNumbersByRule(
+    client: Pick<Prisma.TransactionClient, "inboundWebhookChannel">,
+    workspaceId: string,
+    rules: PersistedProviderRule[],
+    scopes: Array<{ effectiveChannelIds: string[] }>,
+  ): Promise<Map<string, ProviderConversionRulePendingNumberDto[]>> {
+    const targets = rules
+      .map((rule, index) => ({
+        rule,
+        channelIds:
+          providerRuleScope(rule) === "all_numbers" &&
+          rule.conversionRule.active
+            ? (scopes[index]?.effectiveChannelIds ?? [])
+            : [],
+      }))
+      .filter((target) => target.channelIds.length > 0);
+    const result = new Map<string, ProviderConversionRulePendingNumberDto[]>();
+    if (targets.length === 0) return result;
+
+    const ids = [...new Set(targets.flatMap((target) => target.channelIds))];
+    const rows = (await client.inboundWebhookChannel.findMany({
+      where: {
+        workspaceId,
+        id: { in: ids },
+        connection: { is: { workspaceId, removedAt: null } },
+      },
+      select: pendingChannelSelect(),
+    })) as PendingChannelRow[];
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    // Bound rules: their own connection. Unbound rules and Umbler/Unnichat
+    // rules for all numbers: the connection of each covered number. Payt
+    // (porte do #171): the anchor, then the number's own connection (a
+    // number live only on the anchor never sends).
+    const gateOf = (rule: PersistedProviderRule, channel: PendingChannelRow) =>
+      rule.connectionId &&
+      rule.connection &&
+      providerRuleNumberGateConnectionId(
+        rule,
+        { connectionId: channel.connection.id },
+        rule.connection.status,
+      ) === rule.connectionId
+        ? {
+            id: rule.connection.id,
+            provider: rule.connection.provider as string,
+            status: rule.connection.status as string,
+          }
+        : {
+            id: channel.connection.id,
+            provider: channel.connection.provider as string,
+            status: channel.connection.status as string,
+          };
+
+    const gatesToPromote = new Set<string>();
+    for (const target of targets) {
+      for (const channelId of target.channelIds) {
+        const channel = byId.get(channelId);
+        if (!channel) continue;
+        const gate = gateOf(target.rule, channel);
+        if (gate.status !== "production") gatesToPromote.add(gate.id);
+      }
+    }
+    const siblings = gatesToPromote.size
+      ? ((await client.inboundWebhookChannel.findMany({
+          where: {
+            workspaceId,
+            connectionId: { in: [...gatesToPromote] },
+            status: "active",
+          },
+          select: pendingChannelSelect(),
+        })) as PendingChannelRow[])
+      : [];
+    const siblingsByConnection = new Map<string, PendingChannelRow[]>();
+    for (const sibling of siblings) {
+      siblingsByConnection.set(sibling.connectionId, [
+        ...(siblingsByConnection.get(sibling.connectionId) ?? []),
+        sibling,
+      ]);
+    }
+
+    for (const target of targets) {
+      const pending: ProviderConversionRulePendingNumberDto[] = [];
+      for (const channelId of target.channelIds) {
+        const channel = byId.get(channelId);
+        if (!channel) continue;
+        const gate = gateOf(target.rule, channel);
+        const state = pendingNumberState({
+          channel,
+          gate,
+          siblings: siblingsByConnection.get(gate.id) ?? [],
+        });
+        if (state) pending.push(state);
+      }
+      result.set(target.rule.id, pending);
+    }
+    return result;
+  }
+
+  /**
+   * After a production global rule is written (create, "Envio ativo", edit
+   * into all numbers, "Unificar"): promote every covered number that can be
+   * promoted. Each number runs in its OWN transaction, after the rule commit,
+   * so one failing number (Meta route, replay in flight, concurrent edit)
+   * never rolls the rule back nor blocks the other numbers, and a partial
+   * promotion of one number is impossible. Paused channels and connections
+   * are left alone (an operator paused them); numbers whose WhatsApp
+   * connection is not active or without a Meta route are only reported.
+   * Never throws: the rule is already committed and its pending numbers stay
+   * visible on the screen.
+   */
+  private async cascadeGlobalNumbers(
+    workspaceId: string,
+    providerRuleId: string,
+    actorUserId: string,
+  ): Promise<GlobalNumberActivation[]> {
+    try {
+      const rule = await this.requireRule(
+        this.prisma,
+        workspaceId,
+        providerRuleId,
+      );
+      if (
+        providerRuleScope(rule) !== "all_numbers" ||
+        !rule.conversionRule.active ||
+        rule.mode !== "production"
+      ) {
+        return [];
+      }
+      this.requireProductionEnabledConfig();
+      const dto = await this.toScopedDto(workspaceId, rule);
+      const pending = dto.pendingNumbers ?? [];
+      const candidates = pending.filter(
+        (number) =>
+          number.activatable &&
+          number.channelStatus !== "paused" &&
+          number.connectionStatus !== "paused" &&
+          !this.salesNumberOwnConnectionGate(rule, number),
+      );
+      const results: GlobalNumberActivation[] = [];
+      for (const number of candidates.slice(0, GLOBAL_RULE_CASCADE_LIMIT)) {
+        results.push(
+          await this.activateCoveredNumber({
+            workspaceId,
+            rule,
+            channelId: number.channelId,
+            actorUserId,
+            allowPausedChannel: false,
+          }),
+        );
+      }
+      if (pending.length > 0) {
+        await this.createAudit(this.prisma, {
+          workspaceId,
+          actorUserId,
+          action: "provider_conversion_rule.global_numbers_activated",
+          targetId: rule.id,
+          resultStatus: results.some((item) => item.outcome === "promoted")
+            ? "promoted"
+            : "pending",
+          afterSummary: {
+            promotedChannelIds: results
+              .filter((item) => item.outcome === "promoted")
+              .map((item) => item.channelId),
+            pending: [
+              ...results
+                .filter((item) => item.outcome === "pending")
+                .map((item) => ({
+                  channelId: item.channelId,
+                  reason: item.reason,
+                  errorCode: item.errorCode ?? null,
+                })),
+              ...pending
+                .filter(
+                  (number) =>
+                    !results.some((item) => item.channelId === number.channelId),
+                )
+                .map((number) => ({
+                  channelId: number.channelId,
+                  reason: number.reason,
+                  errorCode: null,
+                })),
+            ].slice(0, 200),
+            truncated: candidates.length > GLOBAL_RULE_CASCADE_LIMIT,
+          },
+        });
+      }
+      return results;
+    } catch (error) {
+      this.logger.warn(
+        JSON.stringify({
+          event: "provider_rule_global_cascade_failed",
+          workspaceId,
+          providerRuleId,
+          error: activationErrorCode(error),
+        }),
+      );
+      return [];
+    }
+  }
+
+  /**
+   * A sales-platform number held back by its OWN connection (the anchor is
+   * live). Only the explicit "Ativar envio neste número" promotes that
+   * connection: it may carry other rules and numbers, so neither the save
+   * cascade nor the automatic activation touches it.
+   *
+   * Adaptação nod: a ponte Uazapi/WAHA é uma conexão por número (1:1 com a
+   * conexão WhatsApp do aluno), a mesma que a regra global de frase já ativa
+   * sozinha; ela segue o cascade e a ativação automática normais.
+   */
+  private salesNumberOwnConnectionGate(
+    rule: PersistedProviderRule,
+    number: Pick<
+      ProviderConversionRulePendingNumberDto,
+      "connectionId" | "provider"
+    >,
+  ): boolean {
+    return (
+      providerRuleIsSalesPlatform(rule) &&
+      rule.connectionId !== null &&
+      number.connectionId !== rule.connectionId &&
+      !isBridgedWhatsappProvider(number.provider)
+    );
+  }
+
+  /**
+   * Promotes ONE covered number with the same activation the Integrations
+   * buttons run (channel "Ativar envio", then the connection's "Ativar envios
+   * automáticos"), inside its own transaction.
+   */
+  private async activateCoveredNumber(input: {
+    workspaceId: string;
+    rule: PersistedProviderRule;
+    channelId: string;
+    /** null: system actor (automatic activation). */
+    actorUserId: string | null;
+    allowPausedChannel: boolean;
+  }): Promise<GlobalNumberActivation> {
+    const { workspaceId, channelId, actorUserId } = input;
+    let fallback: ProviderConversionRulePendingNumberReasonDto =
+      "connection_not_production";
+    try {
+      return await this.prisma.$transaction(async (transaction) => {
+        const channel = await requireInboundWebhookChannel(
+          transaction,
+          workspaceId,
+          channelId,
+        );
+        const anchorGate = await requireInboundWebhookConnection(
+          transaction,
+          workspaceId,
+          providerRuleGateConnectionId(input.rule, channel),
+        );
+        // Payt: with the anchor live, the number's own connection is the
+        // gate that still holds the number back.
+        const numberGateId = providerRuleNumberGateConnectionId(
+          input.rule,
+          channel,
+          anchorGate.status,
+        );
+        const gate =
+          numberGateId === anchorGate.id
+            ? anchorGate
+            : await requireInboundWebhookConnection(
+                transaction,
+                workspaceId,
+                numberGateId,
+              );
+        if (gate.status === "production" && channel.status === "active") {
+          return { channelId, outcome: "already_live" as const, reason: null };
+        }
+        fallback =
+          channel.status !== "active"
+            ? "channel_not_active"
+            : "connection_not_production";
+        // A paused connection (it may carry several numbers: Umbler,
+        // Gupshup) is never resumed from a rule: only Integrações does it.
+        if (gate.status === "paused") {
+          return {
+            channelId,
+            outcome: "pending" as const,
+            reason: "connection_paused" as const,
+          };
+        }
+        // A paused channel is this number alone: only an explicit click on
+        // "Ativar envio neste número" resumes it, never the cascade.
+        if (!input.allowPausedChannel && channel.status === "paused") {
+          return { channelId, outcome: "pending" as const, reason: fallback };
+        }
+        const liveRow = (await transaction.inboundWebhookChannel.findFirst({
+          where: { id: channelId, workspaceId },
+          select: pendingChannelSelect(),
+        })) as PendingChannelRow | null;
+        if (!liveRow || !channelConnectable(liveRow)) {
+          return {
+            channelId,
+            outcome: "pending" as const,
+            reason: "whatsapp_connection_inactive" as const,
+          };
+        }
+        const requireValidMetaRoute = metaRouteRequiredForProvider(
+          gate.provider,
+        );
+        const seats = this.seatHook();
+        if (channel.status !== "active") {
+          await applyInboundWebhookChannelStatus(transaction, {
+            workspaceId,
+            channelId,
+            status: "active",
+            actorUserId,
+            requireValidMetaRoute,
+            seats,
+          });
+        }
+        if (gate.status !== "production") {
+          await applyInboundWebhookConnectionStatus(transaction, {
+            workspaceId,
+            connectionId: gate.id,
+            status: "production",
+            actorUserId,
+            requireValidMetaRoute,
+            seats,
+            env: this.env,
+          });
+        }
+        return { channelId, outcome: "promoted" as const, reason: null };
+      });
+    } catch (error) {
+      return {
+        channelId,
+        outcome: "pending",
+        reason: pendingReasonFromError(error, fallback),
+        errorCode: activationErrorCode(error),
+      };
+    }
+  }
+
+  /**
+   * Automatic activation (system actor): every covered number of the
+   * workspace's ACTIVE production "Todos os números" rules that can be
+   * promoted is promoted now, with exactly the same per-number activation as
+   * the cascade (Meta route gate, own transaction, paused channels/
+   * connections left alone). Called by GlobalRuleAutoActivationService when a
+   * QR bridge is created and by its hourly reconciliation. Idempotent and a
+   * no-op when nothing applies; failures stay in pendingNumbers.
+   *
+   * Stricter than a human save: only numbers that were NEVER live are
+   * touched. A number whose channel or gate connection has a
+   * productionActivatedAt, or any connection_promoted / connection_observation
+   * / connection_paused / channel_activated / channel_paused audit, was
+   * decided on by an operator (e.g. "Voltar para observação") and is left
+   * alone; the screen keeps it in pendingNumbers with its button.
+   *
+   * Backoff: a number whose last automatic attempt failed is skipped for
+   * GLOBAL_AUTO_ACTIVATION_BACKOFF_MS unless a newer triggering event
+   * (`eventAt`) arrived; never-tried numbers go first, then the oldest
+   * attempts, so failing numbers cannot starve the others. The
+   * `provider_conversion_rule.global_number_auto_activated` audit (actor
+   * system) is written for every promotion, and for a failure only when its
+   * reason changed since the last automatic attempt.
+   */
+  async autoActivateGlobalNumbers(
+    workspaceId: string,
+    trigger: string,
+    options: {
+      eventAt?: Date | null;
+      now?: Date;
+      /**
+       * Work budget of the caller (GlobalRuleAutoActivationService): checked
+       * before each number, so one workspace never outlives the run lock.
+       */
+      shouldStop?: () => boolean;
+    } = {},
+  ): Promise<{ attempted: number; promoted: number }> {
+    const now = options.now ?? new Date();
+    const none = { attempted: 0, promoted: 0 };
+    const config = parseInboundWebhooksConfig(this.env);
+    if (
+      !config.enabled ||
+      !config.conversionRulesEnabled ||
+      !config.productionEnabled ||
+      !config.conversionProductionEnabled
+    ) {
+      return none;
+    }
+    const rules = await this.prisma.providerConversionRuleConfig.findMany({
+      where: {
+        workspaceId,
+        removedAt: null,
+        scope: "all_numbers",
+        mode: "production",
+        conversionRule: { active: true },
+      },
+      include: providerRuleInclude,
+      orderBy: { createdAt: "asc" },
+    });
+    if (rules.length === 0) return none;
+    const peers = await this.prisma.providerConversionRuleConfig.findMany({
+      where: { workspaceId, removedAt: null },
+      include: providerRuleInclude,
+    });
+    const dtos = await this.toDtos(this.prisma, workspaceId, rules, peers);
+
+    // One attempt per (gate, number): bound rules are gated by their own
+    // connection, unbound ones by the number's connection.
+    const targets = new Map<
+      string,
+      { rule: PersistedProviderRule; channelId: string; ruleIds: string[] }
+    >();
+    rules.forEach((rule, index) => {
+      for (const number of dtos[index]?.pendingNumbers ?? []) {
+        if (
+          !number.activatable ||
+          number.channelStatus === "paused" ||
+          number.connectionStatus === "paused" ||
+          this.salesNumberOwnConnectionGate(rule, number)
+        ) {
+          continue;
+        }
+        const key = `${rule.connectionId ?? ""}:${number.channelId}`;
+        const target = targets.get(key);
+        if (target) target.ruleIds.push(rule.id);
+        else
+          targets.set(key, {
+            rule,
+            channelId: number.channelId,
+            ruleIds: [rule.id],
+          });
+      }
+    });
+
+    if (targets.size === 0) return none;
+
+    const channelIds = [
+      ...new Set([...targets.values()].map((target) => target.channelId)),
+    ];
+    const channelRows = await this.prisma.inboundWebhookChannel.findMany({
+      where: { workspaceId, id: { in: channelIds } },
+      select: {
+        id: true,
+        connectionId: true,
+        productionActivatedAt: true,
+        connection: { select: { id: true, productionActivatedAt: true } },
+      },
+    });
+    const channelById = new Map(channelRows.map((row) => [row.id, row]));
+    // Payt (porte do #171): with the anchor live, the gate is the number's
+    // own connection (only the Uazapi/WAHA bridge reaches here; see
+    // salesNumberOwnConnectionGate).
+    const gateOf = (target: { rule: PersistedProviderRule; channelId: string }) => {
+      const channelConnectionId = channelById.get(target.channelId)?.connectionId;
+      return channelConnectionId
+        ? providerRuleNumberGateConnectionId(
+            target.rule,
+            { connectionId: channelConnectionId },
+            target.rule.connection?.status,
+          )
+        : (target.rule.connectionId ?? null);
+    };
+    const gateIds = [
+      ...new Set(
+        [...targets.values()]
+          .map(gateOf)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const history = await this.prisma.auditLog.findMany({
+      where: {
+        workspaceId,
+        OR: [
+          {
+            targetType: "InboundWebhookConnection",
+            targetId: { in: gateIds },
+            action: { in: [...OPERATOR_CONNECTION_ACTIONS] },
+          },
+          {
+            targetType: "InboundWebhookChannel",
+            targetId: { in: channelIds },
+            action: {
+              in: [...OPERATOR_CHANNEL_ACTIONS, GLOBAL_AUTO_ACTIVATED_ACTION],
+            },
+          },
+        ],
+      },
+      select: {
+        action: true,
+        targetId: true,
+        createdAt: true,
+        resultStatus: true,
+        afterSummary: true,
+      },
+      orderBy: { createdAt: "asc" },
+    });
+    const touched = new Set<string>();
+    const lastAuto = new Map<string, (typeof history)[number]>();
+    for (const entry of history) {
+      if (entry.action === GLOBAL_AUTO_ACTIVATED_ACTION) {
+        lastAuto.set(entry.targetId, entry);
+      } else {
+        touched.add(entry.targetId);
+      }
+    }
+    const neverLive = (target: {
+      rule: PersistedProviderRule;
+      channelId: string;
+    }) => {
+      const channel = channelById.get(target.channelId);
+      const gateId = gateOf(target);
+      const gateActivatedAt =
+        target.rule.connectionId && gateId === target.rule.connectionId
+          ? (target.rule.connection?.productionActivatedAt ?? null)
+          : (channel?.connection.productionActivatedAt ?? null);
+      return (
+        channel !== undefined &&
+        gateId !== null &&
+        channel.productionActivatedAt === null &&
+        gateActivatedAt === null &&
+        !touched.has(target.channelId) &&
+        !touched.has(gateId)
+      );
+    };
+    const failureKey = (channelId: string) => `${workspaceId}:${channelId}`;
+    /** Latest failed automatic attempt: audit (durable) or memory (newer). */
+    const lastFailureAt = (channelId: string): number | null => {
+      const last = lastAuto.get(channelId);
+      const durable =
+        last && last.resultStatus === "pending" ? last.createdAt.getTime() : null;
+      const memory = this.autoActivationFailures.get(failureKey(channelId)) ?? null;
+      if (durable === null) return memory;
+      return memory === null ? durable : Math.max(durable, memory);
+    };
+    const inBackoff = (channelId: string) => {
+      const failedAt = lastFailureAt(channelId);
+      return (
+        failedAt !== null &&
+        now.getTime() - failedAt < GLOBAL_AUTO_ACTIVATION_BACKOFF_MS &&
+        !(options.eventAt && options.eventAt.getTime() > failedAt)
+      );
+    };
+    const lastTryAt = (channelId: string) =>
+      Math.max(
+        lastAuto.get(channelId)?.createdAt.getTime() ?? -1,
+        this.autoActivationFailures.get(failureKey(channelId)) ?? -1,
+      );
+    const queue = [...targets.values()]
+      .filter((target) => neverLive(target) && !inBackoff(target.channelId))
+      .sort(
+        (left, right) => lastTryAt(left.channelId) - lastTryAt(right.channelId),
+      );
+
+    let attempted = 0;
+    let promoted = 0;
+    for (const target of queue.slice(0, GLOBAL_RULE_CASCADE_LIMIT)) {
+      if (options.shouldStop?.()) break;
+      const result = await this.activateCoveredNumber({
+        workspaceId,
+        rule: target.rule,
+        channelId: target.channelId,
+        actorUserId: null,
+        allowPausedChannel: false,
+      });
+      if (result.outcome === "already_live") {
+        this.autoActivationFailures.delete(failureKey(target.channelId));
+        continue;
+      }
+      attempted += 1;
+      if (result.outcome === "promoted") {
+        promoted += 1;
+        this.autoActivationFailures.delete(failureKey(target.channelId));
+      } else {
+        this.rememberAutoActivationFailure(failureKey(target.channelId), now);
+      }
+      const last = lastAuto.get(target.channelId);
+      const lastSummary = this.auditJsonObject(last?.afterSummary ?? null);
+      if (
+        result.outcome === "pending" &&
+        last?.resultStatus === "pending" &&
+        lastSummary?.reason === result.reason &&
+        (lastSummary?.errorCode ?? null) === (result.errorCode ?? null)
+      ) {
+        // Same failure as last time: no new audit row (dedupe).
+        continue;
+      }
+      await this.prisma.auditLog.create({
+        data: {
+          workspaceId,
+          actorUserId: null,
+          actorType: "system",
+          action: GLOBAL_AUTO_ACTIVATED_ACTION,
+          targetType: "InboundWebhookChannel",
+          targetId: target.channelId,
+          reason: trigger.slice(0, 80),
+          sourceIp: null,
+          resultStatus: result.outcome,
+          afterSummary: {
+            ruleIds: target.ruleIds,
+            channelId: target.channelId,
+            trigger: trigger.slice(0, 80),
+            reason: result.reason,
+            errorCode: result.errorCode ?? null,
+          },
+        },
+      });
+    }
+    return { attempted, promoted };
+  }
+
+  /** Bounded: old entries (past the backoff) are dropped first. */
+  private rememberAutoActivationFailure(key: string, now: Date): void {
+    this.autoActivationFailures.delete(key);
+    this.autoActivationFailures.set(key, now.getTime());
+    if (this.autoActivationFailures.size <= 10_000) return;
+    for (const [entry, at] of this.autoActivationFailures) {
+      if (
+        this.autoActivationFailures.size <= 10_000 &&
+        now.getTime() - at < GLOBAL_AUTO_ACTIVATION_BACKOFF_MS
+      ) {
+        break;
+      }
+      this.autoActivationFailures.delete(entry);
+    }
+  }
+
+  /**
+   * "Ativar envio neste número" on a production global rule. Same activation
+   * as the Integrations buttons. An explicit click may resume a paused
+   * CHANNEL (this number only); a paused connection stays paused
+   * (connection_paused, see Integrações) and a WhatsApp connection that is
+   * not active (suspended/removed) is only reactivated in Integrações.
+   */
+  async activateGlobalRuleNumber(
+    workspaceId: string,
+    providerRuleId: string,
+    channelId: string,
+    actorUserId: string,
+  ): Promise<ProviderConversionRuleNumberActivationResultDto> {
+    this.requireProductionEnabledConfig();
+    const rule = await this.requireRule(
+      this.prisma,
+      workspaceId,
+      providerRuleId,
+    );
+    if (providerRuleScope(rule) !== "all_numbers") {
+      throw new BadRequestException(
+        "Esta ação vale apenas para regras de todos os números",
+      );
+    }
+    if (!rule.conversionRule.active || rule.mode !== "production") {
+      throw new ConflictException(
+        "Ative o envio automático da regra antes de ativar um número",
+      );
+    }
+    const dto = await this.toScopedDto(workspaceId, rule);
+    if (!(dto.effectiveChannelIds ?? []).includes(channelId)) {
+      throw new BadRequestException("Este número não é coberto por esta regra");
+    }
+    const pending = (dto.pendingNumbers ?? []).find(
+      (number) => number.channelId === channelId,
+    );
+    if (!pending) {
+      return { outcome: "already_live", reason: null, rule: dto };
+    }
+    const result = pending.activatable
+      ? await this.activateCoveredNumber({
+          workspaceId,
+          rule,
+          channelId,
+          actorUserId,
+          allowPausedChannel: true,
+        })
+      : ({
+          channelId,
+          outcome: "pending",
+          reason: pending.reason,
+        } satisfies GlobalNumberActivation);
+    await this.createAudit(this.prisma, {
+      workspaceId,
+      actorUserId,
+      action: "provider_conversion_rule.number_activation",
+      targetId: rule.id,
+      resultStatus: result.outcome,
+      afterSummary: {
+        channelId,
+        reason: result.reason,
+        errorCode: result.errorCode ?? null,
+      },
+    });
+    const fresh = await this.toScopedDto(
+      workspaceId,
+      await this.requireRule(this.prisma, workspaceId, providerRuleId),
+    );
+    return { outcome: result.outcome, reason: result.reason, rule: fresh };
   }
 
   private effectiveScope(
@@ -2172,6 +4018,22 @@ export class ProviderConversionRulesService {
     }
 
     return config;
+  }
+
+  /**
+   * Fase 6.1c (produção direta): modo de nascimento de uma regra. Produção
+   * quando o envio de conversões está ligado no servidor e o leitor é
+   * validado (ou a regra abrange conexões: cada ocorrência é barrada pelo
+   * leitor da própria conexão). Do contrário, observação.
+   */
+  private bornRuleMode(
+    config: { conversionProductionEnabled: boolean },
+    parserStatus: "observation_only" | "certified" | "retired" | null,
+  ): "observation" | "production" {
+    return config.conversionProductionEnabled &&
+      (parserStatus === null || parserStatus === "certified")
+      ? "production"
+      : "observation";
   }
 
   private assertModeAllowed(
@@ -2215,6 +4077,7 @@ export class ProviderConversionRulesService {
     transaction: Prisma.TransactionClient,
     input: {
       workspaceId: string;
+      providerRuleId: string;
       connectionId: string;
       channelIds: string[];
       actorUserId: string;
@@ -2232,11 +4095,18 @@ export class ProviderConversionRulesService {
       connection.provider,
     );
     const seats = this.seatHook();
+    const channelIds = await this.pruneOrphanChannelScopes(transaction, {
+      workspaceId,
+      providerRuleId: input.providerRuleId,
+      connectionId,
+      channelIds: input.channelIds,
+      actorUserId,
+    });
 
     // Channels first: promoting the connection refuses to run without at least
     // one active channel, and it stamps productionActivatedAt on every channel
     // that is already active by then.
-    for (const channelId of [...new Set(input.channelIds)]) {
+    for (const channelId of channelIds) {
       const channel = await requireInboundWebhookChannel(
         transaction,
         workspaceId,
@@ -2249,14 +4119,14 @@ export class ProviderConversionRulesService {
         );
       }
 
-      // An already-active channel only needs a rewrite when the connection is
-      // production and its stamp was lost; otherwise the connection promote
-      // below stamps it.
-      if (
-        channel.status === "active" &&
-        (connection.status !== "production" ||
-          channel.productionActivatedAt !== null)
-      ) {
+      // Porte do #85 (ff28d8a1): a channel that is already active is already
+      // part of the connection's live input surface. Do not replay its
+      // activation just because a legacy row lacks productionActivatedAt:
+      // doing so re-runs the Meta-route guard while enabling an independent
+      // sibling rule. When a connection is promoted below it stamps all active
+      // channels; an already-production connection does not need this
+      // idempotent rewrite at all.
+      if (channel.status === "active") {
         continue;
       }
 
@@ -2282,6 +4152,214 @@ export class ProviderConversionRulesService {
       requireValidMetaRoute,
       seats,
       env: this.env,
+    });
+  }
+
+  /**
+   * Porte do #66 (3f59e2f7) e do #86 (71e69a95).
+   *
+   * A rule keeps its `ProviderConversionRuleChannel` rows when the channel they
+   * point at goes away with its connection: a bridge connection (Uazapi or
+   * WAHA) or any inbound connection removed in Integrations, a channel moved
+   * to another connection. The orphan is invisible in the builder but fatal
+   * on activation: the cascade used to walk it and fail with "Recurso de
+   * webhook não encontrado" (404) or "Um ou mais canais não pertencem a esta
+   * conexão e workspace", leaving the rule stuck in Observando with no way out
+   * from the UI.
+   *
+   * So drop the orphans here and keep going with the channels that are really
+   * on this rule's live connection. Only a rule left with no valid channel at
+   * all is a genuine dead end, and it says so instead of blaming the webhook.
+   *
+   * #86: discovery is keyed by provider channel + organization, not by phone,
+   * so a provider can rediscover a number under a new identity while its
+   * original channel is already the live input surface. The stale
+   * `discovered` row is remapped to its active sibling (same connection, same
+   * phone) instead of being promoted (which would demand a second Meta route).
+   */
+  private async pruneOrphanChannelScopes(
+    transaction: Prisma.TransactionClient,
+    input: {
+      workspaceId: string;
+      providerRuleId: string;
+      connectionId: string;
+      channelIds: string[];
+      actorUserId: string;
+    },
+  ): Promise<string[]> {
+    const { workspaceId, providerRuleId, connectionId } = input;
+    const requested = [...new Set(input.channelIds)];
+    const live = await transaction.inboundWebhookChannel.findMany({
+      where: {
+        workspaceId,
+        connectionId,
+        id: { in: requested },
+        connection: { is: { workspaceId, removedAt: null } },
+      },
+      select: {
+        id: true,
+        connectedPhone: true,
+        status: true,
+        whatsappInstance: { select: { status: true } },
+      },
+    });
+    // nod: a Uazapi/WAHA number deleted in Integrations keeps its bridge
+    // connection (only the WhatsappInstance is suspended). It is skipped here
+    // (never activated) but its scope row is kept: reconnecting the same
+    // WhatsApp connection brings it back.
+    const suspendedIds = new Set(
+      live
+        .filter((channel) => channel.whatsappInstance?.status === "suspended")
+        .map((channel) => channel.id),
+    );
+
+    const liveIds = new Set(live.map((channel) => channel.id));
+    const orphanIds = requested.filter((channelId) => !liveIds.has(channelId));
+
+    const discoveredPhones = [
+      ...new Set(
+        live
+          .filter(
+            (channel) =>
+              channel.status === "discovered" && channel.connectedPhone,
+          )
+          .map((channel) => channel.connectedPhone),
+      ),
+    ];
+    const activeSiblings =
+      discoveredPhones.length === 0
+        ? []
+        : await transaction.inboundWebhookChannel.findMany({
+            where: {
+              workspaceId,
+              connectionId,
+              status: "active",
+              connectedPhone: { in: discoveredPhones },
+              connection: { is: { workspaceId, removedAt: null } },
+            },
+            select: { id: true, connectedPhone: true },
+            orderBy: { id: "asc" },
+          });
+    const activeSiblingByPhone = new Map<string, string>();
+    for (const sibling of activeSiblings) {
+      if (!activeSiblingByPhone.has(sibling.connectedPhone)) {
+        activeSiblingByPhone.set(sibling.connectedPhone, sibling.id);
+      }
+    }
+    const replacements = new Map<string, string>();
+    for (const channel of live) {
+      const activeSibling =
+        channel.status === "discovered"
+          ? activeSiblingByPhone.get(channel.connectedPhone)
+          : undefined;
+      if (activeSibling && activeSibling !== channel.id) {
+        replacements.set(channel.id, activeSibling);
+      }
+    }
+    const resolvedIds = [
+      ...new Set(
+        requested
+          .filter(
+            (channelId) => liveIds.has(channelId) && !suspendedIds.has(channelId),
+          )
+          .map((channelId) => replacements.get(channelId) ?? channelId),
+      ),
+    ];
+
+    if (orphanIds.length > 0) {
+      await this.dropOrphanChannelScopes(transaction, {
+        workspaceId,
+        providerRuleId,
+        connectionId,
+        orphanIds,
+        remainingChannelIds: [...liveIds],
+        actorUserId: input.actorUserId,
+      });
+    }
+
+    if (replacements.size > 0) {
+      const staleIds = [...replacements.keys()];
+      await transaction.providerConversionRuleChannel.deleteMany({
+        where: {
+          workspaceId,
+          providerRuleId,
+          channelId: { in: staleIds },
+        },
+      });
+      const requestedSet = new Set(requested);
+      const replacementIds = [...new Set(replacements.values())].filter(
+        (channelId) => !requestedSet.has(channelId),
+      );
+      if (replacementIds.length > 0) {
+        await transaction.providerConversionRuleChannel.createMany({
+          data: replacementIds.map((channelId) => ({
+            workspaceId,
+            providerRuleId,
+            channelId,
+          })),
+          // nod: the sibling may already be on the rule without being in the
+          // requested list (an edit that sent a partial list).
+          skipDuplicates: true,
+        });
+      }
+      await this.createAudit(transaction, {
+        workspaceId,
+        actorUserId: input.actorUserId,
+        action: "provider_conversion_rule.channel_scope_remapped",
+        targetId: providerRuleId,
+        resultStatus: "remapped",
+        afterSummary: {
+          connectionId,
+          remappedChannels: [...replacements].map(
+            ([fromChannelId, toChannelId]) => ({
+              fromChannelId,
+              toChannelId,
+            }),
+          ),
+          remainingChannelIds: resolvedIds,
+        },
+      });
+    }
+
+    if (resolvedIds.length === 0) {
+      throw new ConflictException(
+        "Nenhum número válido na conexão da regra; reconecte o WhatsApp ou selecione outro número",
+      );
+    }
+
+    return resolvedIds;
+  }
+
+  /** Deletes orphan rule -> channel scope rows, audited (porte do #66). */
+  private async dropOrphanChannelScopes(
+    transaction: Prisma.TransactionClient,
+    input: {
+      workspaceId: string;
+      providerRuleId: string;
+      connectionId: string | null;
+      orphanIds: string[];
+      remainingChannelIds: string[];
+      actorUserId: string;
+    },
+  ): Promise<void> {
+    await transaction.providerConversionRuleChannel.deleteMany({
+      where: {
+        workspaceId: input.workspaceId,
+        providerRuleId: input.providerRuleId,
+        channelId: { in: input.orphanIds },
+      },
+    });
+    await this.createAudit(transaction, {
+      workspaceId: input.workspaceId,
+      actorUserId: input.actorUserId,
+      action: "provider_conversion_rule.channel_scope_pruned",
+      targetId: input.providerRuleId,
+      resultStatus: "pruned",
+      afterSummary: {
+        connectionId: input.connectionId,
+        prunedChannelIds: input.orphanIds,
+        remainingChannelIds: input.remainingChannelIds,
+      },
     });
   }
 
@@ -2344,7 +4422,7 @@ export class ProviderConversionRulesService {
   }
 
   /**
-   * A Payt callback is not itself a WhatsApp channel. Its automation rule may
+   * A sales-platform callback (Payt, Braip) is not itself a WhatsApp channel. Its automation rule may
    * scope any channel of the workspace; the selected channels still scope
    * lookup and observation. Other providers keep the stricter connection
    * ownership check.
@@ -2356,7 +4434,7 @@ export class ProviderConversionRulesService {
     provider: string,
     channelIds: string[],
   ): Promise<void> {
-    if (provider !== "payt") {
+    if (!isSalesPlatformProvider(provider)) {
       return this.assertChannelsBelongToConnection(
         transaction,
         workspaceId,
@@ -2376,11 +4454,60 @@ export class ProviderConversionRulesService {
     }
   }
 
-  private isPaytAutomationRule(rule: PersistedProviderRule): boolean {
+  /**
+   * Anchor of a new Webhook / n8n rule (porte do oneCodeAnchorConnection do
+   * SaaS): a live WhatsApp connection of the workspace (production first,
+   * then the oldest not paused). It only stores the deliveries and owns the
+   * rule URL; each call lands on the lead's own number, on any connection.
+   */
+  private async webhookAnchorConnection(
+    transaction: Prisma.TransactionClient,
+    workspaceId: string,
+  ) {
+    // Only a connection that receives (a paused anchor would refuse every
+    // call routed to the rule).
+    const candidates = await transaction.inboundWebhookConnection.findMany({
+      where: {
+        workspaceId,
+        removedAt: null,
+        status: { in: ["observation", "production"] },
+        provider: { in: [...WHATSAPP_CHANNEL_PROVIDERS] },
+      },
+      include: { parserRelease: true },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 100,
+    });
+    return (
+      candidates.find((candidate) => candidate.status === "production") ??
+      candidates[0] ??
+      null
+    );
+  }
+
+  /** Fase 6.8: ROI Chat purchase rule (its parser release names the provider). */
+  private isRoichatPurchaseRule(rule: {
+    conversionRule: { triggerType: string };
+    parserRelease?: { provider: string } | null;
+  }): boolean {
     return (
       rule.conversionRule.triggerType === "provider_automation" &&
-      rule.parserRelease?.provider === "payt"
+      rule.parserRelease?.provider === "roichat"
     );
+  }
+
+  /** Sales-platform rule (Payt, Braip): its parser release names it. */
+  private isPaytAutomationRule(rule: PersistedProviderRule): boolean {
+    return this.salesPlatformOfRule(rule) !== null;
+  }
+
+  private salesPlatformOfRule(
+    rule: PersistedProviderRule,
+  ): SalesPlatformProviderDto | null {
+    const provider = rule.parserRelease?.provider;
+    return rule.conversionRule.triggerType === "provider_automation" &&
+      isSalesPlatformProvider(provider)
+      ? provider
+      : null;
   }
 
   private messagePhraseConfig(input: {
@@ -2421,7 +4548,7 @@ export class ProviderConversionRulesService {
 
     if (hasValueUpdate && !isValuedRule) {
       throw new BadRequestException(
-        "Valores padrao pertencem apenas a regras de compra/checkout com valor",
+        "Valores padrão pertencem apenas a regras de compra/checkout com valor",
       );
     }
     if (input.exampleMessage !== undefined && !isMessagePhraseRule) {
@@ -2434,6 +4561,25 @@ export class ProviderConversionRulesService {
         "O modo de valor pertence apenas a regras por mensagem com valor",
       );
     }
+    if (
+      input.productFilterCodes !== undefined &&
+      !this.isPaytAutomationRule(current)
+    ) {
+      throw new BadRequestException(
+        "Filtro de produto só existe para plataformas de venda",
+      );
+    }
+    if (
+      input.publicUrlDisabled !== undefined &&
+      current.conversionRule.triggerType !== "provider_automation"
+    ) {
+      throw new BadRequestException(
+        "Só regras com URL própria têm URL antiga para desativar",
+      );
+    }
+    // Webhook / n8n: value source, all numbers; "valor recebido" keeps the
+    // fixed value optional (fallback only).
+    const webhook = assertWebhookUpdate(current, input);
     // Only extracted-value message rules may drop the average value: the value
     // then comes from the message itself.
     const nextValueMode = isValuedMessageRule
@@ -2443,7 +4589,10 @@ export class ProviderConversionRulesService {
     if (
       isValuedRule &&
       input.defaultValueCents === null &&
-      nextValueMode !== "message_extracted"
+      nextValueMode !== "message_extracted" &&
+      // ROI Chat: the sale carries its value; the rule's is only a fallback.
+      !this.isRoichatPurchaseRule(current) &&
+      !webhook.valueOptional
     ) {
       throw new BadRequestException(
         "Regras com valor fixo precisam manter um valor positivo",
@@ -2463,7 +4612,7 @@ export class ProviderConversionRulesService {
       current.conversionRule.triggerType !== "structured_catalog"
     ) {
       throw new BadRequestException(
-        "Catalogos pertencem apenas a regras de compra estruturada",
+        "Catálogos pertencem apenas a regras de compra estruturada",
       );
     }
     const isMessageRule = ["message_phrase", "structured_catalog"].includes(
@@ -2483,7 +4632,7 @@ export class ProviderConversionRulesService {
       providerRuleOrigin(current) !== "whatsapp_label"
     ) {
       throw new BadRequestException(
-        "Etiquetas pertencem apenas a automacao UAZAPI",
+        "Etiquetas pertencem apenas a automação UAZAPI",
       );
     }
     if (
@@ -2695,6 +4844,7 @@ export class ProviderConversionRulesService {
     client: Pick<Prisma.TransactionClient, "providerConversionRuleConfig">,
     workspaceId: string,
     providerRuleId: string,
+    options: { includeRemovedConnection?: boolean } = {},
   ): Promise<PersistedProviderRule> {
     const rule = await client.providerConversionRuleConfig.findFirst({
       where: {
@@ -2702,11 +4852,16 @@ export class ProviderConversionRulesService {
         workspaceId,
         removedAt: null,
         // Bound rules disappear with their connection; unbound rules belong
-        // to the workspace.
-        OR: [
-          { connectionId: null },
-          { connection: { is: { removedAt: null } } },
-        ],
+        // to the workspace. Deleting is the exception (#161): the list still
+        // shows "Número removido" rules and they must be deletable.
+        ...(options.includeRemovedConnection
+          ? {}
+          : {
+              OR: [
+                { connectionId: null },
+                { connection: { is: { removedAt: null } } },
+              ],
+            }),
       },
       include: providerRuleInclude,
     });
@@ -2721,6 +4876,7 @@ export class ProviderConversionRulesService {
   private toDto(
     rule: PersistedProviderRule,
     scopeInfo?: ScopeInfo,
+    pendingNumbers?: ProviderConversionRulePendingNumberDto[],
   ): ProviderConversionRuleDto {
     const scope = providerRuleScope(rule);
     const effective: ScopeInfo = scopeInfo ?? {
@@ -2776,13 +4932,47 @@ export class ProviderConversionRulesService {
       observationCanonicalChannels: effective.observationCanonicalChannels,
       globalPrecedence: PROVIDER_RULE_GLOBAL_PRECEDENCE,
       unifiedIntoRuleId: rule.unifiedIntoProviderRuleId ?? null,
+      numberRemoved: providerRuleNumberRemoved(rule),
+      crossConnectionScope: rule.crossConnectionScope === true,
+      ...(scope === "all_numbers"
+        ? { pendingNumbers: pendingNumbers ?? [] }
+        : {}),
       triggerPhrases: rule.messageTriggerPhrases,
       messageAuthorScope: rule.messageAuthorScope,
       valueMode: messagePhrase.valueMode,
       exampleMessage: messagePhrase.exampleMessage,
       // The parser release is stored with the rule, so this remains available
       // after a connection changes and does not require a new database column.
-      automationSource: this.isPaytAutomationRule(rule) ? "payt" : null,
+      automationSource:
+        this.salesPlatformOfRule(rule) ??
+        (this.isRoichatPurchaseRule(rule)
+          ? "roichat"
+          : webhookFamilyProviderOf(rule)),
+      productFilterCodes: rule.productFilterCodes ?? [],
+      ...(rule.parserRelease?.provider === "gohighlevel"
+        ? {
+            ghlOpportunityReader:
+              rule.parserRelease.version ===
+              GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION,
+          }
+        : {}),
+      ...(rule.ghlPipelineId && rule.ghlStageName
+        ? {
+            ghlStage: {
+              pipelineId: rule.ghlPipelineId,
+              pipelineName: rule.ghlPipelineName ?? rule.ghlPipelineId,
+              stageId: rule.ghlStageId ?? rule.ghlStageName,
+              stageName: rule.ghlStageName,
+            },
+          }
+        : {}),
+      ...(isWebhookRule(rule)
+        ? {
+            webhookValueSource: readWebhookValueSource(
+              rule.conversionRule.defaultItems,
+            ),
+          }
+        : {}),
       endpoint: rule.endpoint ? this.endpointToDto(rule.endpoint) : null,
       catalog: rule.catalog ? this.catalogToDto(rule.catalog) : null,
       lastExecution: rule.executions[0]
@@ -2867,6 +5057,7 @@ export class ProviderConversionRulesService {
         endpoint.lastSuccessfulParseAt?.toISOString() ?? null,
       rotatedAt: endpoint.rotatedAt?.toISOString() ?? null,
       removedAt: endpoint.removedAt?.toISOString() ?? null,
+      publicUrlDisabledAt: endpoint.publicUrlDisabledAt?.toISOString() ?? null,
       createdAt: endpoint.createdAt.toISOString(),
       updatedAt: endpoint.updatedAt.toISOString(),
     };
@@ -2937,6 +5128,7 @@ export class ProviderConversionRulesService {
       triggerType: rule.conversionRule.triggerType,
       connectionId: rule.connectionId,
       scope: providerRuleScope(rule),
+      crossConnectionScope: rule.crossConnectionScope === true,
       channelCount: rule.channels.length,
       mode: rule.mode,
       active: rule.conversionRule.active,

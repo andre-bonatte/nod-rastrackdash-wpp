@@ -2,7 +2,12 @@ import type { Metadata } from "next";
 import type { CSSProperties, ReactNode } from "react";
 import "../styles/globals.css";
 import "../styles/layout-system.css";
-import { getBrandConfig } from "../lib/brand";
+import "../styles/crm.css";
+import "../styles/glass.css";
+import "../styles/density-reports.css";
+import "../styles/density-pages.css";
+import "../styles/density-overview.css";
+import { defaultBrandConfig, getBrandConfig } from "../lib/brand";
 
 const presentationModeBootstrap = `
   try {
@@ -20,7 +25,7 @@ export function generateMetadata(): Metadata {
 
   return {
     title: brand.name,
-    description: `${brand.name} - cockpit de WhatsApp, trafego e conversoes para clientes finais.`,
+    description: `${brand.name} - cockpit de WhatsApp, tráfego e conversões para clientes finais.`,
     icons: {
       icon: brand.faviconUrl ?? "/favicon.svg",
     },
@@ -31,6 +36,10 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   const brand = getBrandConfig();
   const brandStyle = {
     "--brand-primary": brand.primaryColor,
+    // Only a color the student chose repaints the glass primary buttons.
+    ...(brand.primaryColor === defaultBrandConfig.primaryColor
+      ? {}
+      : { "--brand-accent": brand.primaryColor }),
   } as CSSProperties;
 
   return (

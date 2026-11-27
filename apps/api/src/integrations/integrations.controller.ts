@@ -104,7 +104,7 @@ export class IntegrationsController {
 
     if (input.expectedWorkspaceId !== workspace.id) {
       throw new ConflictException(
-        "O workspace da sessao mudou. Recarregue a pagina antes de desconectar a Meta",
+        "O workspace da sessão mudou. Recarregue a página antes de desconectar a Meta",
       );
     }
 
@@ -430,7 +430,7 @@ export class IntegrationsController {
 
     if (assets.status === "error") {
       throw new BadGatewayException(
-        assets.syncError ?? "A Meta nao permitiu atualizar os ativos",
+        assets.syncError ?? "A Meta não permitiu atualizar os ativos",
       );
     }
 
@@ -559,6 +559,25 @@ export class IntegrationsController {
     );
   }
 
+  /** Read-only: which ad accounts would lose their route if this account were deactivated. */
+  @Get("meta/reporting-accounts/:id/deactivation-simulation")
+  async simulateMetaReportingAccountDeactivation(
+    @AuthToken() refreshToken: string,
+    @Param("id") reportingAccountId: string,
+  ) {
+    const authenticated = await this.authService.getSession(refreshToken);
+    const workspace = this.workspacesService.getCurrentWorkspace(authenticated);
+
+    if (!workspace.permissions.canManageIntegrations) {
+      throw new ForbiddenException("Sem permissão para gerenciar integrações");
+    }
+
+    return this.integrationsService.simulateMetaReportingAccountDeactivation(
+      workspace.id,
+      reportingAccountId,
+    );
+  }
+
   @Get("uazapi/start")
   startUazapi() {
     return this.integrationsService.getUazapiStartAction();
@@ -569,7 +588,7 @@ export class IntegrationsController {
     result: { success: true; data: T } | { success: false },
   ): T {
     if (!result.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException("Payload inválido");
     }
 
     return result.data;

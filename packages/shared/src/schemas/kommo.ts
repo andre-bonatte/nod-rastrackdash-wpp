@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ruleCurrencyInputSchema } from "../currency";
 import {
   conversionEventCarriesValue,
   conversionEventRequiresValue,
@@ -6,11 +7,8 @@ import {
 import { conversionEventNameSchema } from "./conversion-events";
 
 const idSchema = z.string().trim().min(1).max(255);
-const currencySchema = z
-  .string()
-  .trim()
-  .regex(/^[A-Za-z]{3}$/)
-  .transform((value) => value.toUpperCase());
+// Moeda da regra: só BRL/USD/EUR (Fase 5.1).
+const currencySchema = ruleCurrencyInputSchema;
 const originSchema = z
   .string()
   .trim()
@@ -114,7 +112,8 @@ const kommoConversionRuleBaseSchema = z
     pipelineId: idSchema,
     statusId: idSchema,
     eventName: conversionEventNameSchema,
-    mode: kommoRuleModeSchema.default("observation"),
+    // Fase 6.1c (produção direta): a Kommo foi validada no SaaS; a regra nasce enviando.
+    mode: kommoRuleModeSchema.default("production"),
     active: z.boolean().default(true),
   })
   .merge(ruleValueFields)
@@ -130,7 +129,7 @@ export const kommoConversionRuleCreateInputSchema =
       )
         context.addIssue({
           code: z.ZodIssueCode.custom,
-          message: "Este evento nao aceita configuracao de valor",
+          message: "Este evento não aceita configuração de valor",
           path: ["valueMode"],
         });
     } else if (input.valueMode === "fixed") {
@@ -154,7 +153,7 @@ export const kommoConversionRuleCreateInputSchema =
     )
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Informe a moeda do preco do lead",
+        message: "Informe a moeda do preço do lead",
         path: ["currency"],
       });
   });

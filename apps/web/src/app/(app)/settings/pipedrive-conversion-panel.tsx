@@ -4,11 +4,12 @@ import type {
   ConversionEventNameDto,
   InboundWebhookChannelDto,
 } from "@wpptrack/shared";
+import { CONVERSION_SENDING_OFF_FIX } from "../../../lib/server-switch-copy";
 import {
   conversionEventCarriesValue,
-  conversionEventDisplayLabels,
   conversionEventNameSchema,
   conversionEventValuePolicy,
+  formatMoney,
   pipedriveChannelBindingMessages,
   pipedriveConnectionCreateInputSchema,
   pipedriveConversionRuleCreateInputSchema,
@@ -17,7 +18,6 @@ import {
   Check,
   Copy,
   Database,
-  Eye,
   KeyRound,
   Pause,
   Pencil,
@@ -32,6 +32,10 @@ import { useRouter } from "next/navigation";
 import type { FormEvent } from "react";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { PresentationMask } from "../../../components/presentation-mask";
+import {
+  CrmCurrencySelect,
+  useWorkspaceCurrency,
+} from "../../../components/workspace-currency";
 import {
   crmChannelOptionsFor,
   type CrmChannelOption,
@@ -53,6 +57,7 @@ import type {
   PipedrivePipelineDto,
   PipedriveRuleActionResult,
 } from "../integrations/pipedrive-actions";
+import { accentedEventDisplayLabel } from "../conversions/event-copy";
 
 type ConnectionAction = (formData: FormData) => Promise<PipedriveActionResult>;
 type RuleAction = (formData: FormData) => Promise<PipedriveRuleActionResult>;
@@ -96,6 +101,8 @@ export type PipedriveConversionPanelProps = {
   connections: PipedriveConnectionDetailDto[];
   loadState: PipedriveConnectionsLoadState;
   allChannels: InboundWebhookChannelDto[];
+  /** GET /channels of some connection failed: allChannels is incomplete. */
+  channelsUnavailable?: boolean;
   canManage: boolean;
   /** Client-side hint only: the server stays the authority (HTTP 423). */
   licenseLocked?: boolean;
@@ -149,7 +156,7 @@ type RouteOption = CrmChannelOption;
 const conversionEventOptions = conversionEventNameSchema.options;
 
 function eventLabel(eventName: ConversionEventNameDto): string {
-  return conversionEventDisplayLabels[eventName];
+  return accentedEventDisplayLabel(eventName);
 }
 
 function valuePolicyHint(eventName: ConversionEventNameDto): string {
@@ -363,22 +370,26 @@ const errorCodeText: Record<string, string> = {
   lead_destination_mismatch:
     "Destino Meta do anúncio diferente do canal autorizado; nada foi enviado.",
   pipedrive_production_disabled:
-    "Envio automático desativado neste ambiente; mantido apenas como observado.",
+    "Envio automático desativado neste ambiente; registrado sem envio.",
+  conversion_production_disabled:
+    `Envio de conversões desligado no servidor: o movimento espera e sai sozinho em até 15 minutos depois que o envio for religado, se tiver até 7 dias. ${CONVERSION_SENDING_OFF_FIX}`,
   ordering_ambiguous: "Movimentos conflitantes no mesmo instante.",
   rule_value_invalid: "Valor da regra inválido.",
   event_price_missing_or_nonpositive:
     "Valor do negócio ausente ou não positivo para este evento.",
   event_currency_not_configured: "Regra sem moeda configurada.",
   event_currency_mismatch: "Moeda do negócio diferente da moeda da regra.",
+  event_currency_unsupported:
+    "Negócio em moeda fora de BRL, USD ou EUR: nada foi enviado à Meta.",
   connection_fence_changed:
     "A conexão mudou durante o processamento (credencial ou URL do webhook).",
   attempts_exhausted:
     "Tentativas esgotadas. Não é reprocessado automaticamente.",
   lease_lost: "Processamento interrompido.",
   production_activation_fence:
-    "Movimento anterior à ativação do envio automático: mantido apenas como observado.",
+    "Movimento anterior à ativação do envio automático: registrado sem envio.",
   channel_activation_fence:
-    "Movimento anterior à autorização do canal: mantido apenas como observado.",
+    "Movimento anterior à autorização do canal: registrado sem envio.",
   pipedrive_materialization_incomplete:
     "A conversão não foi registrada por completo; nada foi enviado.",
   pipedrive_semantic_identity_conflict:
@@ -462,14 +473,7 @@ function moneyLabel(valueCents: number | null, currency: string | null): string 
     return `${(valueCents / 100).toLocaleString("pt-BR", { minimumFractionDigits: 2 })} (moeda não informada)`;
   }
 
-  try {
-    return (valueCents / 100).toLocaleString("pt-BR", {
-      style: "currency",
-      currency: currency.toUpperCase(),
-    });
-  } catch {
-    return `${(valueCents / 100).toLocaleString("pt-BR", { minimumFractionDigits: 2 })} ${currency}`;
-  }
+  return formatMoney(valueCents, currency);
 }
 
 function formatDateTime(value: string | null): string {
@@ -512,10 +516,11 @@ function ruleValueSummary(rule: PipedriveConversionRuleDto): string {
 }
 
 /**
- * Pipedrive opt-in CRM origin. Every rule defaults to observation (records
- * what WOULD match, sends nothing). Production is an explicit, confirmed
- * opt-in gated by the server capabilities; the UI never reports an event as
- * sent unless the backend delivery status says so.
+ * Pipedrive opt-in CRM origin. Fase 6.1c (produção direta): Pipedrive was
+ * validated in the SaaS, so a new rule is born sending (the creation is still
+ * confirmed and gated by the server capabilities, which say what is missing).
+ * The UI never reports an event as sent unless the backend delivery status
+ * says so.
  */
 export function PipedriveConversionPanel({
   unsettledOperations,
@@ -523,6 +528,7 @@ export function PipedriveConversionPanel({
   connections,
   loadState,
   allChannels,
+  channelsUnavailable = false,
   canManage,
   licenseLocked = false,
   createConnectionAction,
@@ -733,9 +739,8 @@ export function PipedriveConversionPanel({
           <h3>Pipedrive CRM</h3>
           <p className="muted">
             Escolha qual etapa do funil (ou o negócio ganho) vira cada evento
-            de conversão. Toda regra começa em observação: registra o
-            movimento e não envia nada. Com o envio automático (ativado por
-            você, com confirmação) o evento segue para a Meta.
+            de conversão. A regra já começa enviando: assim que for criada,
+            cada movimento segue para a Meta.
           </p>
         </div>
         <div className="provider-conversion-heading-actions">
@@ -905,6 +910,7 @@ export function PipedriveConversionPanel({
             name="allowedChannelRouteIds"
             options={routeOptions}
             disabled={formDisabled}
+            unavailable={channelsUnavailable}
           />
 
           <p className="action-note">
@@ -940,6 +946,7 @@ export function PipedriveConversionPanel({
               connection={connection}
               routeOptions={routeOptions}
               allChannels={allChannels}
+              channelsUnavailable={channelsUnavailable}
               canManage={canManage}
               licenseLocked={locked}
               pending={pending}
@@ -980,7 +987,10 @@ function RouteSelector({
   selected,
   onToggle,
   disabled,
+  unavailable = false,
 }: {
+  /** GET /channels failed (porte do #165): options are unknown, not empty. */
+  unavailable?: boolean;
   name: string;
   options: RouteOption[];
   selected?: string[];
@@ -999,7 +1009,11 @@ function RouteSelector({
   return (
     <fieldset className="provider-conversion-channels">
       <legend className="field-label">Canais autorizados</legend>
-      {options.length === 0 && missingSelectedIds.length === 0 ? (
+      {unavailable ? (
+        <small className="action-note warn">
+          Não foi possível carregar os números de WhatsApp agora. Recarregue a página em instantes antes de alterar os canais.
+        </small>
+      ) : options.length === 0 && missingSelectedIds.length === 0 ? (
         <small className="action-note">
           Nenhum número de WhatsApp foi encontrado neste workspace ainda.
         </small>
@@ -1068,6 +1082,7 @@ function PipedriveConnectionCard({
   connection,
   routeOptions,
   allChannels,
+  channelsUnavailable = false,
   canManage,
   licenseLocked,
   pending,
@@ -1098,6 +1113,8 @@ function PipedriveConnectionCard({
   connection: PipedriveConnectionDetailDto;
   routeOptions: RouteOption[];
   allChannels: InboundWebhookChannelDto[];
+  /** GET /channels of some connection failed: allChannels is incomplete. */
+  channelsUnavailable?: boolean;
   canManage: boolean;
   licenseLocked: boolean;
   pending: string | null;
@@ -1548,7 +1565,7 @@ function PipedriveConnectionCard({
   }
 
   async function saveChannelBindings() {
-    if (stateUnresolved) return;
+    if (stateUnresolved || channelsUnavailable) return;
     const formData = baseFormData();
     formData.set("payload", JSON.stringify({ allowedChannelRouteIds: editedRouteIds }));
     await runConnectionMutation(channelsKey, setChannelBindingsAction, formData, () =>
@@ -1653,7 +1670,7 @@ function PipedriveConnectionCard({
             >
               {productionActiveCount > 0
                 ? `Envio automático em ${productionActiveCount} regra(s)`
-                : "Observação (padrão)"}
+                : "Nenhuma regra enviando"}
             </span>
             {!canonical.credentialHealthy ? (
               <span className="event-chip warn">Credencial inválida</span>
@@ -1790,7 +1807,7 @@ function PipedriveConnectionCard({
 
       {canManage && confirmingKey === statusKey ? (
         <InlineConfirm
-          message="Pausar a conexão Pipedrive? Novos movimentos de etapa deixam de ser processados (observados ou enviados) até retomar."
+          message="Pausar a conexão Pipedrive? Novos movimentos de etapa deixam de ser processados (registrados ou enviados) até retomar."
           confirmLabel="Pausar conexão"
           tone="danger"
           disabled={Boolean(pending) || locked}
@@ -1801,7 +1818,7 @@ function PipedriveConnectionCard({
 
       {canManage && confirmingKey === rotateKey ? (
         <InlineConfirm
-          message="Gerar uma nova URL de webhook invalida qualquer URL anterior desta conexão: o Pipedrive para de ser aceito até você colar a nova. A URL aparece uma única vez."
+          message="Gerar uma nova URL de webhook inválida qualquer URL anterior desta conexão: o Pipedrive para de ser aceito até você colar a nova. A URL aparece uma única vez."
           confirmLabel="Gerar nova URL"
           tone="primary"
           disabled={Boolean(pending) || locked}
@@ -1869,6 +1886,7 @@ function PipedriveConnectionCard({
                 )
               }
               disabled={pending === channelsKey || stateUnresolved || locked}
+              unavailable={channelsUnavailable}
             />
             <div className="provider-conversion-builder-footer">
               {stateUnresolved ? (
@@ -1880,7 +1898,12 @@ function PipedriveConnectionCard({
               <button
                 className="button primary"
                 type="button"
-                disabled={pending === channelsKey || stateUnresolved || locked}
+                disabled={
+                  pending === channelsKey ||
+                  stateUnresolved ||
+                  locked ||
+                  channelsUnavailable
+                }
                 onClick={() => void saveChannelBindings()}
               >
                 <Check size={15} aria-hidden="true" />
@@ -1994,8 +2017,8 @@ function PipedriveConnectionCard({
         {createRuleOpen && canManage && productionDraft && confirmingKey === createProductionKey ? (
           <>
             <InlineConfirm
-              message={`Criar a regra "${String(productionDraft.payload.name)}" já com envio automático ativo? Novos movimentos enviam o evento ${eventLabel(productionDraft.payload.eventName as ConversionEventNameDto)} para a Meta. Negócios sem lead de WhatsApp reconhecido continuam apenas observados.`}
-              confirmLabel="Criar com envio automático"
+              message={`Criar a regra "${String(productionDraft.payload.name)}"? Ela já começa enviando: novos movimentos enviam o evento ${eventLabel(productionDraft.payload.eventName as ConversionEventNameDto)} para a Meta. Negócios sem lead de WhatsApp reconhecido ficam só registrados.`}
+              confirmLabel="Criar regra"
               tone="primary"
               disabled={
                 Boolean(pending) ||
@@ -2069,8 +2092,8 @@ function PipedriveConnectionCard({
         Um movimento só é associado quando a pessoa do negócio tem telefone
         igual ao de um lead de WhatsApp que já existe neste workspace, em um canal
         autorizado; nenhum lead é criado. Mudanças só de campos personalizados
-        são ignoradas e negócio perdido não gera conversão. Regras em
-        observação não enviam nada; com envio automático o resultado de cada
+        são ignoradas e negócio perdido não gera conversão. Regras com o
+        envio desligado não enviam nada; com envio automático o resultado de cada
         envio aparece em Eventos recebidos e só é mostrado como enviado quando
         confirmado. Histórico anterior não é reenviado.
       </p>
@@ -2110,7 +2133,7 @@ function ProductionGate({
       {capsView.phase === "ready" && !capsView.capabilities.productionEnabled ? (
         <small role="alert">
           Envio automático desativado nesta instalação. Nada será enviado até
-          ser habilitado; a regra continua em observação.
+          ser habilitado; a regra fica com o envio desligado.
         </small>
       ) : null}
       {capsView.phase === "ready" && capsView.capabilities.productionEnabled ? (
@@ -2127,7 +2150,7 @@ function ProductionGate({
       {capsView.phase === "missing" ? (
         <small role="alert">
           Não foi possível confirmar se o envio automático está disponível. A
-          ativação fica indisponível; a regra continua em observação.
+          ativação fica indisponível; a regra fica com o envio desligado.
         </small>
       ) : null}
       {capsView.phase === "unavailable" ? (
@@ -2223,7 +2246,7 @@ function eventStatusLabel(status: string): { label: string; tone: string } {
     case "processing":
       return { label: "Processando", tone: "neutral" };
     case "observed":
-      return { label: "Observado", tone: "success" };
+      return { label: "Registrado sem envio", tone: "success" };
     case "materialized":
       return { label: "Conversão registrada", tone: "neutral" };
     case "duplicate":
@@ -2696,8 +2719,14 @@ function buildRulePayload(
     valueMode: carriesValue ? valueMode : "deal",
   };
 
-  if (!isUpdate) {
-    payload.mode = String(data.get("mode") ?? "") === "production" ? "production" : "observation";
+  // Fase 6.1c (produção direta): a criação não escolhe modo; a API faz a
+  // regra nascer enviando quando a conexão já tem o que o envio exige.
+  const requestedMode = data.get("mode");
+  if (
+    !isUpdate &&
+    (requestedMode === "observation" || requestedMode === "production")
+  ) {
+    payload.mode = requestedMode;
   }
 
   if (carriesValue && valueMode === "fixed") payload.fixedValueCents = fixedValueCents;
@@ -2784,10 +2813,18 @@ function PipedriveRuleForm({
       ? (initial.fixedValueCents / 100).toFixed(2).replace(".", ",")
       : "",
   );
-  const [currency, setCurrency] = useState(initial?.currency ?? "");
+  const workspaceCurrency = useWorkspaceCurrency();
+  // Regra nova começa na "Moeda das conversões" do workspace; ao editar, a
+  // moeda gravada continua. null = regra nova ainda sem escolha: usa a moeda
+  // do workspace, menos em "Negócio ganho", que traz a moeda do próprio
+  // negócio (uma moeda na regra só adicionaria a conferência de divergência).
+  const [currencyChoice, setCurrency] = useState<string | null>(
+    initial ? (initial.currency ?? "") : null,
+  );
   const [contentName, setContentName] = useState(initial?.contentName ?? "");
-  const [mode, setMode] = useState<"observation" | "production">("observation");
+  const mode: "observation" | "production" = "production";
   const wonSelected = stage.endsWith(`::${WON_STAGE_VALUE}`);
+  const currency = currencyChoice ?? (wonSelected ? "" : workspaceCurrency);
   const effectiveEvent: ConversionEventNameDto = wonSelected
     ? "Purchase"
     : eventName;
@@ -2802,7 +2839,7 @@ function PipedriveRuleForm({
     if (!conversionEventCarriesValue(next)) {
       setValueMode("deal");
       setFixedValueAmount("");
-      setCurrency("");
+      setCurrency(null);
       setContentName("");
     }
   }
@@ -2895,40 +2932,11 @@ function PipedriveRuleForm({
         {initial
           ? initial.mode === "production"
             ? "Esta regra está com envio automático: alterações valem para os próximos movimentos."
-            : "Esta regra está em observação: nada é enviado à Meta."
+            : "Esta regra está com o envio desligado: nada é enviado à Meta."
           : mode === "production"
-            ? "Com envio automático, cada movimento envia o evento para a Meta. Você confirma antes de criar."
-            : "Em observação, a regra apenas registra o movimento: nada é enviado à Meta."}
+            ? "A regra já começa enviando: cada movimento envia o evento para a Meta (com a credencial, o webhook e os números autorizados da conexão em dia)."
+            : "Com o envio desligado, a regra apenas registra o movimento: nada é enviado à Meta."}
       </p>
-      {!initial ? (
-        <fieldset className="provider-conversion-value-modes">
-          <legend className="field-label">Modo da regra</legend>
-          <div>
-            <label>
-              <input
-                type="radio"
-                name="mode"
-                value="observation"
-                checked={mode === "observation"}
-                onChange={() => setMode("observation")}
-                disabled={inert}
-              />
-              <span>Observação (padrão): nada é enviado</span>
-            </label>
-            <label>
-              <input
-                type="radio"
-                name="mode"
-                value="production"
-                checked={mode === "production"}
-                onChange={() => setMode("production")}
-                disabled={inert}
-              />
-              <span>Envio automático: envia o evento para a Meta</span>
-            </label>
-          </div>
-        </fieldset>
-      ) : null}
       <p className="action-note">
         {wonSelected
           ? "O valor e a moeda vêm do negócio ganho no Pipedrive (ou use um valor fixo)."
@@ -2983,21 +2991,16 @@ function PipedriveRuleForm({
           ) : null}
 
           <div className="provider-conversion-base-fields">
-            <label>
-              <span className="field-label">
-                Moeda (ex.: BRL)
-                {currencyRequired ? " - obrigatória" : wonSelected ? " - opcional, usa a do negócio" : ""}
-              </span>
-              <input
-                name="currency"
-                value={currency}
-                onChange={(event) => setCurrency(event.target.value)}
-                maxLength={3}
-                placeholder="BRL"
-                disabled={inert}
-                required={currencyRequired}
-              />
-            </label>
+            <CrmCurrencySelect
+              label={`Moeda${currencyRequired ? " - obrigatória" : wonSelected ? " - opcional, usa a do negócio" : ""}`}
+              value={currency}
+              onChange={setCurrency}
+              required={currencyRequired}
+              emptyLabel={
+                wonSelected ? "Usar a moeda do negócio" : "Sem moeda"
+              }
+              disabled={inert}
+            />
             <label>
               <span className="field-label">Produto (opcional)</span>
               <input
@@ -3013,7 +3016,9 @@ function PipedriveRuleForm({
           {valueMode === "deal" ? (
             <p className="action-note">
               Se a moeda do negócio for diferente da configurada, o movimento é
-              ignorado: não há conversão cambial.
+              ignorado: não há conversão cambial. Negócio sem moeda usa a da
+              regra ou a do workspace; negócio em moeda fora de BRL, USD ou EUR
+              é ignorado.
             </p>
           ) : null}
         </>
@@ -3036,9 +3041,7 @@ function PipedriveRuleForm({
             ? "Salvando..."
             : initial
               ? "Salvar regra"
-              : mode === "production"
-                ? "Revisar e ativar envio automático"
-                : "Criar regra"}
+              : "Criar regra"}
         </button>
       </div>
     </form>
@@ -3223,7 +3226,7 @@ function PipedriveRuleListItem({
             <strong>{rule.name}</strong>
             <span className="event-chip neutral">{eventLabel(rule.eventName)}</span>
             <span className={`event-chip ${rule.active ? "success" : "warn"}`}>
-              {!rule.active ? "Pausada" : isProduction ? "Envio automático" : "Observando"}
+              {!rule.active ? "Pausada" : isProduction ? "Envio automático" : "Envio desligado"}
             </span>
           </div>
           <span>
@@ -3259,30 +3262,18 @@ function PipedriveRuleListItem({
 
       {canManage ? (
         <div className="provider-conversion-rule-actions">
-          {rule.active ? (
+          {/* Fase 6.1c (produção direta): sem "voltar para observação";
+              para parar o envio, pause a regra. */}
+          {rule.active && !isProduction ? (
             <button
               className="icon-button"
               type="button"
-              title={isProduction ? "Voltar para observação" : "Ativar envio automático"}
-              aria-label={
-                isProduction
-                  ? `Voltar para observação a regra ${rule.name}`
-                  : `Ativar envio automático da regra ${rule.name}`
-              }
+              title="Ativar envio automático"
+              aria-label={`Ativar envio automático da regra ${rule.name}`}
               disabled={mutationsBlocked || Boolean(pending)}
-              onClick={() => {
-                if (isProduction) {
-                  void submitPartial(modeKey, { mode: "observation" });
-                  return;
-                }
-                openProductionConfirm("activate");
-              }}
+              onClick={() => openProductionConfirm("activate")}
             >
-              {isProduction ? (
-                <Eye size={15} aria-hidden="true" />
-              ) : (
-                <Send size={15} aria-hidden="true" />
-              )}
+              <Send size={15} aria-hidden="true" />
             </button>
           ) : null}
           <button
@@ -3293,7 +3284,7 @@ function PipedriveRuleListItem({
                 ? "Pausar regra"
                 : isProduction
                   ? "Retomar envio automático"
-                  : "Retomar observação"
+                  : "Retomar regra"
             }
             aria-label={
               rule.active
@@ -3336,7 +3327,7 @@ function PipedriveRuleListItem({
       {canManage && productionConfirm && productionConfirmValid ? (
         <>
           <InlineConfirm
-            message={`${productionConfirm.kind === "activate" ? "Ativar envio automático" : "Retomar envio automático"} para "${rule.name}"? Novos movimentos (${stage?.name ?? "etapa selecionada"}) enviam o evento ${eventLabel(rule.eventName)} (${ruleValueSummary(rule)}) para a Meta. Movimentos anteriores continuam apenas observados.`}
+            message={`${productionConfirm.kind === "activate" ? "Ativar envio automático" : "Retomar envio automático"} para "${rule.name}"? Novos movimentos (${stage?.name ?? "etapa selecionada"}) enviam o evento ${eventLabel(rule.eventName)} (${ruleValueSummary(rule)}) para a Meta. Movimentos anteriores não são enviados.`}
             confirmLabel={
               productionConfirm.kind === "activate" ? "Ativar envio automático" : "Retomar envio automático"
             }
@@ -3357,7 +3348,7 @@ function PipedriveRuleListItem({
 
       {canManage && confirmingDelete ? (
         <InlineConfirm
-          message="Remover esta regra? Esta ação não pode ser desfeita; o histórico já observado é preservado."
+          message="Remover esta regra? Esta ação não pode ser desfeita; o histórico é preservado."
           confirmLabel="Remover"
           tone="danger"
           disabled={mutationsBlocked || Boolean(pending)}

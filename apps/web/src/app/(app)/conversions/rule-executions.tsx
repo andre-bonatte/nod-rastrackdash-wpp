@@ -1,22 +1,35 @@
 "use client";
 
 import type { ProviderConversionRuleExecutionAuditDto } from "@wpptrack/shared";
-import { ArrowUpRight, RefreshCw } from "lucide-react";
+import { formatMoney } from "@wpptrack/shared";
+import { ArrowUpRight, RefreshCw, RotateCcw } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { PresentationMask } from "../../../components/presentation-mask";
 import { executionReasonLabel } from "../settings/provider-conversion-labels";
-import type { ProviderConversionRuleActionResult } from "./actions";
+import {
+  isDeferredToRuleReason,
+  leadSubmittedOverrideCopy,
+  leadsAwaitingRuleLabel,
+} from "./lead-submitted-override";
+import type {
+  ConversionScreenActionResult,
+  ProviderConversionRuleActionResult,
+} from "./actions";
 
 type LoadAction = (
   formData: FormData,
 ) => Promise<ProviderConversionRuleActionResult>;
 
+type ReprocessAction = (
+  formData: FormData,
+) => Promise<ConversionScreenActionResult>;
+
 const statusLabels: Record<
   ProviderConversionRuleExecutionAuditDto["items"][number]["status"],
   { label: string; tone: "" | "warn" | "bad" | "neutral" }
 > = {
-  observed: { label: "Reconhecida em observação", tone: "neutral" },
+  observed: { label: "Reconhecida sem envio", tone: "neutral" },
   eligible: { label: "Na fila de envio", tone: "neutral" },
   materialized: { label: "Evento enviado", tone: "" },
   duplicate: { label: "Repetida", tone: "warn" },
@@ -32,12 +45,6 @@ function formatDateTime(value: string): string {
   });
 }
 
-function formatMoney(valueCents: number, currency: string): string {
-  return new Intl.NumberFormat("pt-BR", { style: "currency", currency }).format(
-    valueCents / 100,
-  );
-}
-
 /**
  * Last executions of one rule (GET .../executions), the same audit the old
  * view shows, read on demand when the modal opens.
@@ -46,17 +53,28 @@ export function RuleExecutions({
   ruleId,
   loadAction,
   purchaseReviewHref = null,
+  canManage = false,
+  reprocessAction,
 }: {
   ruleId: string;
   loadAction: LoadAction;
   /** Purchase rules: where each recognized purchase is reviewed. */
   purchaseReviewHref?: string | null;
+  /** Quem gerencia integrações e com a licença liberada. */
+  canManage?: boolean;
+  /** "Reprocessar bloqueadas" (só para quem gerencia). */
+  reprocessAction?: ReprocessAction;
 }) {
   const [state, setState] = useState<
     | { status: "loading" }
     | { status: "error"; message: string }
     | { status: "loaded"; audit: ProviderConversionRuleExecutionAuditDto }
   >({ status: "loading" });
+  const [reprocessing, setReprocessing] = useState(false);
+  const [reprocessNote, setReprocessNote] = useState<{
+    tone: "success" | "warn";
+    message: string;
+  } | null>(null);
 
   const load = useCallback(async () => {
     setState({ status: "loading" });
@@ -80,6 +98,33 @@ export function RuleExecutions({
   useEffect(() => {
     void load();
   }, [load]);
+
+  async function reprocess() {
+    if (!reprocessAction || reprocessing) return;
+    setReprocessing(true);
+    setReprocessNote(null);
+    const formData = new FormData();
+    formData.set("ruleId", ruleId);
+    try {
+      const result = await reprocessAction(formData);
+      setReprocessNote({
+        tone:
+          result.ok && (result.reprocess?.reprocessed ?? 0) > 0
+            ? "success"
+            : "warn",
+        message: result.message,
+      });
+      if (result.ok) await load();
+    } catch {
+      setReprocessNote({
+        tone: "warn",
+        message:
+          "Não deu para confirmar o reprocessamento. Atualize as execuções: repetir não envia nada duas vezes.",
+      });
+    } finally {
+      setReprocessing(false);
+    }
+  }
 
   if (state.status === "loading") {
     return (
@@ -115,7 +160,7 @@ export function RuleExecutions({
           <dd>{audit.summary.materialized}</dd>
         </div>
         <div>
-          <dt>Em observação</dt>
+          <dt>Sem envio</dt>
           <dd>{audit.summary.observed}</dd>
         </div>
         <div>
@@ -123,6 +168,24 @@ export function RuleExecutions({
           <dd>{audit.summary.blocked + audit.summary.failed}</dd>
         </div>
       </dl>
+      {audit.leadsAwaitingRule &&
+      leadsAwaitingRuleLabel(audit.leadsAwaitingRule) ? (
+        <div
+          className="feedback-banner warn"
+          role="status"
+          data-lead-submitted-override="awaiting"
+        >
+          <strong>{leadsAwaitingRuleLabel(audit.leadsAwaitingRule)}</strong>
+          <span>{leadSubmittedOverrideCopy.awaitingHint}</span>
+        </div>
+      ) : null}
+      <BlockedReprocessPanel
+        summary={audit.blockedReprocess}
+        canManage={canManage && Boolean(reprocessAction)}
+        pending={reprocessing}
+        note={reprocessNote}
+        onReprocess={() => void reprocess()}
+      />
       {audit.items.length === 0 ? (
         <p className="muted">
           Esta regra ainda não reconheceu nenhuma conversa.
@@ -130,7 +193,10 @@ export function RuleExecutions({
       ) : (
         <ul className="conversion-executions-list" role="list">
           {audit.items.map((item) => {
-            const status = statusLabels[item.status];
+            // Tarefa 20: deferred entry receipt is not queued.
+            const status = isDeferredToRuleReason(item.reasonCode)
+              ? { label: leadSubmittedOverrideCopy.deferredChip, tone: "neutral" as const }
+              : statusLabels[item.status];
             return (
               <li key={item.executionId}>
                 <div className="conversion-executions-head">
@@ -182,5 +248,116 @@ export function RuleExecutions({
         </Link>
       ) : null}
     </div>
+  );
+}
+
+function countLabel(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/**
+ * "Reprocessar bloqueadas": conversas paradas só porque o número ainda não
+ * enviava. Habilitado só quando ao menos uma está pronta (o número já envia
+ * e a conversa está dentro da janela de 7 dias da Meta).
+ */
+function BlockedReprocessPanel({
+  summary,
+  canManage,
+  pending,
+  note,
+  onReprocess,
+}: {
+  summary: ProviderConversionRuleExecutionAuditDto["blockedReprocess"];
+  canManage: boolean;
+  pending: boolean;
+  note: { tone: "success" | "warn"; message: string } | null;
+  onReprocess: () => void;
+}) {
+  if (!summary) return null;
+  const rulePaused = summary.ruleSendsNow === false;
+  const alreadyConverted = summary.alreadyConverted ?? 0;
+  const total =
+    summary.ready + summary.stillBlocked + alreadyConverted + summary.expired;
+  if (total === 0 && !note) return null;
+
+  return (
+    <section
+      className="conversion-reprocess"
+      aria-label="Conversas bloqueadas antes do envio"
+    >
+      {total > 0 ? (
+        <>
+          <p className="conversion-reprocess-title">
+            <strong>
+              {countLabel(
+                total,
+                "conversa bloqueada antes do envio",
+                "conversas bloqueadas antes do envio",
+              )}
+            </strong>
+          </p>
+          <ul className="conversion-reprocess-counts" role="list">
+            <li>
+              <span className="status-chip">{summary.ready}</span>{" "}
+              {summary.ready === 1 ? "pronta para reenviar" : "prontas para reenviar"}
+            </li>
+            <li>
+              <span className="status-chip warn">{summary.stillBlocked}</span>{" "}
+              {summary.stillBlocked === 1 ? "fica como está" : "ficam como estão"}
+            </li>
+            {alreadyConverted > 0 ? (
+              <li>
+                <span className="status-chip neutral">{alreadyConverted}</span>{" "}
+                {alreadyConverted === 1
+                  ? "já convertida por outro número ou pela entrada do anúncio (não é reenviada)"
+                  : "já convertidas por outro número ou pela entrada do anúncio (não são reenviadas)"}
+              </li>
+            ) : null}
+            <li>
+              <span className="status-chip neutral">{summary.expired}</span>{" "}
+              {summary.expired === 1 ? "expirada" : "expiradas"} (mais de{" "}
+              {summary.windowDays} dias)
+            </li>
+          </ul>
+          <p className="muted">
+            Reenviamos só conversas dos últimos {summary.windowDays} dias
+            (limite da Meta) e nunca enviamos a mesma conversão duas vezes.
+            Conversas de números sem envio ativo, pausados de propósito na época
+            ou que não são Uazapi/WAHA ficam como estão.
+          </p>
+          {rulePaused ? (
+            <p className="action-note warn">
+              A regra está pausada ou com o envio desligado: nada é reenviado
+              até você retomar o envio dela.
+            </p>
+          ) : summary.ready === 0 && summary.stillBlocked > 0 ? (
+            <p className="action-note warn">
+              Nenhuma destas conversas pode ser reenviada agora. Se o número
+              ainda não envia, ative o envio dele e depois reprocesse.
+            </p>
+          ) : null}
+          {canManage && !rulePaused ? (
+            <button
+              className="button compact-button"
+              type="button"
+              disabled={pending || summary.ready === 0}
+              data-pending={pending ? "true" : undefined}
+              onClick={onReprocess}
+            >
+              <RotateCcw size={14} aria-hidden="true" />
+              {pending ? "Reprocessando..." : "Reprocessar bloqueadas"}
+            </button>
+          ) : null}
+        </>
+      ) : null}
+      {note ? (
+        <p
+          className={`action-note${note.tone === "warn" ? " warn" : ""}`}
+          role="status"
+        >
+          {note.message}
+        </p>
+      ) : null}
+    </section>
   );
 }

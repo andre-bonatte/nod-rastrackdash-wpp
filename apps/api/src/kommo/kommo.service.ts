@@ -1,4 +1,10 @@
 import {
+  CONVERSION_PRODUCTION_DISABLED_CODE,
+  CONVERSION_SENDING_OFF_RECHECK_MS,
+  conversionSendingSwitchedOff,
+  waitsForConversionSending,
+} from "../config/deployment-config";
+import {
   BadRequestException,
   ConflictException,
   Injectable,
@@ -40,9 +46,14 @@ import {
   type KommoConnectionCredentialReplaceInputDto,
   type KommoConversionRuleCreateInputDto,
   type KommoConversionRuleUpdateInputDto,
+  RULE_CURRENCY_INVALID_MESSAGE,
+  hasRuleCurrencyIssue,
+  normalizeCurrencyCode,
+  type CurrencyCode,
 } from "@wpptrack/shared";
 import { ConversionEventsQueueService } from "../common/queue/conversion-events-queue.service";
 import { hashPhoneIdentity } from "../common/phone/phone-identity";
+import { loadWorkspaceConversionCurrency } from "../currency/workspace-currency";
 import { PrismaService } from "../common/prisma/prisma.service";
 import { ConversionEventsService } from "../conversion-events/conversion-events.service";
 import { KommoAdapter, KommoAdapterError } from "./kommo.adapter";
@@ -226,7 +237,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       const live = await this.lockConnection(tx, workspaceId, connectionId);
       // An omitted origin may never overwrite a concurrent origin change.
       if (!input.accountOrigin && current.accountOrigin !== live.accountOrigin)
-        throw new ConflictException("Conexao alterada; tente novamente");
+        throw new ConflictException("Conexão alterada; tente novamente");
       accountChanged =
         live.verifiedAccountId !== null &&
         live.verifiedAccountId !== account.id;
@@ -284,7 +295,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
         rules: { orderBy: { createdAt: "desc" } },
       },
     });
-    if (!row) throw new NotFoundException("Conexao Kommo nao encontrada");
+    if (!row) throw new NotFoundException("Conexão Kommo não encontrada");
     return this.dto(row);
   }
 
@@ -405,7 +416,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
         status === "active" &&
         (!current.credentialHealthy || !current.verifiedAccountId)
       )
-        throw new ConflictException("Credencial Kommo requer verificacao");
+        throw new ConflictException("Credencial Kommo requer verificação");
       await tx.kommoConnection.update({
         where: { id: connectionId },
         data: { status },
@@ -439,7 +450,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       });
       if (eventCount)
         throw new ConflictException(
-          "Conexao com eventos auditados nao pode ser removida; pause-a",
+          "Conexão com eventos auditados não pode ser removida; pause-a",
         );
       await tx.kommoConversionRule.deleteMany({
         where: { connectionId, workspaceId },
@@ -670,7 +681,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       const current = await tx.kommoConversionRule.findFirst({
         where: { id: ruleId, connectionId, workspaceId },
       });
-      if (!current) throw new NotFoundException("Regra Kommo nao encontrada");
+      if (!current) throw new NotFoundException("Regra Kommo não encontrada");
       // Never merge an ORM row into a strict request schema: it carries id,
       // workspace and timestamp columns that are not part of this contract.
       const candidate = {
@@ -694,7 +705,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
         if (input.contentName === undefined) candidate.contentName = null;
       }
       const parsed = kommoConversionRuleCreateInputSchema.safeParse(candidate);
-      if (!parsed.success) throw new BadRequestException("Payload invalido");
+      if (!parsed.success) throw new BadRequestException(hasRuleCurrencyIssue(parsed.error) ? RULE_CURRENCY_INVALID_MESSAGE : "Payload inválido");
       if (input.pipelineId !== undefined || input.statusId !== undefined) {
         await this.assertCatalogStage(
           connectionId,
@@ -735,7 +746,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
         where: { id: ruleId, connectionId, workspaceId },
       });
       if (!result.count)
-        throw new NotFoundException("Regra Kommo nao encontrada");
+        throw new NotFoundException("Regra Kommo não encontrada");
       await this.audit(
         workspaceId,
         actorUserId,
@@ -766,7 +777,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       !connection.verifiedAccountId ||
       connection.status !== "active"
     ) {
-      throw new NotFoundException("Webhook nao encontrado");
+      throw new NotFoundException("Webhook não encontrado");
     }
     if (
       events.some(
@@ -777,7 +788,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
             event.accountSubdomain !== connection.accountSubdomain),
       )
     ) {
-      throw new NotFoundException("Webhook nao encontrado");
+      throw new NotFoundException("Webhook não encontrado");
     }
 
     let accepted = 0;
@@ -847,7 +858,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       const event = await tx.kommoWebhookEvent.findFirst({
         where: { id: eventId, workspaceId },
       });
-      if (!event) throw new NotFoundException("Evento Kommo nao encontrado");
+      if (!event) throw new NotFoundException("Evento Kommo não encontrado");
       if (
         event.status === "processing" &&
         event.leaseExpiresAt &&
@@ -968,7 +979,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       where: { id: eventId, workspaceId },
       include: { connection: true },
     });
-    if (!stored) throw new NotFoundException("Evento Kommo nao encontrado");
+    if (!stored) throw new NotFoundException("Evento Kommo não encontrado");
     if (
       ["observed", "duplicate", "blocked", "sent", "processed"].includes(
         stored.status,
@@ -1066,6 +1077,20 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       });
       if (!rules.length)
         return this.complete(event, "observed", "stage_not_configured");
+      // 1.3.1: envio desligado no servidor com regra enviando. O evento não é
+      // encerrado: espera e sai sozinho quando o envio for religado (até 7
+      // dias). Depois disso segue abaixo e fica "blocked" como antes.
+      if (
+        rules.some((rule: any) => rule.mode === "production") &&
+        waitsForConversionSending(event.eventOccurredAt, this.now())
+      )
+        return this.waitForConversionSending(event);
+      // "Moeda das conversões": regra sem moeda (ou com código fora da
+      // lista, gravado antes da Fase 5.1) herda a do workspace.
+      const workspaceCurrency = await loadWorkspaceConversionCurrency(
+        this.prisma,
+        workspaceId,
+      );
       const resolved = await this.resolveLead(
         event.connection,
         event.dealId,
@@ -1104,8 +1129,13 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
             errorCode: null,
             evaluationComplete: true,
           };
-          if (rule.mode === "production") {
-            const value = this.valueFor(rule, event);
+          if (rule.mode === "production" && conversionSendingSwitchedOff()) {
+            // Interruptor do servidor: INBOUND_CONVERSION_PRODUCTION_ENABLED=false
+            // desliga o envio de todas as regras, também as da Kommo.
+            result.status = "blocked";
+            result.errorCode = CONVERSION_PRODUCTION_DISABLED_CODE;
+          } else if (rule.mode === "production") {
+            const value = this.valueFor(rule, event, workspaceCurrency);
             if ("error" in value) {
               result.status = "blocked";
               result.errorCode = value.error;
@@ -1185,6 +1215,32 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       await this.retryEvent(event, code);
       throw error;
     }
+  }
+
+  /**
+   * Devolve o evento à fila sem gastar tentativas: a reconciliação o reavalia
+   * em 15 minutos. Nada foi materializado (nenhuma intenção de envio existe
+   * para ele), então reavaliar nunca duplica.
+   */
+  private async waitForConversionSending(event: any) {
+    const changed = await this.prisma.kommoWebhookEvent.updateMany({
+      where: this.leaseWhere(event),
+      data: {
+        status: "accepted",
+        errorCode: CONVERSION_PRODUCTION_DISABLED_CODE,
+        attempts: 0,
+        nextAttemptAt: new Date(
+          this.now().getTime() + CONVERSION_SENDING_OFF_RECHECK_MS,
+        ),
+        leaseToken: null,
+        leaseExpiresAt: null,
+        revision: { increment: 1 },
+      },
+    });
+    return {
+      status: changed.count ? "accepted" : "lease_lost",
+      errorCode: CONVERSION_PRODUCTION_DISABLED_CODE,
+    };
   }
 
   private async releaseProcessingForLicense(event: any, priorStatus: string) {
@@ -2174,13 +2230,19 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
   private valueFor(
     rule: any,
     event: any,
+    workspaceCurrency: CurrencyCode,
   ): { cents: number | null; currency: string | null } | { error: string } {
     const eventName = rule.eventName as ConversionEventNameDto;
     if (!conversionEventCarriesValue(eventName))
       return { cents: null, currency: null };
+    // Só BRL/USD/EUR vão à Meta; sem moeda válida na regra, a do workspace.
+    const ruleCurrency = normalizeCurrencyCode(rule.currency);
     if (rule.valueMode === "fixed")
-      return rule.fixedValueCents && rule.currency
-        ? { cents: rule.fixedValueCents, currency: rule.currency }
+      return rule.fixedValueCents
+        ? {
+            cents: rule.fixedValueCents,
+            currency: ruleCurrency ?? workspaceCurrency,
+          }
         : { error: "fixed_value_not_configured" };
     if (
       !event.eventPricePresent ||
@@ -2189,10 +2251,11 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
     )
       return conversionEventRequiresValue(eventName)
         ? { error: "event_price_missing_or_nonpositive" }
-        : { cents: null, currency: rule.currency ?? null };
-    return rule.currency
-      ? { cents: event.eventPriceCents, currency: rule.currency }
-      : { error: "event_currency_not_configured" };
+        : { cents: null, currency: ruleCurrency };
+    return {
+      cents: event.eventPriceCents,
+      currency: ruleCurrency ?? workspaceCurrency,
+    };
   }
 
   private async enqueueRecord(event: any) {
@@ -2465,7 +2528,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
     const row = await tx.kommoConnection.findFirst({
       where: { id: connectionId, workspaceId },
     });
-    if (!row) throw new NotFoundException("Conexao Kommo nao encontrada");
+    if (!row) throw new NotFoundException("Conexão Kommo não encontrada");
     return row;
   }
   private async validateBindings(
@@ -2546,7 +2609,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
       },
     });
     if (!stage?.available)
-      throw new ConflictException("Estagio Kommo indisponivel no catalogo");
+      throw new ConflictException("Estágio Kommo indisponível no catálogo");
   }
   private ruleData(input: any) {
     const carries = conversionEventCarriesValue(input.eventName);
@@ -2570,7 +2633,7 @@ export class KommoService implements OnModuleInit, OnModuleDestroy {
     const row = await this.prisma.kommoConnection.findFirst({
       where: { id, workspaceId },
     });
-    if (!row) throw new NotFoundException("Conexao Kommo nao encontrada");
+    if (!row) throw new NotFoundException("Conexão Kommo não encontrada");
     return row;
   }
   private async complete(

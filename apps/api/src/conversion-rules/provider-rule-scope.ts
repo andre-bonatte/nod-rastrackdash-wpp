@@ -7,8 +7,11 @@ import {
   type ProviderConversionRuleCapabilitiesDto,
   type ProviderConversionRuleOriginDto,
   type ProviderConversionRuleScopeDto,
+  webhookEventNames,
+  xmaxEventNames,
 } from "@wpptrack/shared";
 import { phoneIdentityKey } from "../common/phone/phone-identity";
+import { isBridgedWhatsappProvider } from "../inbound-webhooks/bridged-whatsapp-providers";
 
 /**
  * Alcance das regras de conversao por provedor (Fase 3, Conversoes).
@@ -17,9 +20,10 @@ import { phoneIdentityKey } from "../common/phone/phone-identity";
  * num canal (numero de WhatsApp) quando:
  *  - scope "specific_numbers" (toda regra criada antes desta fase): o canal e
  *    uma das linhas ProviderConversionRuleChannel da regra; ou
- *  - scope "all_numbers": o provedor do canal suporta a origem da regra (e,
- *    para a automacao Umbler, o canal e da conexao da regra). Avaliado na
- *    hora, entao numeros conectados depois entram automaticamente.
+ *  - scope "all_numbers": o provedor do canal suporta a origem da regra (para
+ *    a automacao Umbler/Unnichat, o canal e da conexao da regra, salvo a regra
+ *    "todas as conexoes" da Fase 6.1a, que cobre todo numero do provedor).
+ *    Avaliado na hora, entao numeros conectados depois entram automaticamente.
  *
  * Precedencia: num canal, uma regra especifica ativa com a mesma origem e o
  * mesmo evento SUBSTITUI toda regra "all_numbers" dessa origem/evento; a
@@ -34,19 +38,21 @@ import { phoneIdentityKey } from "../common/phone/phone-identity";
  * como rede de seguranca contra envio duplicado.
  *
  * Matriz de capacidade desta edicao (derivada dos parsers/ingestao):
- *  - frase da equipe: umbler (observacao de mensagens) e uazapi (fromMe=true
- *    no webhook Uazapi/uazapi_byo);
- *  - frase do contato: umbler (o parser marca authorType "contact"); Uazapi
- *    so avalia mensagens da equipe; gupshup/data_crazy/meta_cloud ainda nao
+ *  - frase da equipe: umbler (observacao de mensagens), uazapi (fromMe=true
+ *    no webhook Uazapi/uazapi_byo) e waha (message.any com fromMe=true no
+ *    receptor da WAHA GoWS, mesma ponte da Uazapi);
+ *  - frase do contato: umbler (o parser marca authorType "contact") e uazapi
+ *    (fromMe=false sem ctwa_clid, so mensagem de acompanhamento de lead pago);
+ *    a WAHA so avalia a equipe; gupshup/data_crazy/meta_cloud ainda nao
  *    avaliam regras de mensagem (a observacao so aceita eventos umbler);
- *  - catalogo estruturado: umbler e uazapi (mensagem da equipe, como no SaaS);
- *  - etiqueta: uazapi (por nome entre instancias);
+ *  - catalogo estruturado: umbler, uazapi e waha (mensagem da equipe);
+ *  - etiqueta: uazapi (por nome entre instancias); a WAHA nao tem etiqueta;
  *  - automacao Umbler: presa a conexao que recebe o callback;
  *  - venda Payt (Fase 4a): qualquer numero de WhatsApp do workspace; a regra
  *    guarda a conexao dos numeros escolhidos so como ancora da URL;
  *  - automacao Unnichat (Fase 4b): presa a conexao Unnichat que recebe o
  *    callback (o numero ligado a conexao), como a automacao Umbler.
- *  WAHA, Z-API e NOD API nao entram em regras de provedor (nao possuem canal
+ *  Z-API e NOD API nao entram em regras de provedor (nao possuem canal
  *  de entrada); ficam "Em breve".
  */
 
@@ -57,6 +63,11 @@ export type ProviderRuleOrigin = ProviderConversionRuleOriginDto;
 export type ScopedProviderRule = {
   id: string;
   scope?: string | null;
+  /**
+   * Umbler/Unnichat "Todos os numeros da <plataforma> (todas as conexoes)":
+   * explicit opt-in (null/false = numbers of the rule's connection only).
+   */
+  crossConnectionScope?: boolean | null;
   connectionId: string | null;
   removedAt?: Date | null;
   messageAuthorScope?: string | null;
@@ -80,6 +91,11 @@ export type ScopedChannel = {
   status?: string;
   createdAt?: Date;
   /**
+   * Last message seen on the channel (contact or team). A bridged channel
+   * (Uazapi/WAHA) is touched by its receiver on every message.
+   */
+  lastSeenAt?: Date | null;
+  /**
    * Channel active AND its connection in production: an occurrence here can
    * be sent. Undefined when unknown (occurrence-side channels).
    */
@@ -94,11 +110,11 @@ export const PROVIDER_RULE_GLOBAL_PRECEDENCE =
 export const PROVIDER_RULE_OVERRIDDEN_REASON = "overridden_by_specific_rule";
 
 /** Providers whose TEAM messages run message_phrase rules. */
-export const MESSAGE_TEAM_CHANNEL_PROVIDERS = ["umbler", "uazapi"] as const;
+export const MESSAGE_TEAM_CHANNEL_PROVIDERS = ["umbler", "uazapi", "waha"] as const;
 /** Providers whose CONTACT messages run message_phrase rules. */
-export const MESSAGE_CONTACT_CHANNEL_PROVIDERS = ["umbler"] as const;
+export const MESSAGE_CONTACT_CHANNEL_PROVIDERS = ["umbler", "uazapi"] as const;
 /** Providers whose team messages run structured catalog rules (as the SaaS). */
-export const CATALOG_RULE_CHANNEL_PROVIDERS = ["umbler", "uazapi"] as const;
+export const CATALOG_RULE_CHANNEL_PROVIDERS = ["umbler", "uazapi", "waha"] as const;
 /** Providers whose chats expose WhatsApp labels (tags). */
 export const LABEL_RULE_CHANNEL_PROVIDERS = ["uazapi"] as const;
 /**
@@ -112,13 +128,16 @@ export const WHATSAPP_CHANNEL_PROVIDERS = [
   "meta_cloud",
   "data_crazy",
   "unnichat",
+  "waha",
+  "roichat",
+  // GoHighLevel: the location's number (one connection per location).
+  "gohighlevel",
 ] as const;
 /** Payt events (Fase 4a); "Carrinho abandonado" is still beta. */
 export const PAYT_RULE_EVENT_NAMES = [...paytSaleEventNames];
 export const PAYT_RULE_BETA_EVENT_NAMES = [...paytBetaSaleEventNames];
 /** WhatsApp providers of this edition that do not run provider rules yet. */
 export const UNSUPPORTED_RULE_WHATSAPP_PROVIDERS = [
-  "waha",
   "zapi",
   "nod_api",
 ] as const;
@@ -150,8 +169,14 @@ export function providerRuleOrigin(
         rule.parserRelease?.provider ?? rule.connection?.provider ?? null;
       if (provider === null || provider === "uazapi") return "whatsapp_label";
       if (provider === "payt") return "automation_payt";
+      if (provider === "braip") return "automation_braip";
+      if (provider === "yampi") return "automation_yampi";
       if (provider === "umbler") return "automation_umbler";
       if (provider === "unnichat") return "automation_unnichat";
+      if (provider === "roichat") return "automation_roichat";
+      if (provider === "webhook") return "automation_webhook";
+      if (provider === "gohighlevel") return "automation_gohighlevel";
+      if (provider === "xmax") return "automation_xmax";
       return null;
     }
     default:
@@ -174,7 +199,17 @@ export function providerRuleOriginChannelProviders(
       return ["umbler"];
     case "automation_unnichat":
       return ["unnichat"];
+    case "automation_roichat":
+      return ["roichat"];
+    case "automation_gohighlevel":
+      return ["gohighlevel"];
     case "automation_payt":
+    case "automation_braip":
+    case "automation_yampi":
+    // Webhook / n8n: the lead's own number, whatever connection it came by.
+    case "automation_webhook":
+    // XMAX CRM: same model (XMAX creates no lead; any WhatsApp connection).
+    case "automation_xmax":
       return WHATSAPP_CHANNEL_PROVIDERS;
   }
 }
@@ -198,14 +233,129 @@ export function providerRuleChannelProviders(
 }
 
 /**
- * Umbler/Unnichat automations resolve the contact on the connection that
- * received the callback, so even "all numbers" means all numbers of that
- * connection. Payt callbacks carry no channel and may own any WhatsApp number.
+ * Umbler/Unnichat automations (signed URL per rule + URL per event) and the
+ * ROI Chat purchase (received by each number's own URL). All three may span
+ * every connection of the provider ("Todos os numeros da <plataforma>").
  */
-export function providerRuleOriginIsConnectionBound(
-  origin: ProviderRuleOrigin,
+export function providerRuleIsConnectionAutomation(
+  rule: Pick<
+    ScopedProviderRule,
+    "conversionRule" | "parserRelease" | "connection"
+  >,
 ): boolean {
-  return origin === "automation_umbler" || origin === "automation_unnichat";
+  const origin = providerRuleOrigin(rule);
+  return (
+    origin === "automation_umbler" ||
+    origin === "automation_unnichat" ||
+    origin === "automation_roichat" ||
+    origin === "automation_gohighlevel"
+  );
+}
+
+/**
+ * Umbler/Unnichat rule "Todos os numeros da <plataforma> (todas as
+ * conexoes)" (21/10/2026). Unnichat creates ONE connection per WhatsApp
+ * number, so the historical "all numbers" of an automation (numbers of the
+ * rule's connection) never reached a 2nd/3rd number. This explicit scope
+ * (crossConnectionScope, set only by the new option, "Ampliar para todas as
+ * conexoes" or the automation "Unificar") covers every live number of the
+ * provider on any connection, current and future. The rule's connection is
+ * then only the ANCHOR that stores its deliveries and owns its per-rule URL;
+ * each occurrence is gated by the connection of its own number
+ * (providerRuleGateConnectionId). Existing "all numbers" rules keep the
+ * per-connection scope until the operator widens them.
+ */
+export function providerRuleSpansProviderConnections(
+  rule: Pick<
+    ScopedProviderRule,
+    "conversionRule" | "parserRelease" | "connection" | "scope" | "crossConnectionScope"
+  >,
+): boolean {
+  return (
+    providerRuleScope(rule) === "all_numbers" &&
+    rule.crossConnectionScope === true &&
+    providerRuleIsConnectionAutomation(rule)
+  );
+}
+
+/**
+ * Connection whose production state gates an occurrence of `rule` on a
+ * channel: the channel's own connection for unbound rules and for
+ * automations spanning connections; the rule's connection otherwise (the
+ * historical bound shape, unchanged). For a specific Umbler/Unnichat rule on
+ * its own connection both are the same connection.
+ */
+export function providerRuleGateConnectionId(
+  rule: Pick<
+    ScopedProviderRule,
+    | "connectionId"
+    | "conversionRule"
+    | "parserRelease"
+    | "connection"
+    | "scope"
+    | "crossConnectionScope"
+  >,
+  channel: { connectionId: string },
+): string {
+  if (!rule.connectionId || providerRuleSpansProviderConnections(rule))
+    return channel.connectionId;
+  return rule.connectionId;
+}
+
+/**
+ * Sales-platform postback rules. In the student edition: Payt, Braip and
+ * (Fase 6.7) Yampi. Hotmart joins when ported; Brink Park is not part of the
+ * student edition. Webhook / n8n follows the same shape (anchored rule, the
+ * lead's number on any connection), as in the SaaS.
+ */
+export function providerRuleIsSalesPlatform(
+  rule: Pick<
+    ScopedProviderRule,
+    "conversionRule" | "parserRelease" | "connection"
+  >,
+): boolean {
+  const origin = providerRuleOrigin(rule);
+  return (
+    origin === "automation_payt" ||
+    origin === "automation_braip" ||
+    origin === "automation_yampi" ||
+    origin === "automation_webhook" ||
+    origin === "automation_xmax"
+  );
+}
+
+/**
+ * Connection that still holds a covered number back (porte do #171, SaaS
+ * `d4c6a419`). A sales-platform rule (Payt) is bound to an anchor connection,
+ * but each sale is only sent when the lead's number is live on ITS OWN
+ * connection too (Uazapi/WAHA bridge, Meta Cloud, Umbler...): the channel's
+ * productionActivatedAt (gate of the observation) is only set while that
+ * connection is in production, and the production worker re-checks it. With
+ * the anchor live, the number's own connection is the remaining gate; every
+ * other rule keeps providerRuleGateConnectionId.
+ */
+export function providerRuleNumberGateConnectionId(
+  rule: Pick<
+    ScopedProviderRule,
+    | "connectionId"
+    | "conversionRule"
+    | "parserRelease"
+    | "connection"
+    | "scope"
+    | "crossConnectionScope"
+  >,
+  channel: { connectionId: string },
+  anchorStatus: string | null | undefined,
+): string {
+  const gate = providerRuleGateConnectionId(rule, channel);
+  if (
+    providerRuleIsSalesPlatform(rule) &&
+    gate !== channel.connectionId &&
+    anchorStatus === "production"
+  ) {
+    return channel.connectionId;
+  }
+  return gate;
 }
 
 /** Origins whose rule must keep a connection binding (signed endpoint). */
@@ -215,7 +365,13 @@ export function providerRuleOriginRequiresConnection(
   return (
     origin === "automation_umbler" ||
     origin === "automation_unnichat" ||
-    origin === "automation_payt"
+    origin === "automation_roichat" ||
+    origin === "automation_payt" ||
+    origin === "automation_braip" ||
+    origin === "automation_yampi" ||
+    origin === "automation_webhook" ||
+    origin === "automation_xmax" ||
+    origin === "automation_gohighlevel"
   );
 }
 
@@ -296,6 +452,39 @@ export function providerRuleCapabilities(): ProviderConversionRuleCapabilitiesDt
       betaEventNames: PAYT_RULE_BETA_EVENT_NAMES,
     },
     {
+      // Fase 6.5: Braip, same base as Payt (event from each postback status,
+      // only through the workspace single URL; any WhatsApp number).
+      origin: "automation_braip",
+      scopes: ["all_numbers", "specific_numbers"],
+      channelProviders: [...WHATSAPP_CHANNEL_PROVIDERS],
+      authorChannelProviders: null,
+      connectionBound: false,
+      requiresConnection: providerRuleOriginRequiresConnection(
+        "automation_braip",
+      ),
+      labelMatch: null,
+      unifiable: false,
+      eventNames: PAYT_RULE_EVENT_NAMES,
+      betaEventNames: PAYT_RULE_BETA_EVENT_NAMES,
+    },
+    {
+      // Fase 6.7 (SaaS #186): Yampi, same base as Braip (event from each
+      // webhook `event`, only through the workspace single URL; any WhatsApp
+      // number). Open to every workspace in the student edition.
+      origin: "automation_yampi",
+      scopes: ["all_numbers", "specific_numbers"],
+      channelProviders: [...WHATSAPP_CHANNEL_PROVIDERS],
+      authorChannelProviders: null,
+      connectionBound: false,
+      requiresConnection: providerRuleOriginRequiresConnection(
+        "automation_yampi",
+      ),
+      labelMatch: null,
+      unifiable: false,
+      eventNames: PAYT_RULE_EVENT_NAMES,
+      betaEventNames: PAYT_RULE_BETA_EVENT_NAMES,
+    },
+    {
       // Fase 4b (as in the SaaS): an Unnichat flow calls the rule URL. The
       // rule is bound to the Unnichat connection (its number); the event is
       // chosen in the rule (any catalog event), never by the payload, and a
@@ -310,6 +499,74 @@ export function providerRuleCapabilities(): ProviderConversionRuleCapabilitiesDt
       ),
       labelMatch: null,
       unifiable: false,
+    },
+    {
+      // Fase 6.8 (porte do #183): "Compra no ROI Chat". The purchase arrives
+      // on each ROI Chat number's own URL (one connection per number) and is
+      // routed to the rule that owns that number. Only Purchase; the value
+      // comes from the sale (the rule's value is an optional fallback).
+      origin: "automation_roichat",
+      scopes: ["all_numbers", "specific_numbers"],
+      channelProviders: ["roichat"],
+      authorChannelProviders: null,
+      connectionBound: true,
+      requiresConnection: providerRuleOriginRequiresConnection(
+        "automation_roichat",
+      ),
+      labelMatch: null,
+      unifiable: false,
+      eventNames: ["Purchase"],
+    },
+    {
+      // Webhook / n8n (porte do SaaS 098d0950): the student's n8n, panel or
+      // SDR bot calls the rule URL. Always every number (the lead's own
+      // number, on any WhatsApp connection); one rule per event; the rule is
+      // anchored on a live WhatsApp connection chosen by the API.
+      origin: "automation_webhook",
+      scopes: ["all_numbers"],
+      channelProviders: [...WHATSAPP_CHANNEL_PROVIDERS],
+      authorChannelProviders: null,
+      connectionBound: false,
+      requiresConnection: providerRuleOriginRequiresConnection(
+        "automation_webhook",
+      ),
+      labelMatch: null,
+      unifiable: false,
+      eventNames: [...webhookEventNames],
+    },
+    {
+      // XMAX CRM (porte do SaaS, docs/integrations/xmax-crm-opportunity.md):
+      // the automation of a CRM opportunity stage calls the rule URL. Same
+      // model as Webhook / n8n (every number, one rule per event, anchored
+      // on a live WhatsApp connection, only a paid lead); fixed value only.
+      origin: "automation_xmax",
+      scopes: ["all_numbers"],
+      channelProviders: [...WHATSAPP_CHANNEL_PROVIDERS],
+      authorChannelProviders: null,
+      connectionBound: false,
+      requiresConnection: providerRuleOriginRequiresConnection(
+        "automation_xmax",
+      ),
+      labelMatch: null,
+      unifiable: false,
+      eventNames: [...xmaxEventNames],
+    },
+    {
+      // GoHighLevel (porte do SaaS e279af76): the Webhook action of a
+      // Workflow step calls the rule URL (one URL per rule/event, same model
+      // as the Unnichat automation). The Workflow's location.id names the
+      // number; a contact without ctwa_clid is never sent.
+      origin: "automation_gohighlevel",
+      scopes: ["all_numbers", "specific_numbers"],
+      channelProviders: ["gohighlevel"],
+      authorChannelProviders: null,
+      connectionBound: true,
+      requiresConnection: providerRuleOriginRequiresConnection(
+        "automation_gohighlevel",
+      ),
+      labelMatch: null,
+      unifiable: false,
+      eventNames: ["LeadSubmitted", "QualifiedLead", "Purchase"],
     },
   ];
   return {
@@ -346,8 +603,11 @@ export function providerRuleCoversChannel(
   if (!origin) return false;
   if (!providerRuleChannelProviders(rule).includes(channel.provider))
     return false;
+  // Umbler/Unnichat: the rule's connection only, unless the rule was made
+  // explicitly "todas as conexoes" (providerRuleSpansProviderConnections).
   return (
-    !providerRuleOriginIsConnectionBound(origin) ||
+    !providerRuleIsConnectionAutomation(rule) ||
+    providerRuleSpansProviderConnections(rule) ||
     rule.connectionId === channel.connectionId
   );
 }
@@ -373,11 +633,39 @@ export type ProviderRulePhoneContext = {
   peerRules?: readonly ScopedProviderRule[];
 };
 
-/** Active channels first, then the oldest, then the smallest id. */
+/**
+ * A channel whose last message is older than the freshest channel of the same
+ * phone by more than this window stopped receiving (e.g. the number moved
+ * from Uazapi to WAHA and the old connection was left active). Channels that
+ * really share the phone see the same messages within seconds, so they stay
+ * inside the window and keep a stable winner.
+ */
+export const PHONE_CHANNEL_STALE_WINDOW_MS = 30 * 60 * 1_000;
+
+/**
+ * Canonical channel of one phone: channels with recent activity first (a
+ * stale one never wins over a live one), then, as in the SaaS, active
+ * channels, then the oldest, then the smallest id. Production is not a
+ * criterion on purpose: a live canonical channel still in observation is
+ * reported to the screen (observationCanonicalChannels) instead of silently
+ * moving the conversion to another channel. A single channel per phone is
+ * always its own canonical channel.
+ */
 export function canonicalPhoneChannel(
   channels: readonly ScopedChannel[],
 ): ScopedChannel | null {
+  const seen = channels
+    .map((channel) => channel.lastSeenAt?.getTime())
+    .filter((value): value is number => typeof value === "number");
+  const freshest = seen.length ? Math.max(...seen) : null;
+  const fresh = (channel: ScopedChannel) =>
+    freshest === null ||
+    !channel.lastSeenAt ||
+    channel.lastSeenAt.getTime() >= freshest - PHONE_CHANNEL_STALE_WINDOW_MS;
   const sorted = [...channels].sort((left, right) => {
+    const leftFresh = fresh(left);
+    const rightFresh = fresh(right);
+    if (leftFresh !== rightFresh) return leftFresh ? -1 : 1;
     const leftActive = left.status === undefined || left.status === "active";
     const rightActive = right.status === undefined || right.status === "active";
     if (leftActive !== rightActive) return leftActive ? -1 : 1;
@@ -507,7 +795,7 @@ export function channelPhoneKey(channel: {
   const phone = channel.connectedPhone?.trim();
   if (!phone) return null;
   if (
-    channel.provider === "uazapi" &&
+    isBridgedWhatsappProvider(channel.provider) &&
     (phone === channel.providerChannelId?.trim() ||
       phone === channel.organizationId?.trim())
   ) {
@@ -556,6 +844,7 @@ export async function scanWorkspaceScopeChannels(
         providerChannelId: true,
         status: true,
         createdAt: true,
+        lastSeenAt: true,
         connectedPhone: true,
         connection: { select: { provider: true, status: true } },
       },
@@ -572,6 +861,7 @@ export async function scanWorkspaceScopeChannels(
         phoneKey: channelPhoneKey({ ...channel, provider }),
         status: channel.status,
         createdAt: channel.createdAt,
+        lastSeenAt: channel.lastSeenAt,
         productionReady:
           channel.status === "active" &&
           channel.connection?.status === "production",
@@ -649,6 +939,7 @@ type RuleLookupClient = Pick<
 const peerRuleSelect = {
   id: true,
   scope: true,
+  crossConnectionScope: true,
   connectionId: true,
   removedAt: true,
   messageAuthorScope: true,

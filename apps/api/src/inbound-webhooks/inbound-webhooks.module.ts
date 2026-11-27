@@ -10,9 +10,14 @@ import { RuntimeModule } from "../common/runtime/runtime.module";
 import { ConversionRulesModule } from "../conversion-rules/conversion-rules.module";
 import { WorkspacesModule } from "../workspaces/workspaces.module";
 import { InboundWebhookChannelRoutesService } from "./inbound-webhook-channel-routes.service";
+import { GoHighLevelPipelinesController } from "./gohighlevel-pipelines.controller";
+import { GoHighLevelPipelinesService } from "./gohighlevel-pipelines.service";
+import { GhlPipelinesAdapter } from "./providers/gohighlevel/gohighlevel-pipelines.adapter";
 import { InboundConversionAutomationIngestionService } from "./inbound-conversion-automation-ingestion.service";
 import { InboundWebhookConnectionsController } from "./inbound-webhook-connections.controller";
 import { InboundWebhookConnectionsService } from "./inbound-webhook-connections.service";
+import { IntegrationEndpointsController } from "./integration-endpoints.controller";
+import { IntegrationEndpointsService } from "./integration-endpoints.service";
 import { InboundWebhookDiagnosticsService } from "./inbound-webhook-diagnostics.service";
 import { InboundWebhookIngestionService } from "./inbound-webhook-ingestion.service";
 import { InboundWebhookMaintenanceService } from "./inbound-webhook-maintenance.service";
@@ -25,11 +30,21 @@ import { InboundWebhookProductionQueueService } from "./inbound-webhook-producti
 import { InboundWebhookProcessor } from "./inbound-webhook.processor";
 import { InboundWebhookPublicController } from "./inbound-webhook-public.controller";
 import { InboundWebhookQueueService } from "./inbound-webhook-queue.service";
+import { MetaCloudWabaSubscriptionController } from "./meta-cloud-waba-subscription.controller";
+import { MetaCloudWabaRateLimiter } from "./meta-cloud-waba-rate-limiter";
+import { MetaCloudWabaSubscriptionService } from "./meta-cloud-waba-subscription.service";
+import { ProviderRuleBlockedReprocessController } from "./provider-rule-blocked-reprocess.controller";
+import { ProviderRuleBlockedReprocessService } from "./provider-rule-blocked-reprocess.service";
 import { InboundWebhookParserRegistry } from "./providers/inbound-webhook-parser.registry";
+import { RoichatPurchaseIngressService } from "./roichat-purchase-ingress.service";
+import { ROICHAT_PURCHASE_INGRESS } from "./roichat-purchase-ingress.token";
 import { UazapiConversionBridgeService } from "./uazapi-conversion-bridge.service";
 import { UazapiProviderConversionService } from "./uazapi-provider-conversion.service";
 import { MetaTokenEncryptionService } from "../integrations/meta/meta-token-encryption.service";
 import { INTEGRATION_ENV } from "../integrations/integration.types";
+import { BackofficeIntegrationEventsController } from "./backoffice-integration-events.controller";
+import { BackofficeParserReleasesController } from "./backoffice-parser-releases.controller";
+import { BackofficeIntegrationEventsService } from "./backoffice-integration-events.service";
 import { WhatsappProvidersModule } from "../integrations/whatsapp-providers/whatsapp-providers.module";
 
 @Module({
@@ -48,10 +63,19 @@ import { WhatsappProvidersModule } from "../integrations/whatsapp-providers/what
     }),
   ],
   controllers: [
+    BackofficeIntegrationEventsController,
+    BackofficeParserReleasesController,
+    GoHighLevelPipelinesController,
     InboundWebhookConnectionsController,
     InboundWebhookPublicController,
+    IntegrationEndpointsController,
+    MetaCloudWabaSubscriptionController,
+    ProviderRuleBlockedReprocessController,
   ],
   providers: [
+    BackofficeIntegrationEventsService,
+    GhlPipelinesAdapter,
+    GoHighLevelPipelinesService,
     InboundConversionAutomationIngestionService,
     InboundWebhookChannelRoutesService,
     InboundWebhookConnectionsService,
@@ -67,6 +91,16 @@ import { WhatsappProvidersModule } from "../integrations/whatsapp-providers/what
     InboundWebhookProcessor,
     InboundWebhookQueueService,
     InboundWebhookParserRegistry,
+    IntegrationEndpointsService,
+    MetaCloudWabaRateLimiter,
+    MetaCloudWabaSubscriptionService,
+    ProviderRuleBlockedReprocessService,
+    // Fase 6.8: the ROI Chat purchase received on the number URL.
+    RoichatPurchaseIngressService,
+    {
+      provide: ROICHAT_PURCHASE_INGRESS,
+      useExisting: RoichatPurchaseIngressService,
+    },
     UazapiConversionBridgeService,
     UazapiProviderConversionService,
     MetaTokenEncryptionService,

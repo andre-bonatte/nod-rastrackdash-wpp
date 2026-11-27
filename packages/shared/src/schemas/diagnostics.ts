@@ -18,7 +18,13 @@ export const diagnosticSources = [
   "zapi",
   "data_crazy",
   "payt",
-  "unnichat"
+  "unnichat",
+  "braip",
+  "roichat",
+  "yampi",
+  "webhook",
+  "gohighlevel",
+  "xmax"
 ] as const;
 export const diagnosticSeverities = [
   "info",

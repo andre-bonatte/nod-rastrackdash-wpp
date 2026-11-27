@@ -617,7 +617,7 @@ describe("ReportingMetricsEngine leads novos x leads que voltaram", () => {
     expect(first.returningLeads).toBe(0);
   });
 
-  it("counts organic leads apart and never as leads de anuncio", () => {
+  it("counts organic leads apart and never as leads de anúncio", () => {
     const metrics = engine.calculate({
       events: [],
       insight,
@@ -658,7 +658,7 @@ describe("ReportingMetricsEngine leads novos x leads que voltaram", () => {
     expect(metrics.adConversationEvents).toBe(0);
   });
 
-  it("puts each lead novo on the Sao Paulo day of its first contact", () => {
+  it("puts each lead novo on the São Paulo day of its first contact", () => {
     const saoPauloDay = (date: Date) =>
       new Intl.DateTimeFormat("en-CA", {
         timeZone: "America/Sao_Paulo",
@@ -716,6 +716,124 @@ describe("ReportingMetricsEngine leads novos x leads que voltaram", () => {
     expect(Object.fromEntries(returning)).toEqual({ "2026-10-14": 1 });
   });
 
+  it("counts conversas iniciadas reais per day like adConversationEvents", () => {
+    const utcDay = (date: Date) => date.toISOString().slice(0, 10);
+    const events = [
+      leadSubmitted({
+        eventOccurredAt: new Date("2026-10-20T12:00:00.000Z"),
+        id: "entry_sent",
+        leadId: "lead_a",
+      }),
+      // Deferred entry receipt: still a conversation started.
+      leadSubmitted({
+        eventOccurredAt: new Date("2026-10-20T13:00:00.000Z"),
+        id: "entry_deferred",
+        leadId: "lead_b",
+        status: "not_eligible",
+        sourceTrigger: "inbound_webhook:unnichat",
+      }),
+      // The rule's LeadSubmitted is not a new conversation.
+      leadSubmitted({
+        eventOccurredAt: new Date("2026-10-21T13:00:00.000Z"),
+        id: "rule_send",
+        leadId: "lead_b",
+        sourceTrigger: "inbound_webhook:unnichat:provider_automation",
+      }),
+      leadSubmitted({
+        eventOccurredAt: new Date("2026-10-21T13:00:00.000Z"),
+        id: "skipped",
+        leadId: "lead_c",
+        status: "skipped",
+      }),
+      leadSubmitted({
+        businessSource: "organic",
+        campaignId: null,
+        eventOccurredAt: new Date("2026-10-21T13:00:00.000Z"),
+        id: "organic",
+        leadId: "lead_d",
+      }),
+    ];
+    // Same person, second conversation, also present in returningEvents.
+    const back = leadSubmitted({
+      eventOccurredAt: new Date("2026-10-21T15:00:00.000Z"),
+      id: "back",
+      leadId: "lead_a",
+    });
+    const counts = engine.dailyAdConversationCounts(
+      { events: [...events, back], returningEvents: [back] },
+      utcDay,
+    );
+    const metrics = engine.calculate({
+      events: [...events, back],
+      insight,
+      leads: [],
+      returningEvents: [back],
+      scope: {},
+    });
+
+    expect(Object.fromEntries(counts)).toEqual({
+      "2026-10-20": 2,
+      "2026-10-21": 1,
+    });
+    expect([...counts.values()].reduce((a, b) => a + b, 0)).toBe(
+      metrics.adConversationEvents,
+    );
+  });
+
+  it("splits receita de trafego by day and the days add up to the total", () => {
+    const utcDay = (date: Date) => date.toISOString().slice(0, 10);
+    const events = [
+      event({
+        campaignId: "cmp_1",
+        eventOccurredAt: new Date("2026-10-20T12:00:00.000Z"),
+        id: "buy_1",
+        valueCents: 49700,
+      }),
+      event({
+        campaignId: "cmp_1",
+        customerIdentityKey: "phone_b",
+        eventOccurredAt: new Date("2026-10-21T09:00:00.000Z"),
+        id: "buy_2",
+        phoneHash: "phone_b",
+        valueCents: 99700,
+      }),
+      // Organic purchase: not receita de trafego.
+      event({
+        businessSource: "organic",
+        customerIdentityKey: "phone_c",
+        eventOccurredAt: new Date("2026-10-21T10:00:00.000Z"),
+        id: "buy_organic",
+        phoneHash: "phone_c",
+        valueCents: 30000,
+      }),
+      // Not countable (skipped): left out of both.
+      event({
+        campaignId: "cmp_1",
+        customerIdentityKey: "phone_d",
+        eventOccurredAt: new Date("2026-10-21T11:00:00.000Z"),
+        id: "buy_skipped",
+        phoneHash: "phone_d",
+        status: "skipped",
+        valueCents: 77700,
+      }),
+    ];
+    const byDay = engine.dailyTrafficRevenueCents({ events }, utcDay);
+    const metrics = engine.calculate({
+      events,
+      insight,
+      leads: [],
+      scope: {},
+    });
+
+    expect(Object.fromEntries(byDay)).toEqual({
+      "2026-10-20": 49700,
+      "2026-10-21": 99700,
+    });
+    expect([...byDay.values()].reduce((a, b) => a + b, 0)).toBe(
+      metrics.trafficRevenueCents,
+    );
+  });
+
   it("renames only the old default label of the LeadSubmitted stage", () => {
     const stages = (label: string) => [
       {
@@ -734,14 +852,14 @@ describe("ReportingMetricsEngine leads novos x leads que voltaram", () => {
     });
     const custom = engine.calculate({
       events: [],
-      funnelStages: stages("Contatos do anuncio"),
+      funnelStages: stages("Contatos do anúncio"),
       insight,
       leads: [],
       scope: {},
     });
 
     expect(legacy.funnelSteps[0]?.label).toBe("Leads novos");
-    expect(custom.funnelSteps[0]?.label).toBe("Contatos do anuncio");
+    expect(custom.funnelSteps[0]?.label).toBe("Contatos do anúncio");
   });
 });
 

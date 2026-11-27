@@ -12,6 +12,12 @@ vi.mock("next/navigation", async (importOriginal) => ({
 }));
 
 import ReportsPage from "../src/app/(app)/reports/page";
+import { logMetaReportingSyncEnqueueFailure } from "../src/app/(app)/reports/reports-error-logging";
+
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
+  useRouter: () => ({ push: vi.fn() }),
+}));
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -72,7 +78,7 @@ function reportMetrics(overrides: Record<string, unknown> = {}) {
 
 const campaignReport = {
   workspaceId: "workspace_1",
-  rangeLabel: "Ultimos 7 dias",
+  rangeLabel: "Últimos 7 dias",
   since: "2026-07-06",
   until: "2026-07-12",
   campaigns: [
@@ -103,7 +109,7 @@ const campaignReport = {
 
 const adSetReport = {
   workspaceId: "workspace_1",
-  rangeLabel: "Ultimos 7 dias",
+  rangeLabel: "Últimos 7 dias",
   since: "2026-07-06",
   until: "2026-07-12",
   adSets: [
@@ -135,7 +141,7 @@ const adSetReport = {
 
 const adReport = {
   workspaceId: "workspace_1",
-  rangeLabel: "Ultimos 7 dias",
+  rangeLabel: "Últimos 7 dias",
   since: "2026-07-06",
   until: "2026-07-12",
   ads: [
@@ -255,6 +261,26 @@ const metaStructure = {
   ],
 };
 
+// nod: os números são as conexões WhatsApp (GET /integrations/whatsapp-connections).
+const whatsappInstances = [
+  {
+    id: "instance_active",
+    name: "Central vendas",
+    displayName: null,
+    provider: "uazapi_byo",
+    status: "active",
+    connectedPhone: "551199998888",
+  },
+  {
+    id: "instance_removed",
+    name: "Número removido",
+    displayName: null,
+    provider: "uazapi_byo",
+    status: "suspended",
+    connectedPhone: "551188887777",
+  },
+];
+
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), {
     status,
@@ -297,6 +323,10 @@ function mockReportsApi(
       return json(options.assets ?? metaAssets);
     }
 
+    if (url.includes("/integrations/whatsapp-connections")) {
+      return json(whatsappInstances);
+    }
+
     if (url.includes("/reports/meta/structure")) {
       return json(metaStructure);
     }
@@ -330,6 +360,38 @@ async function renderReports(searchParams: Record<string, string> = {}) {
 }
 
 describe("reports route", () => {
+  it("sanitizes secrets before reporting a Meta sync enqueue failure", () => {
+    const secret = "EAA-secret-access-token";
+    const basicSecret = "basic-user:basic-password";
+    const cookieSecrets = ["session-one", "session-two"];
+    const payloadSecret = "arbitrary-payload-content";
+    const error = new Error(
+      `POST /reports/sync?access_token=${secret} https://graph.facebook.com/sync?access_token=${secret} Authorization: Basic ${basicSecret}; Cookie: first=${cookieSecrets[0]}; second=${cookieSecrets[1]} payload={"anything":"${payloadSecret}","access_token":"${secret}"}`,
+    );
+    error.name = `ApiRequestError-${secret}-${payloadSecret}`;
+    const logger = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+
+    logMetaReportingSyncEnqueueFailure(error);
+
+    expect(logger).toHaveBeenCalledWith("Meta reporting sync enqueue failed", {
+      type: "Error",
+      name: "UnknownError",
+      message: "Error message redacted",
+    });
+    const logged = JSON.stringify(logger.mock.calls);
+
+    for (const value of [secret, basicSecret, ...cookieSecrets, payloadSecret]) {
+      expect(logged).not.toContain(value);
+    }
+    expect(logged).not.toContain("/reports/sync?");
+    expect(logged).not.toContain("https://graph.facebook.com/sync?");
+    expect(logged).not.toContain("Authorization:");
+    expect(logged).not.toContain("Cookie:");
+    expect(logged).not.toContain("payload=");
+  });
+
   it("loads only campaigns in the default report view", async () => {
     const fetchMock = mockReportsApi();
     const html = await renderReports();
@@ -338,10 +400,10 @@ describe("reports route", () => {
     expect(html).toContain("Black Friday WhatsApp");
     expect(html).toContain("Total do filtro");
     expect(html).toContain("21 campanhas");
-    expect(html).toContain("Periodo de analise");
+    expect(html).toContain("Período de análise");
     expect(html).toContain("06/07/2026 a 12/07/2026");
     expect(html).toContain("Meta: 06/07/2026 a 12/07/2026");
-    expect(html).toContain("Proxima");
+    expect(html).toContain("Próxima");
     expect(
       urls.some((url) => url.includes("/reports/campaigns?page=1&pageSize=10")),
     ).toBe(true);
@@ -350,6 +412,40 @@ describe("reports route", () => {
     expect(urls.some((url) => url.includes("/reports/meta/structure"))).toBe(
       false,
     );
+  });
+
+  it("filters every report level by active WhatsApp instance and keeps Meta scope honest", async () => {
+    const fetchMock = mockReportsApi();
+
+    const campaignHtml = await renderReports({
+      whatsappInstanceId: "instance_active",
+    });
+    await renderReports({
+      view: "adsets",
+      whatsappInstanceId: "instance_active",
+    });
+    await renderReports({ view: "ads", whatsappInstanceId: "instance_active" });
+    const urls = fetchMock.mock.calls.map(([input]) => String(input));
+
+    for (const endpoint of ["campaigns", "adsets", "ads"]) {
+      expect(
+        urls.some(
+          (url) =>
+            url.includes(`/reports/${endpoint}`) &&
+            url.includes("whatsappInstanceId=instance_active"),
+        ),
+      ).toBe(true);
+    }
+    expect(campaignHtml).toContain("Número WhatsApp");
+    expect(campaignHtml).toContain("Todos os números");
+    expect(campaignHtml).toContain("Central vendas - •••• 8888");
+    expect(campaignHtml).not.toContain('value="instance_removed"');
+    expect(campaignHtml).toContain("Escopo do número WhatsApp");
+    expect(campaignHtml).toContain(
+      "Investimento, impressões e demais métricas Meta continuam no escopo da campanha ou conta, não por número.",
+    );
+    expect(campaignHtml).toContain('name="whatsappInstanceId"');
+    expect(campaignHtml).toContain("whatsappInstanceId=instance_active");
   });
 
   it("accepts a broader Meta sync period that covers the report", async () => {
@@ -364,7 +460,7 @@ describe("reports route", () => {
     const urls = fetchMock.mock.calls.map(([input]) => String(input));
 
     expect(html).toContain("Meta: 01/05/2026 a 12/07/2026");
-    expect(html).not.toContain("Periodo Meta diferente do relatorio");
+    expect(html).not.toContain("Período Meta diferente do relatório");
     expect(
       urls.some(
         (url) =>
@@ -381,7 +477,7 @@ describe("reports route", () => {
 
     const html = await renderReports({ view: "adsets" });
 
-    expect(html).toContain("Periodo Meta diferente do relatorio");
+    expect(html).toContain("Período Meta diferente do relatório");
   });
 
   it("keeps the warning when any active Meta account lacks coverage", async () => {
@@ -407,7 +503,37 @@ describe("reports route", () => {
       until: "2026-07-12",
     });
 
-    expect(html).toContain("Contas Meta com periodos diferentes");
+    expect(html).toContain("Contas Meta com períodos diferentes");
+  });
+
+  it("does not mark matching persisted periods as mixed while account sync jobs are running", async () => {
+    const synchronizedAssets = metaAssetsWithSyncRange(
+      "2026-08-26",
+      "2026-09-01",
+    );
+    mockReportsApi({
+      assets: {
+        ...synchronizedAssets,
+        reportingAccounts: Array.from({ length: 3 }, (_, index) => ({
+          ...synchronizedAssets.reportingAccounts[0],
+          id: `reporting_${index + 1}`,
+          adAccountId: `act_${index + 1}`,
+          adAccountName: `Conta ${index + 1}`,
+          // This is a current queue state. The saved period remains the last
+          // completed import and must still be comparable by Reports.
+          syncStatus: "syncing" as const,
+        })),
+      },
+    });
+
+    const html = await renderReports({
+      since: "2026-08-26",
+      until: "2026-09-01",
+    });
+
+    expect(html).toContain("Meta: 26/08/2026 a 01/09/2026");
+    expect(html).not.toContain("Contas Meta com períodos diferentes");
+    expect(html).not.toContain("Período Meta diferente do relatório");
   });
 
   it("loads only the selected ad set view", async () => {
@@ -443,7 +569,7 @@ describe("reports route", () => {
     expect(campaignHtml).toContain(
       'class="report-metric-link" href="/leads?campaignId=cmp_1',
     );
-    expect(adSetHtml).toContain("Selecao atual");
+    expect(adSetHtml).toContain("Seleção atual");
     expect(adSetHtml).toContain("Black Friday WhatsApp");
     expect(adSetHtml).toContain(
       "campaignId=cmp_1&amp;adSetId=adset_1&amp;page=1&amp;pageSize=10&amp;view=ads",
@@ -464,7 +590,7 @@ describe("reports route", () => {
     });
 
     expect(campaignHtml).toContain(
-      'aria-label="Alterar orcamento da campanha Black Friday WhatsApp"',
+      'aria-label="Alterar orçamento da campanha Black Friday WhatsApp"',
     );
     expect(campaignHtml).toContain(
       'aria-label="Pausar campanha Black Friday WhatsApp"',
@@ -472,7 +598,7 @@ describe("reports route", () => {
     expect(adHtml).toContain("https://cdn.example.test/ad-1.jpg");
     expect(adHtml).toContain("https://cdn.example.test/ad-1-large.jpg");
     expect(adHtml).toContain(
-      'aria-label="Ampliar criativo do anuncio Criativo WhatsApp"',
+      'aria-label="Ampliar criativo do anúncio Criativo WhatsApp"',
     );
     expect(adHtml).toContain('class="is-selected"');
     expect(adHtml).toContain('name="adId" value="ad_1"');
@@ -482,7 +608,7 @@ describe("reports route", () => {
     mockReportsApi();
     const html = await renderReports();
 
-    expect(html).toContain("Incluido manualmente");
+    expect(html).toContain("Incluído manualmente");
     expect(html).toContain('aria-pressed="true"');
     expect(html).toContain('class="review-actions"');
   });
@@ -512,27 +638,56 @@ describe("reports route", () => {
     expect(row).toContain('class="performance-review-cell"');
   });
 
-  it("keeps report controls compact and gives the results table visual priority", async () => {
+  it("keeps report controls in one compact strip and puts the table right under it", async () => {
     mockReportsApi();
     const html = await renderReports();
+    const pageBarIndex = html.indexOf('class="page-bar reports-page-bar"');
     const controlsIndex = html.indexOf(
-      'class="surface-panel report-control-center"',
+      'class="surface-panel report-control-center report-strip"',
     );
-    const resultsIndex = html.indexOf('class="report-results-overview"');
     const tableIndex = html.indexOf('class="performance-table"');
+    const table = html.slice(tableIndex);
 
-    expect(controlsIndex).toBeGreaterThan(-1);
-    expect(resultsIndex).toBeGreaterThan(controlsIndex);
-    expect(tableIndex).toBeGreaterThan(resultsIndex);
-    expect(html).toContain('class="report-analysis-switcher"');
+    // Short title bar, no explanatory header and no summary cards.
+    expect(pageBarIndex).toBeGreaterThan(-1);
+    expect(html).not.toContain('class="eyebrow"');
+    expect(html).not.toContain("report-results-overview");
+    expect(html).not.toContain("report-summary-strip");
+    expect(html).toContain("<h1>Relatórios</h1>");
+    expect(controlsIndex).toBeGreaterThan(pageBarIndex);
+    expect(tableIndex).toBeGreaterThan(controlsIndex);
+    // Totals are the first, highlighted row of the table body.
+    expect(table).toMatch(
+      /<\/thead><tbody class="report-total-body"><tr class="report-total-row"/,
+    );
+    expect(table.indexOf("Total do filtro")).toBeLessThan(
+      table.indexOf("Black Friday WhatsApp"),
+    );
+    expect(html).toContain('class="report-roas-bar"');
     expect(html).toContain('class="report-period-context"');
+    expect(html).toContain('aria-label="Período"');
+    expect(html).toContain('aria-label="Escopo"');
+    expect(html).toContain('aria-label="Ações"');
+    // Strip order: escopo (nivel + visao), periodo, filtros, acoes.
+    expect(html.indexOf('aria-label="Escopo"')).toBeLessThan(
+      html.indexOf('aria-label="Período"'),
+    );
+    expect(html.indexOf('aria-label="Período"')).toBeLessThan(
+      html.indexOf('aria-label="Ações"'),
+    );
+    expect(html.indexOf('aria-label="Nível do relatório"')).toBeLessThan(
+      html.indexOf('aria-label="Grupo de métricas"'),
+    );
+    // The Meta sync window is a hint on the sync action, not a floating tag.
+    expect(html).toContain('class="report-sync-hint"');
+    expect(html).toContain("Janela já sincronizada da Meta:");
     expect(html).not.toContain("Estrutura e filtros");
-    expect(html).toContain('aria-label="Grupo de metricas"');
-    expect(html).toContain('aria-label="Filtros avancados"');
+    expect(html).toContain('aria-label="Grupo de métricas"');
+    expect(html).toContain('aria-label="Filtros avançados"');
     expect(html).toContain('name="compareSince"');
     expect(html).toContain('name="compareUntil"');
     expect(html).toContain('data-label="Conversas reais"');
-    expect(html).not.toContain("<th>Leads organicos</th>");
+    expect(html).not.toContain("<th>Leads orgânicos</th>");
     expect(html).not.toContain("<th>Receita organica</th>");
   });
 
@@ -548,29 +703,38 @@ describe("reports route", () => {
 
     expect(campaignCall).toContain("delivery=had_delivery");
     expect(campaignCall).toContain("selectedIds=cmp_1%2Ccmp_2");
-    expect(html).toContain("Teve veiculacao no periodo");
-    expect(html).toContain("Filtrar por selecao");
+    expect(html).toContain("Teve veiculação no período");
+    expect(html).toContain("Filtrar por seleção");
     expect(html).toContain("2 selecionados");
-    expect(html).toContain('aria-label="Selecionar campanhas desta pagina"');
+    expect(html).toContain('aria-label="Selecionar campanhas desta página"');
     expect(html).toMatch(
       /aria-label="Selecionar Black Friday WhatsApp"[^>]*checked=""/,
     );
   });
 
-  it("uses two compact desktop control rows with advanced filters on demand", () => {
+  it("groups the toolbar into periodo, escopo and acoes with advanced filters on demand", () => {
     const css = readFileSync(
       join(process.cwd(), "src/styles/layout-system.css"),
       "utf8",
     );
 
     expect(css).toMatch(
-      /\.report-command-body\s*{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*auto[^}]*padding:\s*12px 14px/s,
+      /\.report-toolbar\s*{[^}]*grid-template-areas:\s*"period actions"\s*"scope scope"/s,
+    );
+    expect(css).toMatch(/\.report-toolbar-period\s*{[^}]*grid-area:\s*period/s);
+    expect(css).toMatch(/\.report-toolbar-scope\s*{[^}]*grid-area:\s*scope/s);
+    expect(css).toMatch(
+      /\.report-toolbar-actions\s*{[^}]*grid-area:\s*actions[^}]*justify-content:\s*flex-end/s,
+    );
+    // Narrow viewports must still read periodo -> escopo -> acoes.
+    expect(css).toMatch(
+      /@media \(max-width: 1280px\)\s*{\s*\.report-toolbar\s*{[^}]*grid-template-areas:\s*"period"\s*"scope"\s*"actions"/s,
     );
     expect(css).toMatch(
-      /\.report-analysis-controls\s*{[^}]*grid-template-columns:\s*auto minmax\(0,\s*1fr\)/s,
+      /\.report-period-range\s*{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(126px,\s*168px\)\)/s,
     );
     expect(css).toMatch(
-      /\.report-filter-primary\s*{[^}]*grid-template-columns:[^}]*auto\s*auto[^}]*padding:\s*10px 12px/s,
+      /\.report-filter-primary\s*{[^}]*grid-template-columns:[^}]*auto\s*auto[^}]*padding:\s*10px 14px/s,
     );
     expect(css).toMatch(
       /\.report-advanced-filters\[open\]\s*{[^}]*grid-column:\s*1\s*\/\s*-1/s,
@@ -578,6 +742,31 @@ describe("reports route", () => {
     expect(css).toMatch(
       /\.report-period-form input\[type="date"\]\s*{[^}]*rgba\(5,\s*8,\s*7,\s*0\.92\)[^}]*color-scheme:\s*dark/s,
     );
+  });
+
+  it("styles the print layout: highlighted total row, ROAS bar and a strip that wraps on phones", () => {
+    const css = readFileSync(
+      join(process.cwd(), "src/styles/density-reports.css"),
+      "utf8",
+    );
+
+    expect(css).toMatch(
+      /\.report-total-row td[^{]*{[^}]*background:\s*rgba\(66,\s*240,\s*168,\s*0\.07\)[^}]*font-weight:\s*800/s,
+    );
+    expect(css).toMatch(
+      /\.report-total-row td:first-child[^{]*{[^}]*color:\s*var\(--mint\)/s,
+    );
+    expect(css).toMatch(
+      /\.report-roas-bar\s*{[^}]*width:\s*calc\(var\(--roas-share/s,
+    );
+    expect(css).toMatch(
+      /@media \(max-width: 900px\)\s*{[^@]*\.report-strip-group[^{]*{[^}]*flex-wrap:\s*wrap/s,
+    );
+    // Phones keep a real table scrolling sideways in its own container.
+    expect(css).toMatch(
+      /@media \(max-width: 760px\)\s*{[^@]*\.report-table-scroll\s*{[^}]*overflow:\s*auto/s,
+    );
+    expect(css).not.toMatch(/backdrop-filter|transform:/);
   });
 
   it("renders and preserves the selected metric group without changing the API query", async () => {
@@ -608,7 +797,7 @@ describe("reports route", () => {
     mockReportsApi({ campaign: excludedCampaign });
     const html = await renderReports({ whatsappClassification: "excluded" });
 
-    expect(html).toContain("Excluido manualmente");
+    expect(html).toContain("Excluído manualmente");
     expect(html).toContain('class="review-state excluded"');
     expect(html).toMatch(
       /<button[^>]*aria-pressed="true"[^>]*value="manual_exclude"[^>]*>Excluir<\/button>/,
@@ -671,7 +860,7 @@ describe("reports route", () => {
     );
 
     expect(campaignCalls).toHaveLength(2);
-    expect(html).toContain("Comparacao entre periodos");
+    expect(html).toContain("Comparação entre períodos");
     expect(html).toContain("2026-07-01 a 2026-07-07");
   });
 
@@ -683,7 +872,7 @@ describe("reports route", () => {
     expect(urls.some((url) => url.includes("/reports/meta/structure"))).toBe(
       true,
     );
-    expect(html).toContain("Estrutura tecnica recolhida");
+    expect(html).toContain("Estrutura técnica recolhida");
     expect(html).toContain("Status desconhecido");
   });
 
@@ -708,17 +897,41 @@ describe("reports route", () => {
     mockReportsApi({ fail: true });
     const html = await renderReports();
 
-    expect(html).toContain("API indisponivel");
-    expect(html).toContain("Nao foi possivel carregar campanhas");
-    expect(html).not.toContain("Nao foi possivel carregar conjuntos");
-    expect(html).not.toContain("Nao foi possivel carregar anuncios");
+    expect(html).toContain("API indisponível");
+    expect(html).toContain("Não foi possível carregar campanhas");
+    expect(html).not.toContain("Não foi possível carregar conjuntos");
+    expect(html).not.toContain("Não foi possível carregar anúncios");
+  });
+
+  it("6.3b: a drill-down campaign outside the cut is an empty table, not API indisponível", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+
+      if (url.includes("/workspaces/current")) return json(workspace);
+      if (url.includes("/integrations/meta/assets")) return json(metaAssets);
+      if (url.includes("/integrations/whatsapp-connections")) {
+        return json(whatsappInstances);
+      }
+      if (url.includes("/reports/campaigns")) {
+        return json({ message: "Campanha não encontrada" }, 404);
+      }
+
+      return json({ message: "not found" }, 404);
+    });
+    const html = await renderReports({
+      campaignId: "cmp_other_account",
+      businessId: "business_1",
+    });
+
+    expect(html).not.toContain("API indisponível");
+    expect(html).not.toContain("Não foi possível carregar campanhas");
   });
 
   it("hides Meta synchronization from workspace members", async () => {
     mockReportsApi({ member: true });
     const html = await renderReports();
 
-    expect(html).toContain("Sem permissao para sincronizar Meta");
+    expect(html).toContain("Sem permissão para sincronizar Meta");
     expect(html).not.toContain("Enfileirando leitura dos dados Meta");
   });
 });

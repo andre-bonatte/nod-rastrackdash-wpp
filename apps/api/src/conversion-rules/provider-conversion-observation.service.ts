@@ -3,10 +3,12 @@ import { createHash } from "node:crypto";
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import type {
+  CurrencyCode,
   ProviderConversionCatalogDto,
   ProviderConversionDecisionCatalogSnapshotDto,
   ProviderConversionDecisionDto,
   ProviderConversionDecisionRuleSnapshotDto,
+  ProviderConversionObservationDetailDto,
   ProviderConversionPaidLeadResolutionDto,
 } from "@wpptrack/shared";
 import {
@@ -19,12 +21,26 @@ import {
   hashPhoneIdentityVariants,
 } from "../common/phone/phone-identity";
 import { PrismaService } from "../common/prisma/prisma.service";
+import { loadWorkspaceConversionCurrency } from "../currency/workspace-currency";
 import { RUNTIME_ENV, type RuntimeEnv } from "../common/runtime/runtime.module";
 import { parseInboundWebhooksConfig } from "../config/deployment-config";
 import type { ParsedInboundWebhookEvent } from "../inbound-webhooks/providers/inbound-webhook-parser";
 import type { ParsedUmblerAutomationV1 } from "../inbound-webhooks/providers/umbler/umbler-automation-v1.parser";
-import type { ParsedPaytAutomationV1 } from "../inbound-webhooks/providers/payt/payt-automation-v1.parser";
+import {
+  isSalesPlatformProvider,
+  saleProductFilterMatches,
+  type ParsedSaleAutomationV1,
+} from "../inbound-webhooks/providers/sales-platform-sale";
 import type { ParsedUnnichatAutomationV1 } from "../inbound-webhooks/providers/unnichat/unnichat-automation-v1.parser";
+import type { ParsedRoichatAutomationV1 } from "../inbound-webhooks/providers/roichat/roichat-automation-v1.parser";
+import type { ParsedGoHighLevelAutomationV1 } from "../inbound-webhooks/providers/gohighlevel/gohighlevel-automation-v1.parser";
+import { GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION } from "../inbound-webhooks/providers/gohighlevel/gohighlevel-automation-v2.parser";
+import { isCtwaEntryAutomationProvider } from "../inbound-webhooks/providers/provider-automation-providers";
+import type { ParsedWebhookRuleAutomation } from "../inbound-webhooks/providers/webhook/webhook-automation-v1.parser";
+import {
+  resolveWebhookLeadChannel,
+  type WebhookNumberMatch,
+} from "./webhook-lead-routing";
 import {
   PAYT_LEAD_OTHER_CHANNEL_REASON,
   resolvePurchaseChannels,
@@ -48,9 +64,72 @@ import {
   PROVIDER_RULE_OVERRIDDEN_REASON,
   providerRuleCandidateWhere,
   providerRuleScope,
+  providerRuleSpansProviderConnections,
   resolveApplicableProviderRules,
   resolveProviderRuleScopeChannelIds,
 } from "./provider-rule-scope";
+
+/**
+ * An Umbler/Unnichat rule "todas as conexoes" covers every number of the
+ * provider, on any connection (Unnichat: one connection per number). Its
+ * callbacks are resolved FIRST on the connection that sent them (the
+ * callback origin) and only then across the scope; each occurrence is gated
+ * by its own number's connection. Every other rule keeps the historical
+ * per-connection resolution.
+ */
+function automationSpansConnections(rule: AutomationRule): boolean {
+  return providerRuleSpansProviderConnections(rule);
+}
+
+/**
+ * Where a callback came from (the strongest signal of its number):
+ *  - per-rule URL: the connection of the rule that owns that URL (for an
+ *    old URL forwarded by "Unificar", the OLD rule's connection);
+ *  - per-event URL: the number the router proved (ctwa_clid entry, payload
+ *    channel.phone, lead origin).
+ */
+export type AutomationCallbackOrigin = {
+  connectionId: string;
+  channelId: string | null;
+};
+
+/** Sale of a product outside the rule's product filter (fase 4). */
+export const PAYT_PRODUCT_NOT_IN_RULE_REASON = "payt_product_not_in_rule";
+
+/**
+ * Automations routed like a sale: the occurrence belongs to the paid lead of
+ * the phone, on the lead's own number (any WhatsApp connection). In the
+ * student edition: the sales platforms (Payt, Braip, Yampi) and Webhook /
+ * n8n (porte do SaaS 098d0950).
+ */
+function isLeadRoutedAutomationProvider(
+  provider: string | null | undefined,
+): boolean {
+  return (
+    isSalesPlatformProvider(provider) ||
+    // Webhook / n8n and XMAX CRM: the lead's own number, from any connection.
+    provider === "webhook" ||
+    provider === "xmax"
+  );
+}
+
+/**
+ * Webhook / n8n receipts that did not reach a number, in the words the
+ * integration receipts already use (integrationUnattributedReasons).
+ */
+export const WEBHOOK_NOT_PAID_LEAD_REASON = "contact_not_paid_lead";
+export const WEBHOOK_LEAD_AMBIGUOUS_REASON = "buyer_ambiguous";
+export const WEBHOOK_ORIGIN_UNRESOLVED_REASON = "origin_channel_unresolved";
+/** Webhook / n8n: the current click has an entry on two numbers, none named. */
+export const WEBHOOK_LEAD_MULTIPLE_NUMBERS_REASON = "contact_multiple_numbers";
+
+function webhookUnattributedReason(
+  lead: ProviderConversionPaidLeadResolutionDto | null,
+): string {
+  if (lead?.status === "ambiguous") return WEBHOOK_LEAD_AMBIGUOUS_REASON;
+  if (lead?.status === "resolved") return WEBHOOK_ORIGIN_UNRESOLVED_REASON;
+  return WEBHOOK_NOT_PAID_LEAD_REASON;
+}
 
 const observedRuleInclude = {
   conversionRule: true,
@@ -107,6 +186,8 @@ type GateConnection = {
 
 type ObservedChannel = {
   id: string;
+  /** Connection of the number (automations spanning connections gate on it). */
+  connectionId?: string;
   organizationId: string;
   providerChannelId: string;
   status: string;
@@ -114,15 +195,33 @@ type ObservedChannel = {
   conversionEngineMode: ProviderConversionEngineMode;
 };
 
+const observedChannelSelect = {
+  id: true,
+  connectionId: true,
+  organizationId: true,
+  providerChannelId: true,
+  status: true,
+  productionActivatedAt: true,
+  conversionEngineMode: true,
+} as const;
+
 /** Endpoint automations of this edition (Umbler, Payt). */
 type ParsedProviderAutomation =
   | ParsedUmblerAutomationV1
-  | ParsedPaytAutomationV1
+  | ParsedSaleAutomationV1
   | (ParsedUnnichatAutomationV1 & {
       provider: "unnichat";
       automation: "crm_movement";
       eventName: ConversionEventNameDto;
-    });
+    })
+  | (ParsedGoHighLevelAutomationV1 & {
+      provider: "gohighlevel";
+      automation: "crm_movement";
+      eventName: ConversionEventNameDto;
+    })
+  | ParsedRoichatAutomationV1
+  // Webhook / n8n: the event and the value source come from the rule.
+  | ParsedWebhookRuleAutomation;
 
 export type ProviderConversionObservationResult = {
   executionIds: string[];
@@ -130,6 +229,8 @@ export type ProviderConversionObservationResult = {
 };
 
 export type ProviderConversionAutomationObservationResult = {
+  /** Webhook / n8n: how the phone_number_id relates to the lead's origin. */
+  webhookNumberMatch?: WebhookNumberMatch;
   decisionId: string | null;
   decisionCode: ProviderConversionDecisionDto["decisionCode"] | null;
   reasonCode: string;
@@ -139,6 +240,8 @@ export type ProviderConversionAutomationObservationResult = {
   reviewId: string | null;
   channelId: string | null;
   leadResolved: boolean;
+  /** Why an observed decision sent nothing (only when observed). */
+  observationDetail?: ProviderConversionObservationDetailDto | null;
 };
 
 export type ProviderConversionEvaluationMode =
@@ -222,17 +325,28 @@ export class ProviderConversionObservationService {
     evaluationMode?: ProviderConversionEvaluationMode;
     /** Only the explicit production "Reprocessar selecionados" action. */
     manualReplayApproval?: ProviderConversionManualReplayApproval;
+    /**
+     * Fase 5.3 (Umbler): number the URL por evento proved for this callback
+     * (channel.phone or the single number of the contact). A hint, checked
+     * against the rule scope: outside it, the rule does not own the callback.
+     */
+    routedChannelId?: string | null;
+    /** Callback origin (default: the rule's own connection). */
+    origin?: AutomationCallbackOrigin | null;
   }): Promise<ProviderConversionAutomationObservationResult> {
-    if (input.automation.provider === "payt") {
+    if (
+      isSalesPlatformProvider(input.automation.provider) &&
+      "orderRef" in input.automation
+    ) {
       // One sale (seller + order + event) is one occurrence, whatever endpoint
-      // or delivery carried it.
+      // or delivery carried it (Payt, Braip).
       input = {
         ...input,
         automation: {
           ...input.automation,
           externalExecutionKey: buildProviderPurchaseIdentity({
             workspaceId: input.workspaceId,
-            provider: "payt",
+            provider: input.automation.provider,
             accountRef: input.automation.accountRef,
             orderRef: input.automation.orderRef,
             eventName: input.automation.eventName,
@@ -279,44 +393,145 @@ export class ProviderConversionObservationService {
       "phoneCandidates" in input.automation
         ? input.automation.phoneCandidates
         : undefined;
+    // Fase 5.3: a sales-platform rule may be limited to some products (by
+    // code). A sale of another product is not this rule's: ignored, never an
+    // error, never sent by it.
+    if (
+      isSalesPlatformProvider(input.automation.provider) &&
+      !saleProductFilterMatches(
+        rule.productFilterCodes,
+        ("productCodes" in input.automation
+          ? input.automation.productCodes
+          : undefined) ?? [],
+      )
+    ) {
+      return {
+        decisionId: null,
+        decisionCode: null,
+        reasonCode: PAYT_PRODUCT_NOT_IN_RULE_REASON,
+        disposition: "ignored",
+        executionId: null,
+        eligibleExecutionId: null,
+        reviewId: null,
+        channelId: null,
+        leadResolved: false,
+      };
+    }
     // Fase 4b (as in the SaaS): an Unnichat automation without ctwa_clid is
     // recorded as blocked (ctwa_missing) and nothing reaches Meta.
     if (this.isUnnichatWithoutCtwa(input.automation)) {
+      // GoHighLevel automation-v2 (porte do SaaS #277, leitor de
+      // oportunidade): só lead pago conta. Sem ctwa_clid nas duas fontes a
+      // chamada é ignorada e não deixa marca (sem execução, sem chave): o
+      // mesmo contato chamando depois de clicar no anúncio é uma 1ª chamada.
+      if (
+        input.automation.provider === "gohighlevel" &&
+        rule.parserRelease.version === GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION
+      ) {
+        return {
+          decisionId: null,
+          decisionCode: null,
+          reasonCode: WEBHOOK_NOT_PAID_LEAD_REASON,
+          disposition: "ignored",
+          executionId: null,
+          eligibleExecutionId: null,
+          reviewId: null,
+          channelId: null,
+          leadResolved: false,
+        };
+      }
       return this.recordUnnichatCtwaMissing({ input, rule });
     }
+    // Fase 6.1a (porte do #159): the callback's own connection first (and
+    // its number when the router proved it): a contact that talked to two
+    // numbers is attributed to the number whose automation called, never to
+    // the latest conversation.
+    const spansConnections = automationSpansConnections(rule);
+    // Fase 6.8 (porte do #183): the ROI Chat purchase came through ONE
+    // number's own URL, so that number is always the origin (also for a rule
+    // of a single connection).
+    const roichat = rule.parserRelease.provider === "roichat";
+    // GoHighLevel: the router proved the number from the Workflow's
+    // location.id; that location is always the origin (never another one).
+    const gohighlevel = rule.parserRelease.provider === "gohighlevel";
+    const origin: AutomationCallbackOrigin =
+      (spansConnections || roichat || gohighlevel) && input.origin
+        ? input.origin
+        : { connectionId: input.connectionId, channelId: null };
     // A Payt sale is attributed only to a tracked CTWA lead: its verified
     // entry (on any channel of the workspace) is then bound to the rule scope.
-    // An Unnichat automation resolves the lead on its own entry connection.
-    const purchaseLead = ["payt", "unnichat"].includes(
-      rule.parserRelease.provider,
-    )
-      ? await this.paidLeads.resolve({
-          workspaceId: input.workspaceId,
-          ...(rule.parserRelease.provider === "unnichat"
-            ? { connectionId: input.connectionId }
-            : { ctwaProofAnyChannel: true }),
-          phone: input.automation.phone,
+    // An Unnichat automation resolves the lead on its own entry connection
+    // (a rule "todas as conexões": then on any number of its scope).
+    const purchaseLead =
+      isLeadRoutedAutomationProvider(rule.parserRelease.provider) ||
+      isCtwaEntryAutomationProvider(rule.parserRelease.provider) ||
+      roichat
+      ? await this.resolveAutomationPurchaseLead({
+          input,
+          rule,
+          origin,
+          spansConnections,
           phoneCandidates,
         })
       : null;
-    const channel = await this.resolveAutomationChannel({
-      workspaceId: input.workspaceId,
-      connectionId: input.connectionId,
-      phone: input.automation.phone,
-      phoneCandidates,
-      deliveryReceivedAt: input.deliveryReceivedAt,
-      purchaseLead,
-      rule,
-    });
+    // Webhook / n8n: its own routing (the entry of the lead's current click,
+    // on any connection), phone_number_id only breaks a tie. Lead not
+    // resolved: no number, the reason is decided below.
+    // XMAX CRM: same routing (the XMAX creates no lead).
+    const webhook =
+      rule.parserRelease.provider === "webhook" ||
+      rule.parserRelease.provider === "xmax";
+    const webhookRouting =
+      webhook &&
+      (input.automation.provider === "webhook" ||
+        input.automation.provider === "xmax") &&
+      purchaseLead?.status === "resolved"
+        ? await resolveWebhookLeadChannel(this.prisma, {
+            workspaceId: input.workspaceId,
+            channelIds: await resolveProviderRuleScopeChannelIds(
+              this.prisma,
+              input.workspaceId,
+              rule,
+            ),
+            phoneHashes: this.paytPurchaseIdentityHashes(
+              {
+                phone: input.automation.phone,
+                phoneCandidates: input.automation.phoneCandidates,
+              },
+              purchaseLead.lead.phoneHash,
+            ),
+            lead: purchaseLead.lead,
+            receivedAt: input.deliveryReceivedAt,
+            phoneNumberId: input.automation.phoneNumberId,
+          })
+        : null;
+    const webhookNumberMatch = webhookRouting?.numberMatch;
+    const channel = webhook
+      ? (webhookRouting?.channel ?? null)
+      : await this.resolveAutomationChannel({
+          workspaceId: input.workspaceId,
+          connectionId: input.connectionId,
+          origin,
+          phone: input.automation.phone,
+          phoneCandidates,
+          deliveryReceivedAt: input.deliveryReceivedAt,
+          purchaseLead,
+          rule,
+          routedChannelId: input.routedChannelId ?? null,
+        });
     // A workspace-wide ("all numbers") automation yields to the specific rule
     // of the same origin and event that owns the resolved number: that rule
     // receives the same callback on its own endpoint and sends it.
     if (channel && providerRuleScope(rule) === "all_numbers") {
-      const overriddenBy = await findOverridingSpecificRuleIds(this.prisma, {
-        workspaceId: input.workspaceId,
-        rule,
-        channelId: channel.id,
-      });
+      const overriddenBy = await this.productAwareOverrides(
+        await findOverridingSpecificRuleIds(this.prisma, {
+          workspaceId: input.workspaceId,
+          rule,
+          channelId: channel.id,
+        }),
+        input.workspaceId,
+        input.automation,
+      );
       if (overriddenBy.length > 0) {
         this.logger.log(
           JSON.stringify({
@@ -340,7 +555,29 @@ export class ProviderConversionObservationService {
         };
       }
     }
-    if (rule.parserRelease.provider === "payt" && !channel) {
+    if (webhook && !channel) {
+      // Webhook / n8n (always every number): an organic contact is simply
+      // not attributable (ignored, the normal case); an ambiguous phone, an
+      // unknown origin number or an entry on two numbers stays blocked and
+      // can be tried again.
+      const reasonCode = webhookRouting?.tie
+        ? WEBHOOK_LEAD_MULTIPLE_NUMBERS_REASON
+        : webhookUnattributedReason(purchaseLead);
+      return {
+        ...(webhookNumberMatch ? { webhookNumberMatch } : {}),
+        decisionId: null,
+        decisionCode: null,
+        reasonCode,
+        disposition:
+          reasonCode === WEBHOOK_NOT_PAID_LEAD_REASON ? "ignored" : "blocked",
+        executionId: null,
+        eligibleExecutionId: null,
+        reviewId: null,
+        channelId: null,
+        leadResolved: purchaseLead?.status === "resolved",
+      };
+    }
+    if (isSalesPlatformProvider(rule.parserRelease.provider) && !channel) {
       // One Payt rule per WhatsApp number receives the same sale. When the
       // buyer is a tracked lead whose verified origin is another number, this
       // rule simply does not own the purchase: record it as such (the rule of
@@ -382,8 +619,14 @@ export class ProviderConversionObservationService {
         leadResolved: false,
       };
     }
+    // The number's own connection: the anchor for every historical rule, the
+    // resolved number's connection for an automation spanning connections.
+    const occurrenceConnectionId =
+      spansConnections && channel?.connectionId
+        ? channel.connectionId
+        : input.connectionId;
     const leadResolution =
-      rule.parserRelease.provider === "unnichat" && !channel
+      isCtwaEntryAutomationProvider(rule.parserRelease.provider) && !channel
         ? {
             status: "not_found" as const,
             reasonCode: "paid_lead_not_found" as const,
@@ -392,11 +635,15 @@ export class ProviderConversionObservationService {
         : (purchaseLead ??
           (await this.paidLeads.resolve({
             workspaceId: input.workspaceId,
+            ...(isCtwaEntryAutomationProvider(rule.parserRelease.provider) &&
+            channel
+              ? { channelId: channel.id, connectionId: occurrenceConnectionId }
+              : {}),
             phone: input.automation.phone,
             phoneCandidates,
           })));
     const persistedDecision = await this.resolveAutomationDecision({
-      input,
+      input: { ...input, connectionId: occurrenceConnectionId },
       rule,
       channel,
       leadResolution,
@@ -416,11 +663,25 @@ export class ProviderConversionObservationService {
       };
     }
 
+    // Spanning automations are gated by the resolved number's connection
+    // (production, certified parser, not removed); the anchor only stores
+    // the delivery. A number whose connection vanished fails closed.
+    const gateConnection =
+      occurrenceConnectionId === rule.connectionId
+        ? rule.connection
+        : await this.loadGateConnection({
+            workspaceId: input.workspaceId,
+            connectionId: occurrenceConnectionId,
+          });
     const disposition = this.disposition({
       config,
       decision: persistedDecision.decision,
       rule,
-      gateConnection: rule.connection,
+      gateConnection: gateConnection ?? {
+        ...rule.connection,
+        removedAt: rule.connection.removedAt ?? new Date(0),
+        status: "paused",
+      },
       channel,
       deliveryReceivedAt: input.deliveryReceivedAt,
       manualRecovery: input.manualRecovery === true,
@@ -455,7 +716,40 @@ export class ProviderConversionObservationService {
       reviewId: orchestration.reviewId,
       channelId: channel?.id ?? null,
       leadResolved: leadResolution.status === "resolved",
+      ...(webhookNumberMatch ? { webhookNumberMatch } : {}),
+      observationDetail:
+        disposition.state === "observed" && !orchestration.purchaseDuplicate
+          ? (disposition.detail ?? null)
+          : null,
     };
+  }
+
+  /**
+   * Fase 5.3: a specific Payt rule only replaces the global one for the sales
+   * it accepts. A specific rule limited to product A does not silence the
+   * global rule for a sale of product B. Other origins keep the plain
+   * precedence.
+   */
+  private async productAwareOverrides(
+    ruleIds: string[],
+    workspaceId: string,
+    automation: ParsedProviderAutomation,
+  ): Promise<string[]> {
+    if (ruleIds.length === 0 || !isSalesPlatformProvider(automation.provider))
+      return ruleIds;
+    const productCodes =
+      ("productCodes" in automation ? automation.productCodes : undefined) ??
+      [];
+    const filters = await this.prisma.providerConversionRuleConfig.findMany({
+      where: { workspaceId, id: { in: ruleIds } },
+      select: { id: true, productFilterCodes: true },
+    });
+    const byId = new Map(
+      filters.map((rule) => [rule.id, rule.productFilterCodes ?? []]),
+    );
+    return ruleIds.filter((id) =>
+      saleProductFilterMatches(byId.get(id) ?? [], productCodes),
+    );
   }
 
   private async evaluateMessageDelivery(
@@ -578,6 +872,21 @@ export class ProviderConversionObservationService {
     };
   }
 
+  /**
+   * Workspace "Moeda das conversoes" for the decision engines. BRL is the
+   * engines' own default, so it is only spelled out for USD/EUR workspaces
+   * (BRL workspaces keep byte-identical decision inputs).
+   */
+  private async fallbackCurrencyField(
+    workspaceId: string,
+  ): Promise<{ fallbackCurrency?: CurrencyCode }> {
+    const currency = await loadWorkspaceConversionCurrency(
+      this.prisma,
+      workspaceId,
+    );
+    return currency === "BRL" ? {} : { fallbackCurrency: currency };
+  }
+
   private async resolveDecision(input: {
     input: {
       workspaceId: string;
@@ -634,6 +943,7 @@ export class ProviderConversionObservationService {
         occurredAt: input.event.occurredAt.toISOString(),
         authorType: input.event.message.authorType,
         messageText: input.event.message.text!,
+        ...(await this.fallbackCurrencyField(input.input.workspaceId)),
       },
     };
     const decision = await this.engineRollout.evaluate({
@@ -704,11 +1014,12 @@ export class ProviderConversionObservationService {
         externalEventId: input.input.automation.externalExecutionKey,
         externalMessageId: null,
         occurrenceKey,
-        ...(input.input.automation.provider === "payt"
+        ...(isSalesPlatformProvider(input.input.automation.provider) &&
+        "orderRef" in input.input.automation
           ? {
               purchaseKey: buildProviderPurchaseIdentity({
                 workspaceId: input.input.workspaceId,
-                provider: "payt",
+                provider: input.input.automation.provider,
                 accountRef: input.input.automation.accountRef,
                 orderRef: input.input.automation.orderRef,
                 eventName: input.input.automation.eventName,
@@ -725,8 +1036,9 @@ export class ProviderConversionObservationService {
             : undefined,
         observedCurrency:
           "currency" in input.input.automation
-            ? input.input.automation.currency
+            ? (input.input.automation.currency ?? undefined)
             : undefined,
+        ...(await this.fallbackCurrencyField(input.input.workspaceId)),
       },
     };
     const decision = await this.engineRollout.evaluate({
@@ -773,14 +1085,64 @@ export class ProviderConversionObservationService {
     });
   }
 
+  /**
+   * Paid lead of an automation callback. Unnichat: the CTWA proof of the
+   * callback's own connection (and number) first; only a rule "todas as
+   * conexoes" whose contact has no proof there looks for the proof of any
+   * number of the workspace (an ambiguous contact, with proofs on several
+   * numbers, then stays unresolved: never guessed). Sales platforms: any
+   * channel, as before.
+   */
+  private async resolveAutomationPurchaseLead(input: {
+    input: {
+      workspaceId: string;
+      connectionId: string;
+      automation: ParsedProviderAutomation;
+    };
+    rule: AutomationRule;
+    origin: AutomationCallbackOrigin;
+    spansConnections: boolean;
+    phoneCandidates?: readonly string[];
+  }): Promise<ProviderConversionPaidLeadResolutionDto> {
+    const base = {
+      workspaceId: input.input.workspaceId,
+      phone: input.input.automation.phone,
+      phoneCandidates: input.phoneCandidates,
+    };
+    if (input.rule.parserRelease.provider === "roichat") {
+      // ROI Chat leads come from an ad (source_id): the lead of this phone
+      // with its own ad attribution. No CTWA page/pixel proof path.
+      return this.paidLeads.resolve(base);
+    }
+    if (!isCtwaEntryAutomationProvider(input.rule.parserRelease.provider)) {
+      return this.paidLeads.resolve({ ...base, ctwaProofAnyChannel: true });
+    }
+    const own = await this.paidLeads.resolve({
+      ...base,
+      connectionId: input.origin.connectionId,
+      ...(input.origin.channelId ? { channelId: input.origin.channelId } : {}),
+    });
+    if (
+      // GoHighLevel: the Workflow's location is the number; the proof of
+      // another location never stands in for it.
+      input.rule.parserRelease.provider === "gohighlevel" ||
+      !input.spansConnections ||
+      !(own.status === "not_found" && own.reasonCode === "paid_attribution_missing")
+    )
+      return own;
+    return this.paidLeads.resolve({ ...base, ctwaProofAnyChannel: true });
+  }
+
   private async resolveAutomationChannel(input: {
     workspaceId: string;
     connectionId: string;
+    origin: AutomationCallbackOrigin;
     phone: string;
     phoneCandidates?: readonly string[];
     deliveryReceivedAt: Date;
     rule: AutomationRule;
     purchaseLead?: ProviderConversionPaidLeadResolutionDto | null;
+    routedChannelId?: string | null;
   }): Promise<ObservedChannel | null> {
     const contactIdentityHashes = [
       ...new Set(
@@ -800,8 +1162,24 @@ export class ProviderConversionObservationService {
     if (contactIdentityHashes.length === 0 || channelIds.length === 0)
       return null;
 
+    // ROI Chat: one URL per number. The number is the URL's (the router
+    // proved it); it is never looked up from the lead's other conversations,
+    // so a purchase on number A can never be attributed to number B.
+    if (input.rule.parserRelease.provider === "roichat") {
+      const channelId = input.origin.channelId;
+      if (!channelId || !channelIds.includes(channelId)) return null;
+      return this.prisma.inboundWebhookChannel.findFirst({
+        where: {
+          id: channelId,
+          workspaceId: input.workspaceId,
+          connectionId: input.origin.connectionId,
+        },
+        select: observedChannelSelect,
+      });
+    }
+
     if (
-      input.rule.parserRelease.provider === "unnichat" &&
+      isCtwaEntryAutomationProvider(input.rule.parserRelease.provider) &&
       input.purchaseLead?.status === "resolved" &&
       // An ad lead keeps its own channel selection; its CTWA proof is only
       // the production-time fallback destination.
@@ -809,19 +1187,27 @@ export class ProviderConversionObservationService {
       input.purchaseLead.lead.ctwaDestination
     ) {
       const proof = input.purchaseLead.lead.ctwaDestination;
+      // A rule for all Unnichat numbers takes the proof of any number of its
+      // scope; every other rule only the proof of its own connection.
+      const spans = automationSpansConnections(input.rule);
       if (
         !channelIds.includes(proof.channelId) ||
-        proof.connectionId !== input.connectionId
+        (!spans && proof.connectionId !== input.connectionId) ||
+        // GoHighLevel: only the proof of the Workflow's own location.
+        (input.rule.parserRelease.provider === "gohighlevel" &&
+          input.origin.channelId !== null &&
+          proof.channelId !== input.origin.channelId)
       )
         return null;
       return this.prisma.inboundWebhookChannel.findFirst({
         where: {
           id: proof.channelId,
           workspaceId: input.workspaceId,
-          connectionId: input.connectionId,
+          connectionId: spans ? proof.connectionId : input.connectionId,
         },
         select: {
           id: true,
+          connectionId: true,
           organizationId: true,
           providerChannelId: true,
           status: true,
@@ -830,7 +1216,7 @@ export class ProviderConversionObservationService {
         },
       });
     }
-    if (input.rule.parserRelease.provider === "payt") {
+    if (isSalesPlatformProvider(input.rule.parserRelease.provider)) {
       // A Payt sale belongs to the scoped channel where the paid lead's CTWA
       // entry was verified; a phone match alone is never enough.
       if (input.purchaseLead?.status !== "resolved") return null;
@@ -876,15 +1262,55 @@ export class ProviderConversionObservationService {
       if (proof && candidates[0]!.id !== proof.channelId) return null;
       return candidates[0]!;
     }
+    const spans = automationSpansConnections(input.rule);
+    // Fase 5.3: an Umbler callback routed by the URL por evento already has
+    // its number (channel.phone or the contact's single number). Recomputing
+    // it by the last message could pick another number (two numbers within
+    // 30 days) and silently drop or duplicate the conversion.
+    if (
+      !spans &&
+      input.rule.parserRelease.provider === "umbler" &&
+      input.routedChannelId
+    ) {
+      if (!channelIds.includes(input.routedChannelId)) return null;
+      return this.prisma.inboundWebhookChannel.findFirst({
+        where: {
+          id: input.routedChannelId,
+          workspaceId: input.workspaceId,
+          connectionId: input.connectionId,
+        },
+        select: {
+          id: true,
+          connectionId: true,
+          organizationId: true,
+          providerChannelId: true,
+          status: true,
+          productionActivatedAt: true,
+          conversionEngineMode: true,
+        },
+      });
+    }
 
+    // GoHighLevel: the router proved the number (Workflow location.id); the
+    // contact is only looked up on that number, whatever the rule scope.
+    const locationBound =
+      input.rule.parserRelease.provider === "gohighlevel" &&
+      input.origin.channelId !== null;
+    // The callback's own connection (and number) first.
+    const ownConnectionId =
+      spans || locationBound ? input.origin.connectionId : input.connectionId;
+    const ownChannelIds =
+      (spans || locationBound) && input.origin.channelId
+        ? channelIds.filter((id) => id === input.origin.channelId)
+        : channelIds;
     const recentEvent = await this.prisma.inboundWebhookEvent.findFirst({
       where: {
         workspaceId: input.workspaceId,
-        connectionId: input.connectionId,
-        ...(input.rule.parserRelease.provider === "unnichat"
+        connectionId: ownConnectionId,
+        ...(isCtwaEntryAutomationProvider(input.rule.parserRelease.provider)
           ? { hasCtwa: true }
           : {}),
-        channelId: { in: channelIds },
+        channelId: { in: ownChannelIds },
         contactIdentityHash:
           contactIdentityHashes.length === 1
             ? contactIdentityHashes[0]!
@@ -898,6 +1324,7 @@ export class ProviderConversionObservationService {
         channel: {
           select: {
             id: true,
+            connectionId: true,
             organizationId: true,
             providerChannelId: true,
             status: true,
@@ -908,6 +1335,32 @@ export class ProviderConversionObservationService {
       },
     });
     if (recentEvent?.channel) return recentEvent.channel;
+
+    // GoHighLevel: never another location's number (no scope-wide fallback).
+    if (input.rule.parserRelease.provider === "gohighlevel") return null;
+
+    if (spans) {
+      // Umbler: the number named by the payload (channel.phone) is the
+      // number even before any message of the contact reached it.
+      if (
+        input.origin.channelId &&
+        input.rule.parserRelease.provider !== "unnichat" &&
+        channelIds.includes(input.origin.channelId)
+      ) {
+        const named = await this.prisma.inboundWebhookChannel.findFirst({
+          where: { id: input.origin.channelId, workspaceId: input.workspaceId },
+          select: observedChannelSelect,
+        });
+        if (named) return named;
+      }
+      // Nothing on the callback's own number: the rest of the scope, a
+      // production number before any other, then the most recent.
+      return this.scopeWideAutomationChannel({
+        ...input,
+        channelIds,
+        contactIdentityHashes,
+      });
+    }
 
     // An Unnichat CRM movement is only attributable when the same contact was
     // previously observed through CTWA on a scoped channel. Do not fall back
@@ -922,12 +1375,70 @@ export class ProviderConversionObservationService {
     const fallback = input.rule.channels[0]!.channel;
     return {
       id: fallback.id,
+      connectionId: input.connectionId,
       organizationId: "",
       providerChannelId: "",
       status: fallback.status,
       productionActivatedAt: fallback.productionActivatedAt,
       conversionEngineMode: fallback.conversionEngineMode,
     };
+  }
+
+  /**
+   * Fallback of a rule "todas as conexoes" when the contact has nothing on
+   * the callback's own number: the contact's numbers in the scope, a number
+   * whose connection is in production first (never an observation one over
+   * a production one), then the most recent conversation. Removed
+   * connections are never in the scope.
+   */
+  private async scopeWideAutomationChannel(input: {
+    workspaceId: string;
+    rule: AutomationRule;
+    channelIds: string[];
+    contactIdentityHashes: string[];
+    deliveryReceivedAt: Date;
+  }): Promise<ObservedChannel | null> {
+    const events = await this.prisma.inboundWebhookEvent.findMany({
+      where: {
+        workspaceId: input.workspaceId,
+        ...(input.rule.parserRelease.provider === "unnichat"
+          ? { hasCtwa: true }
+          : {}),
+        channelId: { in: input.channelIds },
+        contactIdentityHash:
+          input.contactIdentityHashes.length === 1
+            ? input.contactIdentityHashes[0]!
+            : { in: input.contactIdentityHashes },
+        occurredAt: {
+          lte: new Date(input.deliveryReceivedAt.getTime() + 5 * 60 * 1_000),
+        },
+      },
+      orderBy: { occurredAt: "desc" },
+      select: {
+        channel: {
+          select: {
+            ...observedChannelSelect,
+            connection: { select: { status: true, removedAt: true } },
+          },
+        },
+      },
+      take: 50,
+    });
+    const candidates = events
+      .map((event) => event.channel)
+      .filter(
+        (channel): channel is NonNullable<typeof channel> =>
+          Boolean(channel) && !channel!.connection?.removedAt,
+      );
+    const picked =
+      candidates.find(
+        (channel) =>
+          channel.connection?.status === "production" &&
+          channel.status === "active",
+      ) ?? candidates[0];
+    if (!picked) return null;
+    const { connection: _connection, ...channel } = picked;
+    return channel;
   }
 
   /** The lead may have been matched through an equivalent BR form (with or
@@ -1093,8 +1604,18 @@ export class ProviderConversionObservationService {
 
   private isUnnichatWithoutCtwa(
     automation: ParsedProviderAutomation,
-  ): automation is Extract<ParsedProviderAutomation, { provider: "unnichat" }> {
-    return automation.provider === "unnichat" && !automation.hasCtwa;
+  ): automation is Extract<
+    ParsedProviderAutomation,
+    { provider: "unnichat" | "gohighlevel" }
+  > {
+    // GoHighLevel: a contact without ctwa_clid (attributionSource nor
+    // lastAttributionSource) is recorded like the Unnichat one: blocked
+    // "ctwa_missing", never a lead, never sent (só lead pago).
+    return (
+      (automation.provider === "unnichat" ||
+        automation.provider === "gohighlevel") &&
+      !automation.hasCtwa
+    );
   }
 
   /** No ctwa_clid, nothing is sent: the callback is kept as a blocked
@@ -1173,13 +1694,16 @@ export class ProviderConversionObservationService {
     // Payt is only sent by the canonical engine; legacy/shadow channels keep
     // its sales audit-only. Canonical production still requires every live
     // certification, activation and feature gate below.
-    if (
-      input.rule.parserRelease?.provider === "payt" &&
-      input.channel.conversionEngineMode !== "canonical"
-    ) {
+    // Sales platforms of the student edition: Payt, Braip (6.5) and Yampi (6.7).
+    // Webhook / n8n follows the same gate (porte do SaaS 098d0950).
+    const salesPlatform = isLeadRoutedAutomationProvider(
+      input.rule.parserRelease?.provider,
+    );
+    if (salesPlatform && input.channel.conversionEngineMode !== "canonical") {
       return {
         state: "observed",
         reasonCode: `${input.decision.reasonCode}_payt_observation`,
+        detail: "lead_number_legacy_engine",
       };
     }
     // Manual recovery reuses the frozen decision snapshot (including the mode
@@ -1196,6 +1720,9 @@ export class ProviderConversionObservationService {
       return {
         state: "observed",
         reasonCode: `${input.decision.reasonCode}_observation`,
+        detail: !input.config.conversionProductionEnabled
+          ? "production_sending_disabled"
+          : "rule_observation_at_receipt",
       };
     }
     // An unbound rule has no parser of its own: the occurrence connection's
@@ -1217,16 +1744,32 @@ export class ProviderConversionObservationService {
         reasonCode: "production_context_invalid",
       };
     }
+    // Sales platforms (porte do #171): a lead's number that was never
+    // activated in production on its own connection is NOT a callback
+    // "received before activation". The production worker refuses it
+    // (channel.productionActivatedAt) even with the operator approval, so a
+    // manual reprocess must not queue it to fail: it stays observed, with the
+    // reason the screen shows ("ative o envio neste número").
+    const leadNumberNotProduction =
+      !input.channel.productionActivatedAt &&
+      (!input.manualRecovery || salesPlatform);
     if (
       !input.rule.productionActivatedAt ||
+      leadNumberNotProduction ||
       (!input.manualRecovery &&
-        (!input.channel.productionActivatedAt ||
-          input.deliveryReceivedAt < input.rule.productionActivatedAt ||
-          input.deliveryReceivedAt < input.channel.productionActivatedAt))
+        (input.deliveryReceivedAt < input.rule.productionActivatedAt ||
+          input.deliveryReceivedAt < input.channel.productionActivatedAt!))
     ) {
       return {
         state: "observed",
         reasonCode: "before_production_activation",
+        detail: !input.rule.productionActivatedAt
+          ? "rule_not_activated"
+          : leadNumberNotProduction
+            ? "lead_number_not_production"
+            : input.deliveryReceivedAt < input.rule.productionActivatedAt
+              ? "received_before_rule_activation"
+              : "received_before_number_activation",
       };
     }
 

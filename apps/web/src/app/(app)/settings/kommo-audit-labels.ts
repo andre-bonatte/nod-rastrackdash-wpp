@@ -2,6 +2,7 @@ import type {
   KommoEventDto,
   KommoEventResultDto,
 } from "../integrations/kommo-actions";
+import { CONVERSION_SENDING_OFF_FIX } from "../../../lib/server-switch-copy";
 
 /**
  * Plain PT-BR reading of the Kommo webhook audit. The API (KommoService#listEvents)
@@ -68,6 +69,8 @@ const notEvaluatedCodes = new Set([
 const errorCodeLabels: Record<string, string> = {
   stage_not_configured:
     "Este estágio não tem regra ativa. Registrado só para auditoria; nada foi criado nem enviado.",
+  conversion_production_disabled:
+    `O envio de conversões está desligado no servidor. O evento espera e sai sozinho em até 15 minutos depois que o envio for religado, se tiver até 7 dias; depois disso não é enviado. ${CONVERSION_SENDING_OFF_FIX}`,
   connection_blocked:
     "A conexão está pausada ou com credencial inválida. O evento não foi avaliado.",
   credential_generation_mismatch:
@@ -134,7 +137,7 @@ export function describeAuditErrorCode(code: string | null): string | null {
 const statusNames: Record<string, string> = {
   accepted: "Recebido, aguardando processamento",
   processing: "Em processamento",
-  observed: "Observado (nada enviado)",
+  observed: "Avaliado sem envio (nada enviado)",
   duplicate: "Duplicado (nada novo enviado)",
   blocked: "Bloqueado",
   materialized: "Conversão registrada (ainda não enviada)",
@@ -242,7 +245,7 @@ export function describeAuditResult(result: KommoEventResultDto): {
   switch (result.status) {
     case "observed":
       return {
-        text: "Regra em observação: o evento foi avaliado, mas nada foi criado nem enviado.",
+        text: "Regra com o envio desligado: o evento foi avaliado, mas nada foi criado nem enviado.",
         tone: "neutral",
       };
     case "blocked":
@@ -379,7 +382,7 @@ export function summarizeAuditEvent(event: KommoEventDto): AuditEventSummary {
           : "no",
       note: anyMaterialized
         ? "Existe uma conversão registrada para este evento."
-        : "Nenhuma conversão registrada (observação, bloqueio ou sem regra).",
+        : "Nenhuma conversão registrada (envio desligado, bloqueio ou sem regra).",
     },
     {
       key: "queued",
@@ -421,7 +424,7 @@ export function summarizeAuditEvent(event: KommoEventDto): AuditEventSummary {
     detail = base;
   } else if (event.status === "observed") {
     detail =
-      "Regra em observação: o evento foi avaliado, mas nada foi criado nem enviado.";
+      "Regra com o envio desligado: o evento foi avaliado, mas nada foi criado nem enviado.";
   } else if (confirmedSent) {
     detail = "A conversão foi enviada e o envio está confirmado.";
   } else if (event.status === "queued") {

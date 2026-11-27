@@ -3,6 +3,7 @@ import type {
   ProviderConversionRuleCapabilitiesDto,
   ProviderConversionRuleOriginDto,
 } from "@wpptrack/shared";
+import { conversionEventNameSchema, webhookEventNames } from "@wpptrack/shared";
 import {
   integrationLogoPath,
   integrationProvider,
@@ -36,12 +37,16 @@ export type RuleOriginDefinition = {
    */
   fallbackChannelProviders: readonly string[];
   /**
-   * "same_provider": a automação por endereço fica presa à conexão que a
-   * chama (Umbler); o alcance "todos os números" vale para essa conexão.
+   * "provider_anchor" (Umbler/Unnichat; Fase 6.1a, porte do #159): a
+   * automação por endereço guarda uma conexão só como âncora da regra
+   * (escolhida automaticamente). "Todos os números" vale para os números da
+   * conexão, ou para todos os números do provedor em qualquer conexão quando
+   * a regra é "todas as conexões" (a Unnichat cria uma conexão por número);
+   * números específicos ficam numa conexão só.
    * "any": a regra de venda (Payt) fica presa à conexão dos números
    * escolhidos, só como âncora da URL; a Payt não tem conexão própria.
    */
-  connection: "none" | "same_provider" | "any";
+  connection: "none" | "provider_anchor" | "any";
   /** Evento fixo da origem. */
   lockedEvent?: ConversionEventNameDto;
   /** Eventos que a origem reconhece (padrão: todo o catálogo). */
@@ -58,7 +63,7 @@ export const ruleOriginDefinitions: readonly RuleOriginDefinition[] = [
     description:
       "Quando a equipe (ou o contato, na Umbler) manda uma mensagem com a frase combinada.",
     logoProvider: null,
-    fallbackChannelProviders: ["umbler", "uazapi"],
+    fallbackChannelProviders: ["umbler", "uazapi", "waha"],
     connection: "none",
   },
   {
@@ -66,7 +71,7 @@ export const ruleOriginDefinitions: readonly RuleOriginDefinition[] = [
     kind: "provider",
     label: "Etiqueta no WhatsApp",
     description:
-      "Quando a equipe coloca uma etiqueta no contato, nos números conectados por QR code (Uazapi).",
+      "Quando a equipe coloca uma etiqueta no contato, nos números da Uazapi (a WAHA não tem etiquetas).",
     logoProvider: "uazapi_byo",
     fallbackChannelProviders: ["uazapi"],
     connection: "none",
@@ -87,10 +92,10 @@ export const ruleOriginDefinitions: readonly RuleOriginDefinition[] = [
     kind: "provider",
     label: "Automação da Umbler",
     description:
-      "Quando uma automação do Umbler Talk chama o endereço do evento (vale para os números da conexão).",
+      "Quando uma automação do Umbler Talk chama o endereço do evento (vale para todos os números, de todas as conexões).",
     logoProvider: "umbler",
     fallbackChannelProviders: ["umbler"],
-    connection: "same_provider",
+    connection: "provider_anchor",
     // O callback da Umbler só conhece estas duas automações.
     allowedEvents: ["QualifiedLead", "Purchase"],
   },
@@ -99,12 +104,54 @@ export const ruleOriginDefinitions: readonly RuleOriginDefinition[] = [
     kind: "provider",
     label: "Automação do Unnichat",
     description:
-      "Quando um fluxo do Unnichat chama a URL da regra (vale para os números da conexão). Qualquer evento do catálogo.",
+      "Quando um fluxo do Unnichat chama a URL do evento (vale para todos os números, de todas as conexões). Qualquer evento do catálogo.",
     logoProvider: "unnichat",
     fallbackChannelProviders: ["unnichat"],
-    connection: "same_provider",
+    connection: "provider_anchor",
     // O evento vem da regra, nunca do corpo enviado pelo Unnichat: sem
     // lista de eventos, vale todo o catálogo.
+  },
+  {
+    // Fase 6.8 (porte do #183): a compra chega na mesma URL do número do ROI
+    // Chat que recebeu a entrada do lead; uma conexão por número.
+    id: "automation_roichat",
+    kind: "provider",
+    label: "Compra no ROI Chat",
+    description:
+      "Quando o ROI Chat avisa uma compra na URL do número (event_name Purchase), com o valor e a moeda da venda.",
+    logoProvider: "roichat",
+    fallbackChannelProviders: ["roichat"],
+    connection: "provider_anchor",
+    lockedEvent: "Purchase",
+    allowedEvents: ["Purchase"],
+  },
+  {
+    // Porte do SaaS e279af76: mesmo modelo da automação do Unnichat (uma URL
+    // por regra/evento); o location.id do Workflow diz de qual número
+    // GoHighLevel ela é. Só conta o contato que veio de anúncio.
+    id: "automation_gohighlevel",
+    kind: "provider",
+    label: "Etapa no GoHighLevel",
+    description:
+      "Quando uma etapa do Workflow do GoHighLevel chama a URL da regra (ação Webhook), em qualquer localização conectada.",
+    logoProvider: "gohighlevel",
+    fallbackChannelProviders: ["gohighlevel"],
+    connection: "provider_anchor",
+    // Lead qualificado primeiro (padrão): uma regra "Lead recebido" pode
+    // substituir o envio da entrada, então nunca é o padrão. Com pipeline e
+    // etapa (leitor de oportunidade) vale todo evento do pixel de mensagem;
+    // Lead e Lead qualificado continuam uma vez por lead (catálogo).
+    allowedEvents: [
+      "QualifiedLead",
+      "Purchase",
+      "LeadSubmitted",
+      ...conversionEventNameSchema.options.filter(
+        (event) =>
+          event !== "QualifiedLead" &&
+          event !== "Purchase" &&
+          event !== "LeadSubmitted",
+      ),
+    ],
   },
   {
     id: "automation_payt",
@@ -120,11 +167,120 @@ export const ruleOriginDefinitions: readonly RuleOriginDefinition[] = [
       "meta_cloud",
       "data_crazy",
       "unnichat",
+      "waha",
+      "roichat",
+      "gohighlevel",
     ],
     connection: "any",
     // O evento vem do status de cada venda; o valor vem da própria venda.
     allowedEvents: ["Purchase", "InitiateCheckout", "CartAbandoned"],
     betaEvents: ["CartAbandoned"],
+  },
+  {
+    // Fase 6.5: mesma base da Payt (só pela URL única da Braip).
+    id: "automation_braip",
+    kind: "provider",
+    label: "Venda na Braip",
+    description:
+      "Quando a Braip avisa uma compra aprovada, um boleto/Pix gerado ou um checkout abandonado de alguém que chegou pelo WhatsApp.",
+    logoProvider: "braip",
+    fallbackChannelProviders: [
+      "umbler",
+      "gupshup",
+      "uazapi",
+      "meta_cloud",
+      "data_crazy",
+      "unnichat",
+      "waha",
+      "roichat",
+      "gohighlevel",
+    ],
+    connection: "any",
+    // O evento vem do status de cada venda; o valor vem da própria venda.
+    allowedEvents: ["Purchase", "InitiateCheckout", "CartAbandoned"],
+    betaEvents: ["CartAbandoned"],
+  },
+  {
+    // Fase 6.7 (porte do SaaS #186): mesma base da Braip (só pela URL única
+    // da Yampi). No nod é liberada para todos os workspaces.
+    id: "automation_yampi",
+    kind: "provider",
+    label: "Venda na Yampi",
+    description:
+      "Quando a Yampi avisa um pedido pago, um pedido aguardando pagamento (boleto/Pix) ou um carrinho abandonado de alguém que chegou pelo WhatsApp.",
+    logoProvider: "yampi",
+    fallbackChannelProviders: [
+      "umbler",
+      "gupshup",
+      "uazapi",
+      "meta_cloud",
+      "data_crazy",
+      "unnichat",
+      "waha",
+      "roichat",
+      "gohighlevel",
+    ],
+    connection: "any",
+    // O evento vem do campo `event` de cada aviso; o valor (só os produtos)
+    // vem da própria venda.
+    allowedEvents: ["Purchase", "InitiateCheckout", "CartAbandoned"],
+    betaEvents: ["CartAbandoned"],
+  },
+  {
+    // Webhook / n8n (porte do SaaS 098d0950): o n8n, o painel de atendimento
+    // ou o robô SDR chama a URL de uma regra. Sempre todos os números; uma
+    // regra por evento; o lead pode ter vindo de qualquer conexão do aluno
+    // (API Oficial, Uazapi ou WAHA por URL + token, Umbler, Unnichat...).
+    id: "automation_webhook",
+    kind: "provider",
+    label: "Webhook / n8n",
+    description:
+      "Quando o seu n8n, painel ou robô chama a URL da regra, para o contato que veio do anúncio.",
+    logoProvider: null,
+    fallbackChannelProviders: [
+      "umbler",
+      "gupshup",
+      "uazapi",
+      "meta_cloud",
+      "data_crazy",
+      "unnichat",
+      "waha",
+      "roichat",
+      "gohighlevel",
+    ],
+    connection: "any",
+    allowedEvents: [...webhookEventNames],
+  },
+  {
+    // XMAX CRM: a automação de etapa da XMAX chama a URL de uma regra (uma
+    // por evento), como o Webhook / n8n. A XMAX não cria lead: só converte o
+    // contato que já veio do anúncio, em qualquer conexão de WhatsApp do
+    // aluno. Valor sempre fixo (o da regra).
+    id: "automation_xmax",
+    kind: "provider",
+    label: "Etapa no CRM da XMAX",
+    description:
+      "Quando a oportunidade muda de etapa no CRM da XMAX e a automação chama a URL da regra, para o contato que veio do anúncio.",
+    logoProvider: "xmax",
+    fallbackChannelProviders: [
+      "umbler",
+      "gupshup",
+      "uazapi",
+      "meta_cloud",
+      "data_crazy",
+      "unnichat",
+      "waha",
+      "roichat",
+      "gohighlevel",
+    ],
+    connection: "any",
+    allowedEvents: [
+      "QualifiedLead",
+      "Purchase",
+      ...conversionEventNameSchema.options.filter(
+        (event) => event !== "QualifiedLead" && event !== "Purchase",
+      ),
+    ],
   },
   {
     id: "kommo",
@@ -211,7 +367,7 @@ export function contactMessageProviders(
   const entry = capabilities?.origins.find(
     (item) => item.origin === "message_phrase",
   );
-  return entry?.authorChannelProviders?.contact ?? ["umbler"];
+  return entry?.authorChannelProviders?.contact ?? ["umbler", "uazapi"];
 }
 
 export type RuleLogo = {
@@ -230,7 +386,7 @@ export function providerLogo(id: IntegrationProviderId): RuleLogo {
   };
 }
 
-/** Cartão do Hub de um provedor de entrada ("uazapi" é o cartão Uazapi). */
+/** Cartão do Hub de um provedor de entrada ("uazapi" é o cartão Uazapi; "waha", o da WAHA). */
 export function hubProviderForInbound(
   provider: string,
 ): IntegrationProviderId | null {
@@ -242,6 +398,9 @@ export function hubProviderForInbound(
     case "data_crazy":
     case "unnichat":
     case "meta_cloud":
+    case "waha":
+    case "roichat":
+    case "gohighlevel":
       return provider;
     default:
       return null;
@@ -270,6 +429,10 @@ export function providerDisplayName(provider: string): string {
       return "Data Crazy";
     case "unnichat":
       return "Unnichat";
+    case "roichat":
+      return "ROI Chat";
+    case "gohighlevel":
+      return "GoHighLevel";
     default:
       return provider;
   }
@@ -278,4 +441,20 @@ export function providerDisplayName(provider: string): string {
 /** Onde as regras do CRM são editadas: janela do CRM no Hub (aba CRM). */
 export function crmManageHref(origin: CrmRuleOrigin): string {
   return `/integrations?abrir=${origin}`;
+}
+
+/**
+ * Fase 6.1a (porte do #159): a plataforma de uma automação com o artigo do
+ * texto do nod ("da Umbler", "do Unnichat"; "na Umbler", "no Unnichat").
+ */
+export function automationPlatformOf(origin: string): string {
+  if (origin === "automation_roichat") return "do ROI Chat";
+  if (origin === "automation_gohighlevel") return "do GoHighLevel";
+  return origin === "automation_umbler" ? "da Umbler" : "do Unnichat";
+}
+
+export function automationPlatformIn(origin: string): string {
+  if (origin === "automation_roichat") return "no ROI Chat";
+  if (origin === "automation_gohighlevel") return "no GoHighLevel";
+  return origin === "automation_umbler" ? "na Umbler" : "no Unnichat";
 }

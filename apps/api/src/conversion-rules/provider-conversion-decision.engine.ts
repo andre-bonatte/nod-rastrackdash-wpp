@@ -1,3 +1,6 @@
+import { isSalesPlatformProvider } from "../inbound-webhooks/providers/sales-platform-sale";
+import { roichatPurchaseDedupePolicy } from "./roichat-purchase-dedupe";
+import { webhookDedupePolicy } from "./webhook-purchase-dedupe";
 import type {
   ProviderConversionDecisionConversionDto,
   ProviderConversionDecisionDto,
@@ -8,6 +11,7 @@ import { Injectable } from "@nestjs/common";
 import {
   conversionEventDedupeMode,
   conversionEventValuePolicy,
+  normalizeCurrencyCode,
 } from "@wpptrack/shared";
 import {
   extractSingleMoneyValueCents,
@@ -290,12 +294,15 @@ export class ProviderConversionDecisionEngine {
         ? (input.occurrence.observedValueCents ?? null)
         : this.extractedValueCents(input);
     const valueCents = extractedValueCents ?? input.rule.defaultValueCents;
+    // Moeda: a da venda (payload) -> a da regra -> a do workspace -> BRL.
+    // A rule without currency (null = inherit) uses the workspace currency.
     const currency =
       (input.occurrence.source === "automation"
         ? (input.occurrence.observedCurrency ?? null)
         : null) ??
-      input.rule.defaultCurrency ??
-      (extractedValueCents ? "BRL" : null);
+      // Código fora de BRL/USD/EUR na regra conta como regra sem moeda.
+      normalizeCurrencyCode(input.rule.defaultCurrency) ??
+      (valueCents ? (input.occurrence.fallbackCurrency ?? "BRL") : null);
     const matched = Boolean(valueCents && currency);
 
     return {
@@ -312,7 +319,9 @@ export class ProviderConversionDecisionEngine {
       observedPaymentValueCents: matched ? extractedValueCents : null,
       catalogVariantId: null,
       contentName: input.rule.defaultContentName,
-      currency: matched ? currency : input.rule.defaultCurrency,
+      currency: matched
+        ? currency
+        : normalizeCurrencyCode(input.rule.defaultCurrency),
     };
   }
 
@@ -413,12 +422,33 @@ export class ProviderConversionDecisionEngine {
 
     // A sale with a merchant order identity (Payt) is deduplicated forever by
     // that identity (seller + order + event), never by the lead window.
-    if (input.occurrence.provider === "payt" && input.occurrence.purchaseKey) {
+    if (
+      isSalesPlatformProvider(input.occurrence.provider) &&
+      input.occurrence.purchaseKey
+    ) {
       return { mode: "lifetime", scopeKey: input.occurrence.purchaseKey };
     }
+    // ROI Chat: repurchase allowed; only the same purchase (lead, number,
+    // value and currency) within 12h is a duplicate (roichat-purchase-dedupe).
+    const roichat = roichatPurchaseDedupePolicy(input);
+    if (roichat) return roichat;
+    // Webhook / n8n: message_id or the same call within 12h, never the 24h
+    // window that would silence a real second sale (webhook-purchase-dedupe).
+    const webhook = webhookDedupePolicy(input);
+    if (webhook) return webhook;
     const scopeKey = [
       input.rule.eventName,
       input.occurrence.workspaceId,
+      input.occurrence.connectionId,
+      // This frozen key stays per number (#84, ported in the nod's Fase 6.0;
+      // it is persisted on every decision audit and is the historical
+      // per-number check). For once-per-lead events (QualifiedLead,
+      // LeadSubmitted) the rule "once per lead and Meta destination, whichever
+      // number or CTWA entry saw it" is enforced at materialization under a
+      // workspace-wide lead identity lock:
+      // conversion-events/lead-lifetime-conversion-guard.ts. Purchases and
+      // +-24h events stay per number by owner decision.
+      input.occurrence.channelId ?? "unresolved-channel",
       input.leadResolution.lead.id,
     ].join(":");
 

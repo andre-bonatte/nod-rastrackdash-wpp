@@ -62,6 +62,15 @@ function BodyBlock() {
   );
 }
 
+/** Corpo JSON do Unnichat com o botão de copiar (URL por evento). */
+export function UnnichatWebhookBody() {
+  return (
+    <div className="unnichat-setup">
+      <BodyBlock />
+    </div>
+  );
+}
+
 /**
  * Passo a passo mostrado junto da URL de entrada da conexão (exibida uma vez):
  * webhook de entrada da conversa que veio do anúncio.
@@ -94,8 +103,9 @@ export function UnnichatEntrySetupPanel() {
         opcional.
       </p>
       <p className="action-note">
-        A conexão já guarda o seu número de WhatsApp e começa em observação:
-        nada é enviado à Meta até você ativar o número e o envio automático.
+        A conexão já guarda o seu número de WhatsApp e já começa enviando: com
+        a página e o pixel do workspace (ou rotas próprias do número)
+        configurados, cada conversa de anúncio vai para a Meta.
       </p>
     </div>
   );

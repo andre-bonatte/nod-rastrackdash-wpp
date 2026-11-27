@@ -1,5 +1,7 @@
+import { normalizeCurrencyCode, type CurrencyCode } from "@wpptrack/shared";
 import { normalizePhoneIdentity } from "../../../common/phone/phone-identity";
 import { boundedString } from "../inbound-webhook-delivery-identity";
+import { saoPauloTimestamp } from "../sao-paulo-timestamp";
 
 export const PAYT_AUTOMATION_V1_PARSER_VERSION = "automation-v1";
 
@@ -40,7 +42,12 @@ export type ParsedPaytAutomationV1 = {
   externalExecutionKey: string;
   /** Always present for Purchase/InitiateCheckout; optional on CartAbandoned. */
   valueCents: number | null;
-  currency: "BRL";
+  /**
+   * Currency the sale itself declares (BRL/USD/EUR), or null when the
+   * postback carries none (Payt normally sends none): the conversion then
+   * uses the rule currency, the workspace "Moeda das conversoes", then BRL.
+   */
+  currency: CurrencyCode | null;
   test: boolean;
   /** Verified fixture keys, never integration_key. In-memory only. */
   accountRef: string;
@@ -58,7 +65,8 @@ export type PaytAutomationV1ParseResult =
       errorCode:
         | "payt_automation_v1_not_purchase"
         | "payt_automation_v1_invalid_payload"
-        | "payt_purchase_identity_missing";
+        | "payt_purchase_identity_missing"
+        | "payt_currency_unsupported";
     };
 
 export type PaytSaleEventV1ParseResult =
@@ -68,7 +76,8 @@ export type PaytSaleEventV1ParseResult =
       errorCode:
         | "payt_sale_v1_status_not_supported"
         | "payt_automation_v1_invalid_payload"
-        | "payt_purchase_identity_missing";
+        | "payt_purchase_identity_missing"
+        | "payt_currency_unsupported";
       providerStatus?: string | null;
     };
 
@@ -103,20 +112,66 @@ function unwrapSafe(payload: unknown): Record<string, unknown> | null {
   }
 }
 
-function parseTimestamp(value: unknown): Date | null {
+/**
+ * Payt dates ("2026-10-23 21:39:30.000000", "2026-10-23 14:17:05") carry no
+ * zone and are Brasilia wall-clock time (real payloads: a waiting_payment
+ * created 14:17:05 expires 16:17:01; a lost_cart started 21:33 arrived at
+ * 21:33 -03:00). They used to be read as UTC, 3h early. A value with an
+ * explicit zone (`Z`, `-03:00`) is kept as is.
+ */
+export function paytTimestamp(value: unknown): Date | null {
+  const shared = saoPauloTimestamp(value);
+  if (shared) return shared;
   const timestamp = boundedString(value, 80);
   if (!timestamp) return null;
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/u.test(
-    timestamp,
-  )
-    ? `${timestamp.replace(" ", "T")}Z`
-    : timestamp;
-  const milliseconds = Date.parse(normalized);
+  // Any other format keeps the historical parse (never seen in a real payload).
+  const milliseconds = Date.parse(timestamp);
   return Number.isFinite(milliseconds) ? new Date(milliseconds) : null;
+}
+
+/** Provider clock skew tolerated before an event time counts as "future". */
+export const PAYT_FUTURE_SKEW_MS = 5 * 60_000;
+
+export type PaytParseOptions = {
+  /** When the postback arrived (defaults to now): caps a future event time. */
+  receivedAt?: Date;
+};
+
+/**
+ * An event never happens after it was received: a time beyond the arrival
+ * (plus a small skew) is a wrong clock or zone, so the arrival is used and
+ * Meta never gets a future event_time.
+ */
+export function capAtReceived(occurredAt: Date, receivedAt: Date | undefined): Date {
+  const reference = receivedAt?.getTime() ?? Date.now();
+  if (!Number.isFinite(reference)) return occurredAt;
+  return occurredAt.getTime() > reference + PAYT_FUTURE_SKEW_MS
+    ? new Date(reference)
+    : occurredAt;
 }
 
 function lower(value: unknown, max: number): string | null {
   return boundedString(value, max)?.toLocaleLowerCase("en-US") ?? null;
+}
+
+/**
+ * Moeda que a venda declara (a da transação vale antes da do pedido). null =
+ * a venda não declara moeda (o normal na Payt): decide a regra ou o
+ * workspace. Moeda declarada fora de BRL/USD/EUR vira "unsupported": a venda
+ * é recusada com motivo (payt_currency_unsupported), porque o valor nunca
+ * pode sair à Meta numa moeda que não é a dele.
+ */
+function paytCurrency(
+  order: Record<string, unknown>,
+  transaction: Record<string, unknown> | null,
+): CurrencyCode | null | "unsupported" {
+  for (const value of [transaction?.currency, order.currency]) {
+    const declared =
+      typeof value === "string" && value.trim() ? value.trim() : null;
+    if (!declared) continue;
+    return normalizeCurrencyCode(boundedString(declared, 10)) ?? "unsupported";
+  }
+  return null;
 }
 
 function positiveCents(value: unknown): number | null {
@@ -127,11 +182,44 @@ function positiveCents(value: unknown): number | null {
     : null;
 }
 
+/**
+ * Sale value of a Payt transaction, in cents: the price WITHOUT card
+ * installment interest (`price_without_installments`, which already sums the
+ * product and its order bumps). `total_price` includes the interest of an
+ * installment plan (e.g. 12x R$ 24,80 = R$ 297,60 for a R$ 247,00 sale) and
+ * is only the fallback for a postback that does not carry the field.
+ */
+export function paytTransactionValueCents(
+  transaction: Record<string, unknown> | null | undefined,
+): number | null {
+  return (
+    positiveCents(transaction?.price_without_installments) ??
+    positiveCents(transaction?.total_price)
+  );
+}
+
+/** Marker of a Payt sale whose value was corrected to drop installment interest. */
+export const PAYT_VALUE_CORRECTION_REASON = "payt_price_without_installments";
+
+/**
+ * Value the parser used BEFORE `price_without_installments` was preferred
+ * (`transaction.total_price`, with interest). Only for compatibility with
+ * decisions frozen before that change and for the value backfill.
+ */
+export function paytLegacyTotalPriceCents(payload: unknown): number | null {
+  try {
+    const order = unwrap(payload);
+    return order ? positiveCents(asRecord(order.transaction)?.total_price) : null;
+  } catch {
+    return null;
+  }
+}
+
 const productCodePattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/u;
 
 /**
  * Product/offer codes of the sale, uppercased. Kept on the parsed value for
- * the receipt; product filters on rules are not part of this edition yet.
+ * the receipt and compared with the rule product filter (Fase 5.3).
  */
 export function normalizeProductCode(value: unknown): string | null {
   const code = boundedString(value, 80);
@@ -234,6 +322,7 @@ export function paytSaleEventNameOf(payload: unknown): PaytSaleEventName | null 
  */
 export function parsePaytSaleEventV1(
   payload: unknown,
+  options: PaytParseOptions = {},
 ): PaytSaleEventV1ParseResult {
   try {
     const order = unwrap(payload);
@@ -278,11 +367,11 @@ export function parsePaytSaleEventV1(
         : 1;
     const productPrice = positiveCents(productRecord?.price);
     const valueCents =
-      positiveCents(transaction?.total_price) ??
+      paytTransactionValueCents(transaction) ??
       (eventName === "Purchase" || productPrice === null
         ? null
         : productPrice * productQuantity);
-    const occurredAt = parseTimestamp(
+    const parsedOccurredAt = paytTimestamp(
       eventName === "Purchase"
         ? (transaction?.paid_at ??
             transaction?.updated_at ??
@@ -293,12 +382,20 @@ export function parsePaytSaleEventV1(
             order.updated_at ??
             order.started_at),
     );
+    const occurredAt = parsedOccurredAt
+      ? capAtReceived(parsedOccurredAt, options.receivedAt)
+      : null;
     if (
       phoneCandidates.length === 0 ||
       !occurredAt ||
       (eventName !== "CartAbandoned" && valueCents === null)
     ) {
       return { ok: false, errorCode: "payt_automation_v1_invalid_payload" };
+    }
+
+    const currency = paytCurrency(order, transaction);
+    if (currency === "unsupported") {
+      return { ok: false, errorCode: "payt_currency_unsupported" };
     }
 
     const offer = offerOf(asRecord(order.link));
@@ -329,7 +426,7 @@ export function parsePaytSaleEventV1(
         orderRef,
         accountRef,
         valueCents,
-        currency: "BRL",
+        currency,
         test: order.test === true,
         product,
         offer,
@@ -347,12 +444,13 @@ export function parsePaytSaleEventV1(
  */
 export function parsePaytAutomationV1(
   payload: unknown,
+  options: PaytParseOptions = {},
 ): PaytAutomationV1ParseResult {
   // Non-purchase postbacks stay "not a purchase" whatever else they lack.
   if (unwrapSafe(payload) && paytSaleEventNameOf(payload) !== "Purchase") {
     return { ok: false, errorCode: "payt_automation_v1_not_purchase" };
   }
-  const parsed = parsePaytSaleEventV1(payload);
+  const parsed = parsePaytSaleEventV1(payload, options);
   if (!parsed.ok) {
     return parsed.errorCode === "payt_sale_v1_status_not_supported"
       ? { ok: false, errorCode: "payt_automation_v1_not_purchase" }
@@ -362,4 +460,24 @@ export function parsePaytAutomationV1(
     return { ok: false, errorCode: "payt_automation_v1_not_purchase" };
   }
   return parsed;
+}
+
+/**
+ * Fase 5.3: whether a rule product filter accepts the sale. An empty filter
+ * accepts every product (the behaviour of every rule created before it);
+ * otherwise one of the sale product/offer codes must be in the filter,
+ * compared case-insensitively.
+ */
+export function paytProductFilterMatches(
+  filterCodes: readonly string[] | null | undefined,
+  saleCodes: readonly string[],
+): boolean {
+  const filter = (filterCodes ?? [])
+    .map((code) => normalizeProductCode(code))
+    .filter((code): code is string => Boolean(code));
+  if (filter.length === 0) return true;
+  const sale = new Set(
+    saleCodes.map((code) => code.toLocaleUpperCase("en-US")),
+  );
+  return filter.some((code) => sale.has(code));
 }

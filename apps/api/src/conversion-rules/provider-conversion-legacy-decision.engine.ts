@@ -1,4 +1,8 @@
+import { isSalesPlatformProvider } from "../inbound-webhooks/providers/sales-platform-sale";
+import { roichatPurchaseDedupePolicy } from "./roichat-purchase-dedupe";
+import { webhookDedupePolicy } from "./webhook-purchase-dedupe";
 import { Injectable } from "@nestjs/common";
+import { normalizeCurrencyCode } from "@wpptrack/shared";
 import type {
   ProviderConversionDecisionConversionDto,
   ProviderConversionDecisionDto,
@@ -94,11 +98,8 @@ export class ProviderConversionLegacyDecisionEngine {
       input.occurrence.messageText,
       input.rule.triggerPhrases,
     );
-    if (
-      !matchedTriggerPhrase ||
-      !input.rule.defaultValueCents ||
-      !input.rule.defaultCurrency
-    ) {
+    // Regra sem moeda (null = herdar) usa a moeda do workspace.
+    if (!matchedTriggerPhrase || !input.rule.defaultValueCents) {
       return null;
     }
 
@@ -121,11 +122,15 @@ export class ProviderConversionLegacyDecisionEngine {
         "automation_matched",
       );
     }
-    // A Payt sale carries its own value; the rule average is only a fallback.
+    // A sale (Payt, Braip, ROI Chat) carries its own value; the rule average is only a fallback.
     if (
-      input.occurrence.provider === "payt" &&
-      input.occurrence.observedValueCents &&
-      input.occurrence.observedCurrency
+      (isSalesPlatformProvider(input.occurrence.provider) ||
+        input.occurrence.provider === "roichat" ||
+        // Webhook / n8n "valor recebido": the call carries the value.
+        input.occurrence.provider === "webhook" ||
+        // XMAX CRM: none yet (fixed value); a future value field lands here.
+        input.occurrence.provider === "xmax") &&
+      input.occurrence.observedValueCents
     ) {
       return this.eligible(
         input,
@@ -134,12 +139,17 @@ export class ProviderConversionLegacyDecisionEngine {
           parsedValueCents: input.occurrence.observedValueCents,
           calculatedValueCents: input.occurrence.observedValueCents,
           observedPaymentValueCents: input.occurrence.observedValueCents,
-          currency: input.occurrence.observedCurrency,
+          // Moeda da venda -> da regra -> do workspace -> BRL.
+          currency:
+            input.occurrence.observedCurrency ??
+            normalizeCurrencyCode(input.rule.defaultCurrency) ??
+            input.occurrence.fallbackCurrency ??
+            "BRL",
         },
         "automation_matched",
       );
     }
-    if (!input.rule.defaultValueCents || !input.rule.defaultCurrency) {
+    if (!input.rule.defaultValueCents) {
       return null;
     }
 
@@ -225,9 +235,12 @@ export class ProviderConversionLegacyDecisionEngine {
         ? { purchaseKey: input.occurrence.purchaseKey }
         : {}),
       businessDedupePolicy:
-        input.occurrence.provider === "payt" && input.occurrence.purchaseKey
+        isSalesPlatformProvider(input.occurrence.provider) &&
+        input.occurrence.purchaseKey
           ? { mode: "lifetime", scopeKey: input.occurrence.purchaseKey }
-          : input.rule.eventName === "QualifiedLead"
+          : (roichatPurchaseDedupePolicy(input) ??
+            webhookDedupePolicy(input) ??
+            (input.rule.eventName === "QualifiedLead"
             ? {
                 mode: "lifetime",
                 scopeKey,
@@ -236,7 +249,7 @@ export class ProviderConversionLegacyDecisionEngine {
                 mode: "rolling_window",
                 scopeKey,
                 windowSeconds: PURCHASE_DEDUPE_WINDOW_SECONDS,
-              },
+              })),
       eventName: input.occurrence.eventName,
       occurredAt: input.occurrence.occurredAt,
       authorType: input.occurrence.authorType,
@@ -273,7 +286,11 @@ export class ProviderConversionLegacyDecisionEngine {
       observedPaymentValueCents: null,
       catalogVariantId: null,
       contentName: input.rule.defaultContentName,
-      currency: input.rule.defaultCurrency,
+      // Regra -> workspace -> BRL (null na regra = herdar).
+      currency:
+        normalizeCurrencyCode(input.rule.defaultCurrency) ??
+        input.occurrence.fallbackCurrency ??
+        "BRL",
     };
   }
 

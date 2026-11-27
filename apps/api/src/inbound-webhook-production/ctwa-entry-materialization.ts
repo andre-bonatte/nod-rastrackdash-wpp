@@ -1,5 +1,9 @@
 import { Prisma } from "@prisma/client";
 import { ConversionRecordError } from "../conversion-events/conversion-record.error";
+import {
+  resolveLeadSubmittedRuleOverride,
+  type LeadSubmittedOverrideDeps,
+} from "../conversion-rules/lead-submitted-rule-override";
 import type { LeadsService } from "../leads/leads.service";
 import type { ConversionEventsService } from "../conversion-events/conversion-events.service";
 import type { ParsedInboundWebhookEvent } from "../inbound-webhooks/providers/inbound-webhook-parser";
@@ -10,6 +14,7 @@ import {
   isCtwaDestinationReason,
   resolveCtwaDestination,
   type CtwaChannel,
+  type CtwaDestinationProvider,
 } from "../inbound-webhooks/authorized-ctwa-destination";
 import { InboundWebhookMetaRouteReaderService } from "../inbound-webhooks/inbound-webhook-meta-route-reader.service";
 import type { PrismaService } from "../common/prisma/prisma.service";
@@ -92,6 +97,8 @@ export async function materializeCtwaEntry(
   conversions: ConversionEventsService,
   eventId: string,
   mode: "live_production" | "authorized_replay",
+  /** Porte do SaaS #155 gates (env flag + license). Absent: never defer. */
+  overrideDeps: LeadSubmittedOverrideDeps = {},
 ) {
   const route = await resolveCtwaDestination(client, event.channel);
   if (route.kind !== "authorized_ctwa_destination")
@@ -118,6 +125,11 @@ export async function materializeCtwaEntry(
       (!adHint || parsed.adId?.trim() !== adHint))
   )
     throw new CtwaEntryMaterializationError("identity_invalid");
+  // Unnichat (historical) or GoHighLevel (same page/pixel fallback, porte do
+  // SaaS e279af76): the receipt keeps its own provider (sourceTrigger,
+  // sourcePayload, lead source).
+  const provider: CtwaDestinationProvider =
+    event.provider === "gohighlevel" ? "gohighlevel" : "unnichat";
   const lead = await leads.upsertFromWhatsappWebhook(
     {
       workspaceId: event.workspaceId,
@@ -125,7 +137,7 @@ export async function materializeCtwaEntry(
       name: parsed.contact.name ?? undefined,
       // Provider-supplied name only fills an empty lead name.
       preserveExistingName: true,
-      source: "unnichat",
+      source: provider,
       preserveExistingSource: true,
       preserveEarliestFirstMessageAt: true,
       ctwaClid: parsed.ctwaClid,
@@ -136,11 +148,31 @@ export async function materializeCtwaEntry(
     client,
   );
   if (!lead) throw new CtwaEntryMaterializationError("lead_invalid");
+  // Same transaction as the entry (under lockUnnichatMetaPolicy): an active
+  // production LeadSubmitted provider rule covering this number sends the
+  // LeadSubmitted instead of the entry (tarefa 20, flag gated).
+  const deferToProviderRule = await resolveLeadSubmittedRuleOverride(
+    client,
+    {
+      workspaceId: event.workspaceId,
+      channel: {
+        id: event.channelId,
+        connectionId: event.connectionId,
+        provider,
+      },
+      // No ad route: the rule send proves the page/pixel by this receipt.
+      destination: {
+        kind: "ctwa_destination",
+        destinationId: route.destinationId,
+      },
+    },
+    overrideDeps,
+  );
   const conversion = await conversions.recordExternalConversion(
     {
       workspaceId: event.workspaceId,
       sourceEventId: event.externalMessageId ?? event.id,
-      sourceTrigger: "inbound_webhook:unnichat",
+      sourceTrigger: `inbound_webhook:${provider}`,
       eventName: "LeadSubmitted",
       eventId,
       dedupeKey: `inbound-webhook:${event.connectionId}:${event.dedupeKey}`,
@@ -152,11 +184,20 @@ export async function materializeCtwaEntry(
       eventOccurredAt: event.occurredAt,
       ctwaDestination: route,
       sourcePayload: {
-        provider: "unnichat",
+        provider,
         connectionId: event.connectionId,
         inboundEventId: event.id,
         channelId: event.channelId,
         processingMode: mode,
+      },
+      // Once per lead and Meta destination across numbers and rules.
+      // CTWA destination entries (Unnichat, GoHighLevel) always run inside
+      // the caller's transaction (production and replay).
+      deferToProviderRule,
+      leadLifetimeGuard: {
+        channelId: event.channelId,
+        pipeline: "ctwa_entry",
+        inTransaction: true,
       },
     },
     client,

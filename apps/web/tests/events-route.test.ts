@@ -8,6 +8,11 @@ import { initialBackofficeActionState } from "../src/components/backoffice-actio
 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
+  useRouter: () => ({ push: vi.fn() }),
+}));
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -21,7 +26,7 @@ function auditEvent(overrides: Record<string, unknown>) {
     statusLabel: "Enviado",
     statusDetail: "Recebido pela Meta",
     source: "external_integration",
-    sourceLabel: "Integracao externa",
+    sourceLabel: "Integração externa",
     leadId: null,
     leadName: null,
     phoneDisplay: null,
@@ -82,12 +87,12 @@ function blockedAudit(canRetry: boolean) {
       id: "event_blocked",
       deliveryState: "blocked",
       statusLabel: "Bloqueado",
-      statusDetail: "Depende de configuracao",
+      statusDetail: "Depende de configuração",
       sentAt: null,
       status: "not_configured",
       canRetry,
       errorCode: "MissingAccessToken",
-      errorMessage: "Conexao com a Meta sem acesso",
+      errorMessage: "Conexão com a Meta sem acesso",
     }),
   ]);
 
@@ -111,6 +116,7 @@ function auditResponse(events: unknown[]) {
       shadowObserved: 0,
       historical: 0,
       discarded: 0,
+      metaAuthRetryable: 0,
     },
     pagination: {
       page: 1,
@@ -136,7 +142,7 @@ describe("events route", () => {
               statusLabel: "Enviado",
               statusDetail: "Recebido pela Meta",
               source: "external_integration",
-              sourceLabel: "Integracao externa",
+              sourceLabel: "Integração externa",
               leadId: "lead_1",
               leadName: "Mariana Alves",
               phoneDisplay: "+55 11 99999-1020",
@@ -145,7 +151,7 @@ describe("events route", () => {
               adSetId: "adset_1",
               adSetName: "Conjunto aberto",
               adId: "ad_1",
-              adName: "Anuncio 1",
+              adName: "Anúncio 1",
               pixelId: "pixel_1",
               pageId: "page_1",
               occurredAt: "2026-07-12T15:00:00.000Z",
@@ -178,16 +184,16 @@ describe("events route", () => {
       "http://localhost:3333/reports/conversions/audit?since=2026-07-06&until=2026-07-12&page=1&pageSize=25&eventName=Purchase&status=sent&source=external_integration",
       expect.objectContaining({ credentials: "include" }),
     );
-    expect(html).toContain("Auditoria de conversoes");
-    expect(html).toContain("Periodo da auditoria");
+    expect(html).toContain("Auditoria de conversões");
+    expect(html).toContain("Período da auditoria");
     expect(html).toContain('class="audit-advanced-filters"');
-    expect(html).toContain("Saude da entrega");
+    expect(html).toContain("Saúde da entrega");
     expect(html).toContain("Fluxo para a Meta");
-    expect(html.indexOf("Periodo da auditoria")).toBeLessThan(
+    expect(html.indexOf("Período da auditoria")).toBeLessThan(
       html.indexOf("Fluxo para a Meta"),
     );
     expect(html.indexOf("Fluxo para a Meta")).toBeLessThan(
-      html.indexOf("Eventos do periodo"),
+      html.indexOf("Eventos do período"),
     );
     expect(html).toContain("audit-mobile-event-card");
     expect(html).toContain("Em sombra");
@@ -205,6 +211,121 @@ describe("events route", () => {
     expect(html).not.toContain("access_token");
   });
 
+  it("auto-applies filters without a visible Aplicar button", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(auditResponse([auditEvent({})])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const element = await EventsPage({
+      searchParams: Promise.resolve({
+        since: "2026-07-06",
+        until: "2026-07-12",
+        status: "failed",
+        page: "3",
+        pageSize: "50",
+      }),
+    });
+    const html = renderToStaticMarkup(createElement("div", null, element));
+
+    expect(html).not.toContain("Aplicar");
+    expect(html).toContain(
+      '<button class="sr-only" type="submit" tabindex="-1">Atualizar auditoria</button>',
+    );
+    expect(html).toContain('role="status" aria-live="polite"');
+    expect(html).toContain('class="audit-filter-form" action="/events">');
+    expect(html).toContain('name="pageSize" value="50"');
+    expect(html).toContain('name="since" value="2026-07-06"');
+    expect(html).toContain('name="until" value="2026-07-12"');
+    expect(html).toContain(
+      '<option value="failed" selected="">Falhas</option>',
+    );
+    expect(html).toContain('<details class="audit-advanced-filters" open="">');
+    expect(html).toContain(
+      '<a class="button ghost" data-event-filters-clear="true" href="/events?since=2026-07-06&amp;until=2026-07-12&amp;pageSize=50">Limpar filtros</a>',
+    );
+  });
+
+  it("keeps the advanced filters folded and Limpar hidden without filters", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(auditResponse([auditEvent({})])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const element = await EventsPage({
+      searchParams: Promise.resolve({
+        since: "2026-07-06",
+        until: "2026-07-12",
+      }),
+    });
+    const html = renderToStaticMarkup(createElement("div", null, element));
+
+    expect(html).toContain('<details class="audit-advanced-filters">');
+    expect(html).not.toContain("data-event-filters-clear");
+    expect(html).not.toContain("Limpar filtros");
+    expect(html).not.toContain("Aplicar");
+  });
+
+  it("fills the default seven-day period when the URL has none", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-07-12T15:00:00.000Z"));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(auditResponse([])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    try {
+      const element = await EventsPage({ searchParams: Promise.resolve({}) });
+      const html = renderToStaticMarkup(createElement("div", null, element));
+
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        "http://localhost:3333/reports/conversions/audit?since=2026-07-06&until=2026-07-12&page=1&pageSize=25",
+        expect.objectContaining({ credentials: "include" }),
+      );
+      expect(html).toContain('name="since" value="2026-07-06"');
+      expect(html).toContain('name="until" value="2026-07-12"');
+      expect(html).toContain('name="pageSize" value="25"');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps filters and page size on pagination links", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ...auditResponse([auditEvent({})]),
+          pagination: { page: 2, pageSize: 50, totalItems: 120, totalPages: 3 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const element = await EventsPage({
+      searchParams: Promise.resolve({
+        since: "2026-07-06",
+        until: "2026-07-12",
+        source: "system",
+        page: "2",
+        pageSize: "50",
+      }),
+    });
+    const html = renderToStaticMarkup(createElement("div", null, element));
+
+    expect(html).toContain(
+      'href="/events?since=2026-07-06&amp;until=2026-07-12&amp;page=1&amp;pageSize=50&amp;source=system"',
+    );
+    expect(html).toContain(
+      'href="/events?since=2026-07-06&amp;until=2026-07-12&amp;page=3&amp;pageSize=50&amp;source=system"',
+    );
+  });
+
   it("shows safe failure copy without raw provider details", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
@@ -216,9 +337,9 @@ describe("events route", () => {
               eventLabel: "Lead qualificado",
               deliveryState: "failed",
               statusLabel: "Falhou",
-              statusDetail: "O envio nao foi concluido",
+              statusDetail: "O envio não foi concluído",
               source: "whatsapp_automation",
-              sourceLabel: "Automacao do WhatsApp",
+              sourceLabel: "Automação do WhatsApp",
               leadId: null,
               leadName: null,
               phoneDisplay: null,
@@ -254,8 +375,8 @@ describe("events route", () => {
     const html = renderToStaticMarkup(createElement("div", null, element));
 
     expect(html).toContain("A Meta recusou o evento");
-    expect(html).toContain("Lead nao vinculado");
-    expect(html).toContain("Ainda nao enviado");
+    expect(html).toContain("Lead não vinculado");
+    expect(html).toContain("Ainda não enviado");
     expect(html).not.toContain("Reenviar");
   });
 
@@ -270,9 +391,9 @@ describe("events route", () => {
               eventLabel: "Conversas reais iniciadas",
               deliveryState: "failed",
               statusLabel: "Falhou",
-              statusDetail: "O envio nao foi concluido",
+              statusDetail: "O envio não foi concluído",
               source: "external_integration",
-              sourceLabel: "Integracao externa",
+              sourceLabel: "Integração externa",
               leadId: "lead_1",
               leadName: "Mariana Alves",
               phoneDisplay: "+55 11 99999-1020",
@@ -281,7 +402,7 @@ describe("events route", () => {
               adSetId: null,
               adSetName: null,
               adId: "ad_1",
-              adName: "Anuncio 1",
+              adName: "Anúncio 1",
               pixelId: "pixel_1",
               pageId: "page_1",
               occurredAt: "2026-07-12T15:00:00.000Z",
@@ -290,7 +411,7 @@ describe("events route", () => {
               canRetry: true,
               providerResponseSummary: null,
               errorCode: "MetaCapiNetworkError",
-              errorMessage: "Falha de comunicacao com a Meta",
+              errorMessage: "Falha de comunicação com a Meta",
               valueSource: null,
             },
           ]),
@@ -307,7 +428,7 @@ describe("events route", () => {
     });
     const html = renderToStaticMarkup(createElement("div", null, element));
 
-    expect(html).toContain("Falha de comunicacao com a Meta");
+    expect(html).toContain("Falha de comunicação com a Meta");
     expect(html).toContain("Reenviar");
     expect(html).toContain('name="eventId"');
     expect(html).toContain('value="event_network_error"');
@@ -327,9 +448,9 @@ describe("events route", () => {
     expect(html).toContain("Bloqueado");
     expect(html).toContain('value="event_blocked"');
     expect(html).toContain(
-      'title="Tentar enviar de novo com a conexao Meta atual"',
+      'title="Tentar enviar de novo com a conexão Meta atual"',
     );
-    expect(html).not.toContain("Reenviar falha de comunicacao com a Meta");
+    expect(html).not.toContain("Reenviar falha de comunicação com a Meta");
   });
 
   it("hides every retry action from a member on blocked rows", async () => {
@@ -375,7 +496,43 @@ describe("events route", () => {
     expect(form).toContain('name="source" value="external_integration"');
     expect(form).not.toContain('name="page"');
     expect(form).not.toContain("disabled");
-    expect(html).toContain("Eventos ja enviados nao sao reenviados.");
+    expect(html).toContain(
+      "Eventos já enviados não são reenviados; os com mais de 7 dias ficam de fora.",
+    );
+  });
+
+  it("enables the bulk retry for Meta login failures alone and explains it in the tooltip (#181)", async () => {
+    const failed = auditEvent({
+      id: "event_auth",
+      deliveryState: "failed",
+      statusLabel: "Falhou",
+      status: "error",
+      sentAt: null,
+      canRetry: true,
+      errorCode: "MetaCapiRejected",
+      errorMessage:
+        "A Meta recusou por falha de login da conexão; reconecte a Meta e reenvie",
+    });
+    const audit = auditResponse([failed]);
+    mockAuditApi({
+      audit: {
+        ...audit,
+        summary: { ...audit.summary, sent: 0, failed: 1, metaAuthRetryable: 1 },
+      },
+      role: "owner",
+    });
+
+    const element = await EventsPage({
+      searchParams: Promise.resolve({ since: "2026-07-06", until: "2026-07-12" }),
+    });
+    const html = renderToStaticMarkup(createElement("div", null, element));
+    const formStart = html.indexOf('class="audit-retry-blocked-form"');
+    const form = html.slice(formStart, html.indexOf("</form>", formStart));
+
+    expect(form).toContain("Reenviar bloqueados e falhas de login da Meta");
+    expect(form).not.toContain("disabled");
+    expect(form).toContain("Use depois de reconectar a Meta.");
+    expect(html).toContain("falha de login da conexão; reconecte a Meta");
   });
 
   it("disables the bulk retry when the period has no blocked events", async () => {
@@ -394,6 +551,28 @@ describe("events route", () => {
     expect(formStart).toBeGreaterThan(-1);
     expect(form).toContain("Reenviar bloqueados");
     expect(form).toContain('disabled=""');
+    expect(form).toContain(
+      "Nenhum evento bloqueado ou com falha de login da Meta neste período",
+    );
+  });
+
+  it("reports events skipped for being older than Meta's 7-day window (#181)", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      json({ claimed: 2, enqueued: 2, skipped: 3, expired: 2, failed: 0 }),
+    );
+    const formData = new FormData();
+    formData.set("since", "2026-07-06");
+    formData.set("until", "2026-07-12");
+
+    const state = await retryBlockedMetaEventsAction(
+      initialBackofficeActionState,
+      formData,
+    );
+
+    expect(state.status).toBe("success");
+    expect(state.message).toBe(
+      "2 eventos enfileirados para nova tentativa. 1 já não estava bloqueado e ficou de fora. 2 eventos ficaram de fora por ter mais de 7 dias: a Meta não aceita mais.",
+    );
   });
 
   it("posts retry-blocked with the submitted filters and reports the returned counts", async () => {
@@ -420,7 +599,7 @@ describe("events route", () => {
     );
     expect(state.status).toBe("success");
     expect(state.message).toBe(
-      "3 eventos enfileirados para nova tentativa. 2 ja nao estavam bloqueados e ficaram de fora. 1 nao pode ser enfileirado agora; tente de novo em instantes.",
+      "3 eventos enfileirados para nova tentativa. 2 já não estavam bloqueados e ficaram de fora. 1 não pode ser enfileirado agora; tente de novo em instantes.",
     );
   });
 
@@ -439,7 +618,7 @@ describe("events route", () => {
 
     expect(state.status).toBe("success");
     expect(state.message).toBe(
-      "Nenhum evento bloqueado para reenviar neste periodo.",
+      "Nenhum evento bloqueado para reenviar neste período.",
     );
   });
 
@@ -476,9 +655,91 @@ describe("events route", () => {
     });
     const html = renderToStaticMarkup(createElement("div", null, element));
 
-    expect(html).toContain("API indisponivel");
-    expect(html).toContain("Nao foi possivel carregar a auditoria");
+    expect(html).toContain("API indisponível");
+    expect(html).toContain("Não foi possível carregar a auditoria");
     expect(html).not.toContain("Mariana Alves");
+  });
+
+  it("offers every event configured in the workspace in the filter", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ...auditResponse([auditEvent({})]),
+          availableEvents: [
+            { eventName: "LeadSubmitted", label: "Conversas reais iniciadas" },
+            { eventName: "QualifiedLead", label: "Lead qualificado" },
+            { eventName: "InitiateCheckout", label: "Checkout iniciado" },
+            { eventName: "Purchase", label: "Compras" },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const element = await EventsPage({
+      searchParams: Promise.resolve({
+        since: "2026-07-06",
+        until: "2026-07-12",
+      }),
+    });
+    const html = renderToStaticMarkup(createElement("div", null, element));
+
+    expect(html).toContain('value="InitiateCheckout"');
+    expect(html).toContain("Checkout iniciado");
+    // Ordem do funil preservada: checkout antes de compra.
+    expect(html.indexOf('value="InitiateCheckout"')).toBeLessThan(
+      html.indexOf('value="Purchase"'),
+    );
+  });
+
+  it("falls back to the events on the page when the API omits the list", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify(
+          auditResponse([
+            auditEvent({
+              id: "event_checkout",
+              eventName: "InitiateCheckout",
+              eventLabel: "Checkout iniciado",
+            }),
+          ]),
+        ),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const element = await EventsPage({
+      searchParams: Promise.resolve({
+        since: "2026-07-06",
+        until: "2026-07-12",
+      }),
+    });
+    const html = renderToStaticMarkup(createElement("div", null, element));
+
+    expect(html).toContain('value="InitiateCheckout"');
+    // Nada inventado: eventos ausentes do periodo nao viram opcao.
+    expect(html).not.toContain('value="QualifiedLead"');
+  });
+
+  it("keeps the selected event in the filter when the API is unavailable", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ message: "unavailable" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const element = await EventsPage({
+      searchParams: Promise.resolve({
+        since: "2026-07-06",
+        until: "2026-07-12",
+        eventName: "InitiateCheckout",
+      }),
+    });
+    const html = renderToStaticMarkup(createElement("div", null, element));
+
+    expect(html).toContain('value="InitiateCheckout"');
+    expect(html).toContain("Checkout iniciado");
   });
 
   it("replaces the desktop audit table with readable event cards on mobile", () => {

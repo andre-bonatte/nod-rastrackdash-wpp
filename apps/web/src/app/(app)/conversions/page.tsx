@@ -1,4 +1,5 @@
 import {
+  activateRuleNumberAction,
   adaptProviderConversionRuleAction,
   confirmConversionRuleCreateAction,
   createConversionRuleAction,
@@ -6,9 +7,11 @@ import {
   loadProviderConversionAutomationPayloadAction,
   loadProviderConversionExecutionAuditAction,
   removeProviderConversionRuleAction,
+  reprocessBlockedExecutionsAction,
   reprocessProviderConversionAutomationCallbacksAction,
   rotateProviderConversionRuleEndpointAction,
   testProviderCatalogMessageAction,
+  removeConversionRulesAction,
   unifyConversionRulesAction,
   updateLegacyRuleAction,
   updateProviderConversionRuleAction,
@@ -22,6 +25,19 @@ import {
 } from "./conversion-rules-view";
 import { loadConversionsData } from "./conversions-data";
 import { ConversionsScreen } from "./conversions-screen";
+import { WorkspaceCurrencyProvider } from "../../../components/workspace-currency";
+import { PageBar } from "../../../components/page-bar";
+import {
+  ensureIntegrationEndpointAction,
+  loadIntegrationEventPayloadAction,
+  removeIntegrationEndpointAction,
+  retryIntegrationEventAction,
+  revealIntegrationEndpointAction,
+  rotateIntegrationEndpointAction,
+  setRulePublicUrlAction,
+} from "../integrations/single-url/single-url-actions";
+import { loadSingleUrlData } from "../integrations/single-url/single-url-data";
+import { getWorkspaceCurrencySettings } from "../../../lib/currency-settings";
 
 type ConversionsPageProps = {
   searchParams?: Promise<{ nova?: string }>;
@@ -31,7 +47,11 @@ export default async function ConversionsPage({
   searchParams,
 }: ConversionsPageProps) {
   const params = searchParams ? await searchParams : {};
-  const data = await loadConversionsData();
+  const [data, currencySettings, singleUrlData] = await Promise.all([
+    loadConversionsData(),
+    getWorkspaceCurrencySettings(),
+    loadSingleUrlData(),
+  ]);
   const rows = sortRuleRows([
     ...buildProviderRuleRows(
       data.providerRules,
@@ -48,6 +68,9 @@ export default async function ConversionsPage({
     numbers: data.numbers,
     connections: data.connections,
     capabilities: data.capabilities,
+    // Porte do SaaS #164: um /channels que falhou nunca esconde as
+    // plataformas de venda (Payt, Braip, Yampi).
+    numbersPartial: data.numbersPartial,
     crm: {
       kommo: data.crmVisible && data.kommo.length > 0,
       pipedrive: data.crmVisible && data.pipedrive.length > 0,
@@ -57,19 +80,13 @@ export default async function ConversionsPage({
 
   return (
     <section className="page-stack page-standard conversions-page">
-      <header className="page-header">
-        <div>
-          <span className="eyebrow">Conversões</span>
-          <h1>Conversões</h1>
-          <p>
-            Todas as regras que transformam uma conversa em conversão na Meta,
-            em um só lugar: frases, etiquetas, pedidos do catálogo, automações e
-            etapas do CRM, para todos os números ou só para os que você
-            escolher.
-          </p>
-        </div>
-      </header>
+      <PageBar
+        title="Conversões"
+        helpLabel="Sobre as conversões"
+        help="Todas as regras que transformam uma conversa em conversão na Meta, em um só lugar: frases, etiquetas, pedidos do catálogo, automações e etapas do CRM, para todos os números ou só para os que você escolher."
+      />
 
+      <WorkspaceCurrencyProvider currency={currencySettings?.conversionCurrency}>
       <ConversionsScreen
         rows={rows}
         numbers={data.numbers}
@@ -88,11 +105,14 @@ export default async function ConversionsPage({
         createAction={createConversionRuleAction}
         confirmCreateAction={confirmConversionRuleCreateAction}
         unifyAction={unifyConversionRulesAction}
+        bulkRemoveAction={removeConversionRulesAction}
         providerRules={data.providerRules}
         legacyRules={data.legacyRules}
         legacyRulesState={data.legacyRulesState}
         updateRuleAction={updateProviderConversionRuleAction}
         loadExecutionsAction={loadProviderConversionExecutionAuditAction}
+        activateNumberAction={activateRuleNumberAction}
+        reprocessBlockedAction={reprocessBlockedExecutionsAction}
         ruleActions={{
           remove: removeProviderConversionRuleAction,
           rotateEndpoint: rotateProviderConversionRuleEndpointAction,
@@ -106,7 +126,30 @@ export default async function ConversionsPage({
           update: updateLegacyRuleAction,
           adapt: adaptProviderConversionRuleAction,
         }}
+        singleUrl={
+          singleUrlData.endpoints?.enabled
+            ? {
+                endpoints: singleUrlData.endpoints.endpoints,
+                paytProducts: singleUrlData.paytProducts,
+                paytUnattributed: singleUrlData.unattributed.payt,
+                braipProducts: singleUrlData.braipProducts,
+                braipUnattributed: singleUrlData.unattributed.braip,
+                yampiProducts: singleUrlData.yampiProducts,
+                yampiUnattributed: singleUrlData.unattributed.yampi,
+                actions: {
+                  ensure: ensureIntegrationEndpointAction,
+                  reveal: revealIntegrationEndpointAction,
+                  rotate: rotateIntegrationEndpointAction,
+                  remove: removeIntegrationEndpointAction,
+                  retry: retryIntegrationEventAction,
+                  setPublicUrl: setRulePublicUrlAction,
+                  loadPayload: loadIntegrationEventPayloadAction,
+                },
+              }
+            : undefined
+        }
       />
+      </WorkspaceCurrencyProvider>
     </section>
   );
 }

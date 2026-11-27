@@ -16,6 +16,7 @@ import {
   type InboundWebhookConnectionView,
 } from "../src/app/(app)/integrations/inbound-webhook-panel";
 import { inboundWebhookReportingAccountOptions } from "../src/app/(app)/integrations/inbound-webhook-route-editor";
+import type { WhatsappInstanceActivities } from "../src/app/(app)/integrations/whatsapp-instance-activity";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({
@@ -79,7 +80,7 @@ const connectionView = {
       organizationId: "organization_1",
       providerChannelId: "umbler_channel_1",
       connectedPhone: "+5511999990001",
-      channelName: "Comercial Sao Paulo",
+      channelName: "Comercial São Paulo",
       whatsappInstanceId: null,
       status: "active",
       productionActivatedAt: null,
@@ -142,21 +143,21 @@ const metaConfiguration = {
   destinations: [
     metaDestination({
       id: "destination_sales",
-      label: "Pixel e Pagina Vendas",
+      label: "Pixel e Página Vendas",
       ownerBusinessManagerId: "bm_sales",
       pixelId: "pixel_sales",
       pixelName: "Pixel Vendas",
       pageId: "page_sales",
-      pageName: "Pagina Vendas",
+      pageName: "Página Vendas",
     }),
     metaDestination({
       id: "destination_support",
-      label: "Pixel e Pagina Suporte",
+      label: "Pixel e Página Suporte",
       ownerBusinessManagerId: "bm_support",
       pixelId: "pixel_support",
       pixelName: "Pixel Suporte",
       pageId: "page_support",
-      pageName: "Pagina Suporte",
+      pageName: "Página Suporte",
     }),
   ],
   reportingAccounts: [
@@ -225,14 +226,14 @@ describe("inbound webhook panel", () => {
       "Configure Umbler Talk, Gupshup, Data Crazy ou Meta WhatsApp (Cloud API).",
     );
     expect(html).not.toContain(
-      "parser de mensagens sera disponibilizado posteriormente",
+      "parser de mensagens será disponibilizado posteriormente",
     );
   });
 
   it("labels Data Crazy and explains where to paste the callback", () => {
     expect(inboundWebhookProviderLabel("data_crazy")).toBe("Data Crazy");
     expect(inboundPasteInstruction("data_crazy")).toBe(
-      "No Data Crazy, crie uma automacao de mensagem recebida com requisicao HTTP POST (JSON) e cole esta URL.",
+      "No Data Crazy, crie uma automação de mensagem recebida com requisição HTTP POST (JSON) e cole esta URL.",
     );
 
     const html = renderPanel({
@@ -271,11 +272,11 @@ describe("inbound webhook panel", () => {
       connections: [connectionViewWithoutChannels({ provider: "data_crazy" })],
     });
 
-    expect(html).toContain("Data Crazy - Observando");
-    expect(html).not.toContain("Cadastrar canal/numero");
+    expect(html).toContain("Data Crazy - Envio desligado");
+    expect(html).not.toContain("Cadastrar canal/número");
     expect(html).not.toContain("Nenhum canal cadastrado ainda");
     expect(html).toContain(
-      "O canal aparece sozinho quando o primeiro webhook do Data Crazy chegar.",
+      "O canal aparece sozinho quando o primeiro webhook do Data Crazy chegar; a partir daí ele já envia e pode receber regras.",
     );
   });
 
@@ -284,7 +285,7 @@ describe("inbound webhook panel", () => {
       connections: [connectionViewWithoutChannels()],
     });
 
-    expect(html).toContain("Cadastrar canal/numero");
+    expect(html).toContain("Cadastrar canal/número");
     expect(html).toContain("Nenhum canal cadastrado ainda");
     expect(html).not.toMatch(/primeiro payload/i);
   });
@@ -294,7 +295,7 @@ describe("inbound webhook panel", () => {
       connections: [connectionViewWithoutChannels({ provider: "uazapi" })],
     });
 
-    expect(html).not.toContain("Cadastrar canal/numero");
+    expect(html).not.toContain("Cadastrar canal/número");
   });
 
   it("hides manual channel registration from analysts without manage permission", () => {
@@ -303,7 +304,7 @@ describe("inbound webhook panel", () => {
       canManage: false,
     });
 
-    expect(html).not.toContain("Cadastrar canal/numero");
+    expect(html).not.toContain("Cadastrar canal/número");
   });
 
   it("gives provider-specific paste instructions for the one-time webhook URL", () => {
@@ -336,7 +337,7 @@ describe("inbound webhook panel", () => {
     expect(html).toContain(
       "Cole URL e token em App Meta → Configurar webhooks → Verificar e salvar.",
     );
-    expect(html).toContain('aria-label="Token de verificacao Meta"');
+    expect(html).toContain('aria-label="Token de verificação Meta"');
     expect(
       html.match(/class="inbound-webhook-secret-field-row"/g) ?? [],
     ).toHaveLength(2);
@@ -376,8 +377,8 @@ describe("inbound webhook panel", () => {
   it("keeps integrations focused on connection health and links to the Conversões screen", () => {
     const html = renderPanel();
 
-    expect(html).toContain("Gatilhos de conversao");
-    expect(html).toContain("0 regra(s) nesta conexao");
+    expect(html).toContain("Gatilhos de conversão");
+    expect(html).toContain("0 regra(s) nesta conexão");
     expect(html).toContain('href="/conversions"');
     expect(html).toContain("Abrir Conversões");
     expect(html).toContain("Crie e revise as regras na tela Conversões");
@@ -403,7 +404,7 @@ describe("inbound webhook panel", () => {
       ["CTWA pendente", 5],
       ["Sem CTWA", 8],
       ["Duplicados", 3],
-      ["Invalidos", 2],
+      ["Inválidos", 2],
     ] as const) {
       expect(html).toContain(`<span>${label}</span><strong>${value}</strong>`);
     }
@@ -412,7 +413,7 @@ describe("inbound webhook panel", () => {
     expect(html).not.toContain('<details class="inbound-connection" open="">');
     expect(html).toContain("12 roteados");
     expect(html).toContain("5 pendentes");
-    expect(html).toContain("Comercial Sao Paulo");
+    expect(html).toContain("Comercial São Paulo");
     expect(html).toContain("+5511999990001");
     expect(html).toContain(expectedLastSeen);
     expect(html.match(/class="inbound-route-row"/g)).toHaveLength(2);
@@ -431,7 +432,7 @@ describe("inbound webhook panel", () => {
       timeZone: "America/Sao_Paulo",
     });
 
-    expect(html).toContain("Prontidao parcial");
+    expect(html).toContain("Prontidão parcial");
     expect(html).toContain("<span>Rotas válidas</span><strong>2/2</strong>");
     expect(html).toContain("<span>CTWA observados</span><strong>17</strong>");
     expect(html).toContain(
@@ -440,7 +441,7 @@ describe("inbound webhook panel", () => {
     expect(html).toContain("<span>CTWA pendentes</span><strong>5</strong>");
     expect(html).toContain("5 CTWA aguardam uma rota Meta exata.");
     expect(html).toContain(
-      "O payload preservado mais proximo expira em menos de 48 horas.",
+      "O payload preservado mais próximo expira em menos de 48 horas.",
     );
     expect(html).toContain(expectedExpiry);
     expect(html).not.toContain("CTWaCLId");
@@ -468,8 +469,8 @@ describe("inbound webhook panel", () => {
       "BM Suporte Atual",
       "Conta Vendas Atual",
       "Conta Suporte Atual",
-      "Pixel e Pagina Vendas",
-      "Pixel e Pagina Suporte",
+      "Pixel e Página Vendas",
+      "Pixel e Página Suporte",
     ]) {
       expect(html).toContain(value);
     }
@@ -483,7 +484,7 @@ describe("inbound webhook panel", () => {
 
     for (const command of [
       "Adicionar conexão",
-      "Ativar envios automaticos",
+      "Ativar envio",
       "Pausar conexão",
       "Gerar nova URL",
       "Remover",
@@ -495,7 +496,7 @@ describe("inbound webhook panel", () => {
     }
     expect(managerHtml).toContain('aria-readonly="false"');
 
-    expect(analystHtml).toContain("Rotas visiveis em modo somente leitura.");
+    expect(analystHtml).toContain("Rotas visíveis em modo somente leitura.");
     expect(analystHtml).toContain("2 rota(s) configurada(s).");
     expect(analystHtml).toContain("BM Vendas Atual");
     expect(analystHtml).toContain("Conta Suporte Atual");
@@ -511,12 +512,12 @@ describe("inbound webhook panel", () => {
     const html = renderPanel();
 
     for (const placeholder of [
-      "Conexao WhatsApp",
+      "Conexão WhatsApp",
       "Canal oculto",
-      "Numero oculto",
+      "Número oculto",
       "BM oculta",
       "Conta oculta",
-      "Pixel e Pagina ocultos",
+      "Pixel e Página ocultos",
     ]) {
       expect(html).toContain(placeholder);
     }
@@ -562,10 +563,12 @@ function renderPanel({
   canManage = true,
   connections = [connectionView],
   capabilities: panelCapabilities = capabilities,
+  instanceActivities,
 }: {
   canManage?: boolean;
   connections?: InboundWebhookConnectionView[];
   capabilities?: InboundWebhookCapabilitiesDto;
+  instanceActivities?: WhatsappInstanceActivities;
 } = {}) {
   const action = vi.fn(async (_formData: FormData) => ({
     ok: true as const,
@@ -588,9 +591,61 @@ function renderPanel({
       createChannelAction: action,
       setChannelStatusAction: action,
       saveRoutesAction: action,
+      instanceActivities,
     }),
   );
 }
+
+// Fase 6.3b (porte do SaaS #126): a ponte Uazapi/WAHA só leva as regras de
+// frase; o lead de anúncio entra pela conexão WhatsApp.
+describe("bridged WhatsApp connections (6.3b)", () => {
+  const bridged = (provider: "uazapi" | "waha") => ({
+    ...connectionView,
+    overview: {
+      ...connectionView.overview,
+      connection: { ...connectionView.overview.connection, provider },
+    },
+    channels: connectionView.channels.map((channel) => ({
+      ...channel,
+      whatsappInstanceId: "wpp_1",
+    })),
+  });
+
+  it.each(["uazapi", "waha"] as const)(
+    "%s: marks the entry counters as not measured and shows the number activity",
+    (provider) => {
+      const html = renderPanel({
+        connections: [bridged(provider)],
+        instanceActivities: {
+          wpp_1: {
+            state: "real",
+            checkedAt: "2026-07-17T20:00:00.000Z",
+            activity: {
+              leads24h: 1,
+              leads7d: 4,
+              leadsTotal: 9,
+              lastLeadAt: "2026-07-17T19:00:00.000Z",
+              lastWebhookAt: "2026-07-17T19:30:00.000Z",
+            },
+          },
+        },
+      });
+
+      expect(html).toContain("<strong>Não medido</strong>");
+      expect(html).toContain("não são medidos nesta");
+      expect(html).toContain('aria-label="Atividade do número WhatsApp"');
+      expect(html).toContain("<dt>CTWA total</dt><dd>9</dd>");
+      expect(html).toContain('href="/leads?whatsappInstanceId=wpp_1"');
+    },
+  );
+
+  it("keeps the measured counters for other providers", () => {
+    const html = renderPanel();
+
+    expect(html).not.toContain("Não medido");
+    expect(html).not.toContain("Atividade do número");
+  });
+});
 
 it("offers student historical CTWA recovery on the Meta connection", () => {
   const html = renderPanel({ connections: [{
@@ -600,7 +655,19 @@ it("offers student historical CTWA recovery on the Meta connection", () => {
     } },
   }] });
   expect(html).toContain("Recuperar CTWAs anteriores");
-  expect(html).toContain("CTWA roteado nao significa enviado");
+  expect(html).toContain("CTWA roteado não significa enviado");
+});
+
+it("shows the WABA subscription block only on Meta Cloud connections", () => {
+  const meta = renderPanel({ connections: [{
+    ...connectionView,
+    overview: { ...connectionView.overview, connection: {
+      ...connectionView.overview.connection, provider: "meta_cloud", parserVersion: "v1",
+    } },
+  }] });
+  expect(meta).toContain("Inscrição do app na sua WABA");
+  expect(meta).toContain('type="password"');
+  expect(renderPanel()).not.toContain("Inscrição do app na sua WABA");
 });
 
 function inboundRoute({
@@ -727,3 +794,110 @@ function metaReportingAccount({
     syncError: null,
   };
 }
+
+// Fase 6.1b — porte do #165 (478f0f9a) e do #179 (a7ccdab3) do SaaS.
+describe("inbound webhook panel: leitura dos números e “Bloqueado” com motivo", () => {
+  it("never shows a failed channel listing as a connection without numbers", () => {
+    const failed = renderPanel({
+      connections: [
+        {
+          ...connectionView,
+          channels: [],
+          channelsState: "error",
+          detailState: "error",
+        },
+      ],
+    });
+    expect(failed).toContain("Não foi possível carregar os números desta conexão");
+    expect(failed).not.toContain("Nenhum canal cadastrado ainda.");
+
+    const empty = renderPanel({
+      connections: [{ ...connectionView, channels: [], channelsState: "real" }],
+    });
+    expect(empty).toContain("Nenhum canal cadastrado ainda.");
+    expect(empty).not.toContain("Não foi possível carregar os números desta conexão");
+  });
+
+  it("never shows a blocked channel without its reason", () => {
+    const channel = connectionView.channels[0]!;
+    const html = renderPanel({
+      connections: [
+        {
+          ...connectionView,
+          channels: [
+            {
+              ...channel,
+              readiness: {
+                ...channel.readiness,
+                state: "blocked",
+                blockers: ["ctwa_send_failed"],
+                unresolvedCtwa: 0,
+                retainedRoutedCtwa: 0,
+                sendFailedCtwa: 3,
+                nextPayloadExpiresAt: null,
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(html).toContain("Bloqueado");
+    expect(html).toContain(
+      "3 CTWA falharam ou foram ignorados no envio e não entram em um novo envio automático.",
+    );
+  });
+
+  it("explains a channel with CTWA still processing as partial, not blocked", () => {
+    const channel = connectionView.channels[0]!;
+    const html = renderPanel({
+      connections: [
+        {
+          ...connectionView,
+          channels: [
+            {
+              ...channel,
+              readiness: {
+                ...channel.readiness,
+                state: "partial",
+                blockers: ["ctwa_in_progress"],
+                unresolvedCtwa: 0,
+                retainedRoutedCtwa: 0,
+                inProgressCtwa: 2,
+                nextPayloadExpiresAt: null,
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(html).toContain("Prontidão parcial");
+    expect(html).not.toContain("Bloqueado");
+    expect(html).toContain("2 CTWA estão sendo processados agora.");
+  });
+});
+
+// Fase 6.1b — porte do #105 do SaaS (e69a5e91), com a ponte WAHA.
+describe("inbound webhook panel: “Gerar nova URL” na ponte Uazapi/WAHA", () => {
+  function withProvider(provider: string) {
+    return {
+      ...connectionView,
+      overview: {
+        ...connectionView.overview,
+        connection: { ...connectionView.overview.connection, provider },
+      },
+    } as InboundWebhookConnectionView;
+  }
+
+  it.each(["uazapi", "waha"])("%s: não oferece gerar URL e explica por quê", (provider) => {
+    const html = renderPanel({ connections: [withProvider(provider)] });
+    expect(html).not.toContain("Gerar nova URL");
+    expect(html).toContain("recebe pelo webhook da conexão");
+  });
+
+  it("Umbler segue com o botão", () => {
+    const html = renderPanel({ connections: [withProvider("umbler")] });
+    expect(html).toContain("Gerar nova URL");
+  });
+});

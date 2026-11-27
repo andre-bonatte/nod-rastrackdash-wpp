@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import {
   conversionEventCarriesValue,
-  conversionEventDisplayLabels,
   conversionEventNameSchema,
   conversionEventValuePolicy,
 } from "@wpptrack/shared";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   baseConnection,
@@ -14,7 +14,15 @@ import {
   ruleWith,
   snapshotOf,
 } from "./support/pipedrive-fixtures";
-import { formValues, renderPanel, sentForm } from "./support/pipedrive-panel-harness";
+import {
+  buildPanelElement,
+  formValues,
+  makeActions,
+  renderPanel,
+  sentForm,
+} from "./support/pipedrive-panel-harness";
+import { WorkspaceCurrencyProvider } from "../src/components/workspace-currency";
+import { accentedEventDisplayLabel } from "../src/app/(app)/conversions/event-copy";
 
 const { routerRefresh } = vi.hoisted(() => ({ routerRefresh: vi.fn() }));
 vi.mock("next/navigation", () => ({
@@ -52,11 +60,11 @@ function submitRule() {
 }
 
 describe("Pipedrive connect flow", () => {
-  it("states that observation is the default and production needs an explicit confirmation", () => {
+  it("Fase 6.1c: states that a rule is born sending, with no observation step", () => {
     renderPanel({ connections: [], loadState: "empty" });
-    expect(screen.getAllByText(/observação/i).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/com confirmação/i).length).toBeGreaterThan(0);
-    expect(screen.queryByText(/Producao ativa/)).toBeNull();
+    expect(screen.queryAllByText(/observação/i)).toHaveLength(0);
+    expect(screen.getAllByText(/A regra já começa enviando/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Produção ativa/)).toBeNull();
     expect(screen.getByText(/Nenhuma conexão Pipedrive/)).toBeTruthy();
   });
 
@@ -368,7 +376,7 @@ describe("Pipedrive rule CRUD", () => {
     const optionLabels = Array.from(select.options).map((option) => option.textContent);
 
     expect(allEvents).toHaveLength(14);
-    expect(optionLabels).toEqual(allEvents.map((name) => conversionEventDisplayLabels[name]));
+    expect(optionLabels).toEqual(allEvents.map((name) => accentedEventDisplayLabel(name)));
   });
 
   it("groups stages by pipeline and sends pipelineId and stageId (not names)", async () => {
@@ -397,8 +405,9 @@ describe("Pipedrive rule CRUD", () => {
       pipelineId: "pipeline_2",
       stageId: "stage_9",
       eventName: "LeadSubmitted",
-      mode: "observation",
     });
+    // Fase 6.1c (produção direta): a tela não escolhe modo; a API decide.
+    expect(payload).not.toHaveProperty("mode");
     expect(await screen.findByText("Pos-venda / Renovacao")).toBeTruthy();
   });
 
@@ -421,7 +430,7 @@ describe("Pipedrive rule CRUD", () => {
     const event = screen.getByLabelText("Evento da conversão") as HTMLSelectElement;
     expect(event.disabled).toBe(true);
     expect(event.value).toBe("Purchase");
-    expect((screen.getByLabelText(/^Moeda/) as HTMLInputElement).required).toBe(false);
+    expect((screen.getByLabelText(/^Moeda/) as HTMLSelectElement).required).toBe(false);
     expect(screen.getByText(/marcado como ganho, envia Compra/)).toBeTruthy();
     submitRule();
 
@@ -436,10 +445,52 @@ describe("Pipedrive rule CRUD", () => {
       stageId: null,
       eventName: "Purchase",
       valueMode: "deal",
-      mode: "observation",
     });
+    expect(payload).not.toHaveProperty("mode");
     expect(payload).not.toHaveProperty("currency");
     expect(await screen.findByText("Vendas / Negócio ganho")).toBeTruthy();
+  });
+
+  describe("workspace currency", () => {
+    function renderWithWorkspaceCurrency(currency: "BRL" | "USD" | "EUR") {
+      const actions = makeActions();
+      render(
+        createElement(
+          WorkspaceCurrencyProvider,
+          { currency },
+          buildPanelElement(actions),
+        ),
+      );
+      return actions;
+    }
+
+    it.each(["BRL", "USD", "EUR"] as const)(
+      "starts a new valued rule on the workspace currency %s and sends it",
+      async (workspaceCurrency) => {
+        const actions = renderWithWorkspaceCurrency(workspaceCurrency);
+        fillNewRule({ eventName: "Purchase" });
+        const currency = screen.getByLabelText(/^Moeda/) as HTMLSelectElement;
+        expect(currency.tagName).toBe("SELECT");
+        expect(currency.value).toBe(workspaceCurrency);
+        submitRule();
+
+        await waitFor(() => expect(actions.createRuleAction).toHaveBeenCalledTimes(1));
+        const payload = JSON.parse(
+          formValues(actions.createRuleAction.mock.calls[0]![0] as FormData).payload,
+        );
+        expect(payload.currency).toBe(workspaceCurrency);
+      },
+    );
+
+    it("lets a won deal keep the currency of the deal unless a currency is picked", () => {
+      renderWithWorkspaceCurrency("USD");
+      fillNewRule({ name: "Venda fechada", stage: "pipeline_1::__deal_won__" });
+      const currency = screen.getByLabelText(/^Moeda/) as HTMLSelectElement;
+      expect(currency.value).toBe("");
+      expect(
+        within(currency).getByRole("option", { name: "Usar a moeda do negócio" }),
+      ).toBeTruthy();
+    });
   });
 
   it("never shows internal jargon to the customer", () => {
@@ -450,7 +501,7 @@ describe("Pipedrive rule CRUD", () => {
       /payload/i,
       /parser/i,
       /certifica/i,
-      /observação tecnica/i,
+      /observação técnica/i,
       /dedupe/i,
       /materializ/i,
       /\blease\b/i,
@@ -487,14 +538,14 @@ describe("Pipedrive rule CRUD", () => {
       renderPanel({ createRuleAction });
       fillNewRule({ eventName });
       if (policy === "required") {
-        fireEvent.change(screen.getByLabelText(/^Moeda/), { target: { value: "brl" } });
+        fireEvent.change(screen.getByLabelText(/^Moeda/), { target: { value: "BRL" } });
       }
       submitRule();
 
       await waitFor(() => expect(createRuleAction).toHaveBeenCalledTimes(1));
       const payload = JSON.parse(formValues(createRuleAction.mock.calls[0]![0]).payload);
       expect(payload.eventName).toBe(eventName);
-      expect(payload.mode).toBe("observation");
+      expect(payload.mode).toBeUndefined();
       expect(payload.valueMode).toBe("deal");
       if (policy === "required") expect(payload.currency).toBe("BRL");
       if (!carries) {
@@ -515,12 +566,16 @@ describe("Pipedrive rule CRUD", () => {
     fillNewRule({ eventName: "Purchase" });
     fireEvent.click(screen.getByRole("radio", { name: "Valor fixo" }));
     fireEvent.change(screen.getByLabelText("Valor fixo (positivo)"), { target: { value: "199,90" } });
-    // The currency field is `required` for fixed values: the browser blocks the submit.
-    expect((screen.getByLabelText(/^Moeda/) as HTMLInputElement).required).toBe(true);
+    // A moeda começa na do workspace (BRL sem provider) e continua obrigatória
+    // para valor fixo: sem moeda o navegador bloqueia o envio.
+    const currency = screen.getByLabelText(/^Moeda/) as HTMLSelectElement;
+    expect(currency.value).toBe("BRL");
+    expect(currency.required).toBe(true);
+    fireEvent.change(currency, { target: { value: "" } });
     submitRule();
     expect(createRuleAction).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText(/^Moeda/), { target: { value: "brl" } });
+    fireEvent.change(screen.getByLabelText(/^Moeda/), { target: { value: "BRL" } });
     fireEvent.change(screen.getByLabelText("Produto (opcional)"), { target: { value: "Plano anual" } });
     submitRule();
 

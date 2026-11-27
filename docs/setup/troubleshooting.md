@@ -2,6 +2,21 @@
 
 Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → correção → verificação**. "Diagnóstico seguro" nunca inclui comandos destrutivos nem pedir para colar segredos em algum lugar.
 
+## Conversões mostra "Envio desligado no servidor" depois de atualizar
+
+- **Sintoma:** depois de atualizar para a 1.3.0 ou superior, as conversões pararam de ir para a Meta (também as da Kommo e do Pipedrive) e a tela **Conversões** mostra o aviso "Envio desligado no servidor".
+- **Causa:** alguma destas variáveis da API está desligada. O `.env.example` da 1.2.0 trazia `INBOUND_CONVERSION_PRODUCTION_ENABLED=false`, e desde a 1.3.0 esse `false` escrito desliga TODO o envio de conversões.
+- **Correção, passo a passo:**
+  1. No Dokploy, abra o serviço da **API** e a aba **Environment**.
+  2. Deixe estas quatro variáveis assim (o efeito de cada uma em `false` está ao lado):
+     - `INBOUND_WEBHOOKS_ENABLED=true` (`false` desliga todo o recebimento de webhooks e, com ele, o envio de conversões);
+     - `INBOUND_CONVERSION_RULES_ENABLED=true` (`false` desliga as regras de conversão: nenhuma regra envia, e a API não sobe se `INBOUND_CONVERSION_PRODUCTION_ENABLED` estiver `true`);
+     - `INBOUND_WEBHOOK_PRODUCTION_ENABLED=true` (`false` mantém os envios dos números e conexões fora de produção, sem chegar à Meta);
+     - `INBOUND_CONVERSION_PRODUCTION_ENABLED` vazia (apague a linha) ou `true` (`false` escrito desliga TODO o envio, inclusive Kommo e Pipedrive).
+  3. Salve e faça o **Deploy** da API.
+  4. Atenção: ao ligar, tudo o que estiver ativo passa a enviar à Meta. Se algo não deve enviar, pause a regra antes do Deploy.
+- **Verificação:** a API sobe (`/health/ready` responde 200), a tela **Conversões** não mostra mais o aviso e, na Kommo e no Pipedrive, os movimentos que esperavam saem em até 15 minutos (até 7 dias de espera).
+
 ## Docker não sobe / `docker compose up` falha
 
 - **Diagnóstico:** `docker --version`, `docker compose version`, `docker compose ps`, `docker compose logs postgres redis`.
@@ -22,6 +37,35 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
 - **Causa provável:** banco vazio/errado apontado por engano, migration parcialmente aplicada por uma execução anterior interrompida, ou schema divergente de uma migration manual feita fora do Prisma.
 - **Correção:** confirme que `DATABASE_URL` aponta para o banco certo; se uma migration ficou parcialmente aplicada, resolva manualmente antes de tentar de novo (não rode comandos destrutivos como reset em um banco com dados reais sem ter certeza absoluta).
 - **Verificação:** `prisma migrate status` mostra "Database schema is up to date".
+
+### Aviso de migration alterada: `20261027125000_production_direct_validated_integrations`
+
+- **Quem é afetado:** só um banco de **homologação/teste** que rodou a versão
+  **antiga** dessa migration, antes do merge da 1.3.0 (ela foi corrigida no
+  mesmo PR, antes de ser publicada). Quem atualiza da 1.2.0 ou anterior para a
+  1.3.0/1.3.1 **não** é afetado: recebe só a versão final. A instalação em uso
+  real também não, se nunca rodou código de branch.
+- **Sintoma:** `prisma migrate dev` acusa que a migration foi modificada depois
+  de aplicada (checksum diferente) e propõe recriar o banco. **Não aceite** em
+  banco com dados. `prisma migrate deploy` (o que roda no boot da API) e
+  `prisma migrate status` não falham: a API sobe normalmente.
+- **Correção (não edite a migration):** `prisma migrate resolve --applied` não
+  serve, porque a migration já está registrada como aplicada. Atualize só o
+  checksum registrado, com o backup feito antes:
+  1. Calcule o SHA-256 do arquivo **no mesmo checkout que a API usa** (no
+     container da API ou no servidor). O checksum do Prisma é o SHA-256 do
+     arquivo como está no disco: fins de linha CRLF (Windows) e LF dão valores
+     diferentes.
+     `sha256sum apps/api/prisma/migrations/20261027125000_production_direct_validated_integrations/migration.sql`
+  2. No banco de homologação, com psql:
+     `UPDATE "_prisma_migrations" SET checksum = '<valor do passo 1>' WHERE migration_name = '20261027125000_production_direct_validated_integrations';`
+  3. Rode `prisma migrate status` e, se usar, `prisma migrate dev`: o aviso some.
+- **Diferença de dados:** a versão antiga promovia também a regra "Lead
+  recebido", não respeitava o número pausado pela outra identidade do mesmo
+  telefone e não gravava a auditoria das regras da Kommo (que o
+  `desfazer-producao-direta-6-1c.sql` usa). Nesse banco, revise Conversões
+  (pause o que não quer enviando). Se a homologação não tem nada a preservar,
+  o mais simples é recriá-la a partir de uma cópia do backup.
 
 ## API não inicia / erro de DI (dependency injection) do Nest
 
@@ -70,10 +114,10 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
   - **URL antiga.** Cada clique em **Gerar receiver** invalida o token anterior. Se você gerou duas vezes, só a última URL vale.
   - **Só a parte antes do `?`.** Alguns painéis cortam a query string ao colar — confirme que o `?token=...` foi salvo.
   - **WAHA:** o `payload.session` da entrega precisa ser **exatamente** a Sessão salva na conexão. Trocou a sessão na WAHA? Clique em **Gerar receiver** de novo (isso regrava a sessão a partir da configuração salva) e recole a URL.
-  - **Z-API:** o `body.instanceId` da entrega precisa ser **exatamente** o Instance ID salvo na conexão.
+  - **Z-API (Em breve):** a Z-API ainda não recebe lead de anúncio; use Uazapi ou WAHA para esse número.
   - **Conexão excluída/desativada:** conexão em `suspended` rejeita tudo.
   - **Rota legada:** `POST /webhooks/uazapi` e `POST /webhooks/uazapi/instances/:id` só enxergam registros com `provider = "uazapi"` (valor legado); o painel atual grava `uazapi_byo`. Se você configurou uma dessas duas URLs, troque pelo receiver por conexão — preencher `UAZAPI_WEBHOOK_AUTH_TOKEN` não resolve.
-- **Correção:** gere o receiver de novo, cole a URL completa no painel do provedor e confirme os campos de vínculo (Sessão na WAHA, Instance ID na Z-API).
+- **Correção:** gere o receiver de novo, cole a URL completa no painel do provedor e confirme o campo de vínculo (Sessão na WAHA).
 - **Verificação:** o próximo evento de teste chega sem `401` nos logs da API.
 
 ## Receiver do NOD API responde 501
@@ -94,12 +138,25 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
 - **Correção:** recrie/rotacione a conexão, copie **URL de callback** e **Verify token** em campos separados na Meta, e confirme as envs `INBOUND_*`.
 - **Verificação:** a Meta aceita e salva o webhook; a assinatura do campo `messages` fica disponível.
 
-## Meta WhatsApp (Cloud API): parou de receber depois de "Ativar envios automáticos"
+## Meta WhatsApp (Cloud API): parou de receber depois de ativar o envio
 
 - **Diagnóstico:** a Meta passa a registrar falha de entrega; a API responde `404` nos POSTs daquela conexão. O log tinha, antes disso, o aviso `inbound_webhook.meta_cloud_signature_unverified`.
-- **Causa:** sem `META_APP_SECRET` preenchida, a API só aceita POSTs de uma conexão `meta_cloud` enquanto ela está em **observação**. Ao colocar a conexão em produção, as entregas passam a exigir a assinatura `x-hub-signature-256` — que não pode ser validada sem o segredo.
-- **Correção:** preencha `META_APP_SECRET` com o **App Secret do mesmo app Meta** (não é o token permanente do Graph), redeploy a API. Se precisar voltar a receber já, use **Voltar para observação** na conexão enquanto configura.
-- **Verificação:** os POSTs voltam a ser aceitos com `202` e o aviso `meta_cloud_signature_unverified` some do log.
+- **Causa:** a conexão não tem um App Secret que confira a assinatura `x-hub-signature-256`, ou tem o segredo de **outro app Meta**. A API usa o App Secret salvo na conexão (cartão da conexão → **App do Meta desta conexão**); sem ele, o `META_APP_SECRET` do ambiente. Sem nenhum dos dois, só aceita POSTs enquanto o envio está desligado. Desde a produção direta (Fase 6.1c), uma conexão nova só nasce enviando com um segredo e a tela não deixa ativar o envio sem ele; isto acontece se o segredo foi removido, trocado ou é de outro app. Caso comum em agências: cada cliente tem o próprio app Meta e o `META_APP_SECRET` só valida um deles.
+- **Correção:**
+  - **Vários apps Meta (agência):** no cartão da conexão do cliente, preencha **App ID** e **App Secret** do app Meta **daquele cliente** em **App do Meta desta conexão** e salve. Não precisa de redeploy.
+  - **Um único app Meta:** preencha `META_APP_SECRET` com o **App Secret do mesmo app Meta** (não é o token permanente do Graph) e redeploy a API.
+  - Nunca use o segredo da PalmUP e nunca cole o segredo no chat.
+- **Verificação:** o cartão da conexão mostra "Segredo configurado nesta conexão" (ou "Usando o META_APP_SECRET do servidor"), os POSTs voltam a ser aceitos com `202` e o aviso `meta_cloud_signature_unverified` some do log.
+
+## Meta WhatsApp (Cloud API): "Esta conexão está enviando e o servidor não tem META_APP_SECRET de reserva"
+
+- **Causa:** você tentou remover o App Secret de uma conexão que está enviando, e o servidor não tem `META_APP_SECRET`. Sem segredo, as entregas da Meta seriam recusadas.
+- **Correção:** para trocar o segredo, cole o novo App Secret e clique em **Salvar** (não precisa remover antes). Para remover de vez, clique em **Pausar conexão** antes.
+
+## Meta WhatsApp (Cloud API): "Não foi possível ler o App Secret salvo nesta conexão"
+
+- **Causa:** a `INBOUND_WEBHOOK_ENCRYPTION_KEY` da API mudou depois que o App Secret foi salvo na conexão. O segredo antigo não decifra mais e as entregas dessa conexão são recusadas.
+- **Correção:** salve o App ID e o App Secret de novo em **App do Meta desta conexão**. Não troque a `INBOUND_WEBHOOK_ENCRYPTION_KEY` de uma instalação no ar.
 
 ## Meta WhatsApp (Cloud API): chegam mensagens mas nenhum lead
 
@@ -149,11 +206,13 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
 
 ## Escrita bloqueada com `423` (licença não ativada)
 
-- **Diagnóstico:** qualquer `POST/PATCH/PUT/DELETE` responde `423` com um `reason` (`license_required`, `activation_failed`, `revoked`, `expired`, `grace_exceeded`); `/backoffice/license` mostra o mesmo estado e o banner aparece no painel. Leitura e login continuam funcionando.
+- **Diagnóstico:** qualquer `POST/PATCH/PUT/DELETE` responde `423` com um `reason` (`license_required`, `activation_failed`, `revoked`, `expired`); `/backoffice/license` mostra o mesmo estado e o banner aparece no painel. Leitura e login continuam funcionando.
 - **Causa provável:**
   - `license_required`: `LICENSE_SERVER_URL` configurado e nenhuma ativação válida ainda (chave ausente ou ativação nunca executada);
   - `activation_failed`: `LICENSE_KEY` preenchida, mas a última tentativa de ativação falhou (chave errada, `403` de identidade, servidor fora);
-  - `revoked`/`expired`/`grace_exceeded`: licença bloqueada pelo servidor ou grace de 72h esgotado.
+  - `revoked`: o servidor de licença respondeu (com assinatura válida) que a licença está bloqueada;
+  - `expired`: a data de validade da licença (`expiresAt`) já passou.
+- **Servidor de licença fora do ar não bloqueia:** se o servidor não responder, a instalação continua funcionando normalmente enquanto a licença estiver dentro da validade. `/backoffice/license` mostra "Sem contato com o servidor de licença desde …" e a API tenta de novo sozinha (a cada hora e, no máximo a cada 5 minutos, quando há uso). Não é preciso fazer nada.
 - **Correção:** preencha `LICENSE_KEY` e `LICENSE_ACCOUNT_IDENTITY` (veja [`environment.md`](environment.md)) e reinicie/redeploy a API — a ativação é tentada automaticamente no boot. Se ainda assim falhar, chame `POST /license-client/activate` como fallback; essa rota, `/health` e `/auth` continuam liberadas durante o bloqueio. Para `revoked`/`expired`, renove ou fale com o suporte da PalmUP.
 - **Verificação:** `/backoffice/license` mostra `usable: true`, o banner some e a escrita volta a funcionar.
 
@@ -161,7 +220,7 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
 
 - **Diagnóstico:** `/integrations` mostra o status de saúde reportado pelo provedor (`connected`/`needs_reconnect`/`disconnected`/`error`); confira se as variáveis do provedor escolhido estão preenchidas (veja [`environment.md`](environment.md)).
 - **Causa provável:**
-  - `needs_reconnect`: sessão/instância precisa escanear QR de novo na sua própria instância Uazapi/WAHA/Z-API (fora deste template).
+  - `needs_reconnect`: sessão/instância precisa reconectar o WhatsApp na sua própria instância Uazapi/WAHA/Z-API (fora deste template).
   - `disconnected`: variáveis do provedor ausentes ou instância parada.
   - `error`: URL/token errados ou instância inacessível pela rede onde a API roda.
 - **Correção:** reconecte diretamente no painel/instância do provedor; confirme host/porta acessíveis a partir do servidor da API (não só do seu navegador); use **Editar** na conexão para corrigir URL/token. O botão **Testar** usa as credenciais salvas **naquela conexão** e só cai nas variáveis de ambiente quando o campo não foi preenchido na UI — se um workspace continua errado depois de corrigir a env, é porque a conexão dele tem credencial própria (veja [`whatsapp-providers.md`](whatsapp-providers.md#envs-de-provedor-o-que-elas-fazem-hoje)).
@@ -181,13 +240,21 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
 - **Correção:** defina `INBOUND_WEBHOOKS_ENABLED=true`, `INBOUND_WEBHOOK_ENCRYPTION_KEY=<gerada com node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64'))">`, `INBOUND_CONVERSION_RULES_ENABLED=true` e `INBOUND_WEBHOOK_PRODUCTION_ENABLED=true` (produção) direto no painel de env do serviço da API; redeploy a API (e o web também, se a versão publicada estiver desatualizada).
 - **Verificação:** com uma conexão WhatsApp/origem já existente, `/conversions` mostra **Nova regra** disponível.
 
+## A regra de etiqueta da Uazapi não dispara (ou não carrega as etiquetas)
+
+- **Diagnóstico:** em **Conversões → Nova regra**, origem **Etiqueta no WhatsApp** com alcance **Números específicos**, a lista de etiquetas mostra "Não foi possível carregar as etiquetas" ou a regra salva nunca dispara quando você aplica a etiqueta na conversa.
+- **Causa provável:** até a versão com esta correção, o painel chamava uma rota que a API não tinha, então a regra era salva **sem a lista de etiquetas** e nunca encontrava a etiqueta aplicada. Depois da correção, o motivo aparece na própria tela: token recusado pela Uazapi, URL da instância inválida ou servidor fora do ar.
+- **Correção:** depois de atualizar, abra a regra com **Números específicos**, clique em **Recarregar etiquetas**, marque a etiqueta e **salve de novo**. Se a tela mostrar um erro, corrija a URL ou o token da sua instância Uazapi na conexão (Integrações → aba WhatsApp) e recarregue. Lembre: só lead de anúncio conta; uma etiqueta aplicada num contato sem clique em anúncio é ignorada (`ignored_untracked_lead`), de propósito.
+- **Verificação:** a lista mostra as etiquetas da sua instância e, no log da API, cada etiqueta que não vira conversão registra o motivo em `uazapi_label_evaluation_skipped` (por exemplo `label_not_matched` com `configuredLabelCount: 0` numa regra salva sem a lista). Falha ao buscar etiquetas aparece como `uazapi_label_list_failed`. Esses logs não trazem telefone nem token.
+
 ## As envs `INBOUND_*` estão ligadas, mas o número não aparece em Conversões
 
 - **Diagnóstico:** `/conversions` abre, mas em **Nova regra → Alcance** não aparece o número que você esperava (ou ele aparece como "Em breve", sem poder escolher).
 - **Causa provável, por origem:**
   - **Umbler, Gupshup, Meta WhatsApp (Cloud API):** a origem aparece assim que a conexão existe em `/integrations` (card Umbler/Gupshup na aba **Atendimento e vendas**, ou card **WhatsApp Cloud API** na aba **WhatsApp**). Se você criou a conexão no card de um provedor Uazapi/NOD API/WAHA/Z-API, criou outra coisa — são cards diferentes.
   - **Uazapi:** a origem é criada automaticamente pelo produto, mas só quando chega pelo receiver uma mensagem **enviada pelo número conectado** (atendente) ou uma mudança de etiqueta. Uma mensagem apenas recebida do cliente não cria a origem. Responda uma conversa pelo número conectado e recarregue.
-  - **WAHA, Z-API e NOD API:** recebem leads normalmente, mas **ainda não participam das regras de conversão**: na tela Conversões os números aparecem como "Em breve". É lacuna conhecida do produto, não configuração.
+  - **WAHA (GoWS):** participa das regras de **frase** da equipe, como a Uazapi (sem etiquetas). Se a frase do time não converte, confira se a regra está em envio automático, se o número da WAHA não está pendente na regra (**Ativar envio neste número**) e use **Reprocessar bloqueadas** para as conversas dos últimos 7 dias. Detalhes em [whatsapp-providers.md](whatsapp-providers.md#regras-de-frase-da-equipe-na-waha).
+  - **Z-API e NOD API:** estão como "Em breve": a Z-API ainda não recebe lead de anúncio nem tem regras de conversão, e a NOD API não tem receiver. Na tela Conversões os números aparecem como "Em breve". É lacuna conhecida do produto, não configuração.
   - **Gupshup, Data Crazy e WhatsApp Cloud API:** funcionam normalmente: leads e conversões chegam pelo webhook do provedor (CTWA). As regras de frase, etiqueta e catálogo não se aplicam a esses números, então eles não aparecem como escolha no alcance; a tela Conversões mostra uma nota neutra, não "Em breve".
 - **Correção:** use o painel certo para cada plataforma e, no caso da Uazapi, gere um evento de atendente/etiqueta. Não tente criar uma conexão inbound `uazapi` na mão — a API recusa de propósito ("Conexoes UAZAPI sao criadas automaticamente a partir da instancia WhatsApp").
 - **Verificação:** o número aparece em **Nova regra → Alcance → Números específicos** (ou entra em "Todos os números"), e **Nova regra** abre o formulário.
@@ -217,6 +284,19 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
   - **Eventos que já ficaram Bloqueado:** não voltam sozinhos. Depois do Trocar token, **atualize a instância** (API e web) e, como owner, abra `/events`, escolha um período que cubra desde quando os eventos ficaram bloqueados, clique em **Aplicar** e em **Reenviar bloqueados**. Até 500 por clique; evento já enviado nunca é reenviado. Numa instância ainda não atualizada o botão não existe e os bloqueados não são reenviados. Não crie BM novo, não use **+ Nova conexao** e não recrie leads.
 - **Verificação:** os eventos reenviados passam para **Na fila** e depois **Enviado**, e os **próximos** LeadSubmitted já chegam assim. Se algum voltar para **Bloqueado**, refaça o Trocar token no mesmo card e clique em **Reenviar bloqueados** de novo. Passo a passo completo em [`update.md`](update.md#eventos-que-já-ficaram-bloqueado).
 
+## Evento "Falhou" com "A Meta recusou o evento"
+
+- **Sintoma:** em `/events` (ou nos **Eventos do Pixel/CAPI** do lead), o evento aparece como **Falhou** com "A Meta recusou o evento (código X…)".
+- **Diagnóstico seguro:** abra o evento e veja o **Motivo técnico** no Resumo e a aba **Resposta Meta**. O texto já diz o motivo e o que fazer; o painel guarda só o código, o subcódigo, o tipo e o identificador da Meta (nunca a mensagem da Meta, que pode trazer dados do lead).
+- **Causa e correção pelo código:**
+  - **190 ou 102** (login ou token expirado): reconecte a Meta em **Integrações** (Trocar token no card do BM) e clique em **Reenviar bloqueados**.
+  - **10, 3 ou 200–299** (sem permissão): no Gerenciador de Negócios, dê ao usuário do sistema (ou ao app) acesso ao conjunto de dados do pixel e confira as permissões do token.
+  - **4, 17, 32, 341, 613 ou 80000–80014** (limite de chamadas): aguarde alguns minutos; os próximos eventos passam sozinhos.
+  - **1 ou 2** (erro temporário da Meta): aguarde e acompanhe os próximos eventos.
+  - **100** (parâmetro inválido): confira se o pixel e a página do destino são os do anúncio, se o clique (`ctwa_clid`) veio de um anúncio dessa página e se o evento tem menos de 7 dias.
+  - **Outro código:** o texto mostra o código, o subcódigo e o **Identificador para suporte da Meta**; leve esse identificador ao suporte da Meta (ele expira rápido).
+- **Verificação:** os próximos eventos do mesmo destino passam para **Enviado**. Recusas antigas, de antes desta versão, podem mostrar só "A Meta recusou o evento".
+
 ## Não aparece "Reenviar bloqueados" em `/events`
 
 - **Sintoma:** você tem eventos **Bloqueado** na **Auditoria de conversoes**, mas não vê o botão **Reenviar bloqueados**, ou ele está apagado.
@@ -231,7 +311,7 @@ Cada entrada segue: **sintoma → diagnóstico seguro → causa provável → co
 - **Diagnóstico seguro:** confira (1) se o seu deploy usa o repositório público na `main` ou um fork seu — e, se for fork, se ele foi sincronizado; (2) a data/commit do último deploy da **API** no Dokploy e do último deploy do **web** na Vercel; (3) se o log de boot da API mostrou as migrations aplicadas.
 - **Causa provável:** só um dos lados foi atualizado (API nova com web antigo, ou o contrário), o fork não foi sincronizado, ou o web foi "reiniciado" em vez de ganhar um build novo — telas novas e `NEXT_PUBLIC_*` só entram em build novo.
 - **Correção:** siga [`update.md`](update.md): sincronize o fork (se houver) → redeploy da API no Dokploy (as migrations rodam sozinhas no boot) → novo deploy de produção do web a partir da `main`. **Não reinstale**: banco, administrador, `LICENSE_*` e chaves de criptografia continuam os mesmos. Se o painel **Webhooks de entrada** aparece como indisponível, a causa é outra — confira as envs `INBOUND_*` em [Recebo leads/webhooks mas não aparece Nova regra](#recebo-leadswebhooks-mas-não-aparece-nova-regra).
-- **Verificação:** `/health/ready` retorna `200`, o login segue com o mesmo administrador, e o card **Data Crazy** aparece em `/integrations` (aba **Atendimento e vendas**; a conexão nasce em observação — é esperado).
+- **Verificação:** `/health/ready` retorna `200`, o login segue com o mesmo administrador, e o card **Data Crazy** aparece em `/integrations` (aba **Atendimento e vendas**; a conexão nasce em produção — produção direta).
 
 ## `/backoffice` diz "Não foi possível verificar atualizações"
 

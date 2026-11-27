@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WorkspaceCurrencyProvider } from "../src/components/workspace-currency";
 
 const { routerRefresh } = vi.hoisted(() => ({ routerRefresh: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: routerRefresh }) }));
@@ -85,14 +86,14 @@ const pipelineRow = {
   id: "pipeline_1",
   name: "Vendas",
   sort: 1,
-  status: { id: "status_1", name: "Negociacao", type: "ordinary" },
+  status: { id: "status_1", name: "Negociação", type: "ordinary" },
   available: true,
 };
 
 const observationRule = {
   id: "rule_1",
   connectionId: "kommo_connection_1",
-  name: "Negociacao avancada",
+  name: "Negociação avançada",
   pipelineId: "pipeline_1",
   statusId: "status_1",
   eventName: "QualifiedLead" as const,
@@ -1090,13 +1091,6 @@ describe("Kommo panel: rules", () => {
     return view;
   }
 
-  function chooseProductionMode() {
-    const select = screen
-      .getByRole("form", { name: "Nova regra Kommo" })
-      .querySelector("select[name=mode]") as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: "production" } });
-  }
-
   function fillBasics(stage = "pipeline_1::status_1") {
     const form = within(screen.getByRole("form", { name: "Nova regra Kommo" }));
     fireEvent.change(form.getByLabelText("Nome da regra"), { target: { value: "Compra ganha" } });
@@ -1105,16 +1099,18 @@ describe("Kommo panel: rules", () => {
     });
   }
 
-  it("creates an observation rule without confirmation and labels it as no-send", async () => {
+  it("Fase 6.1c: creates a rule that is born sending, with no mode to pick", async () => {
     const createRuleAction = vi.fn().mockResolvedValue({
       ok: true,
       message: "Regra Kommo criada.",
-      rule: { ...observationRule, id: "rule_new", name: "Compra ganha" },
+      rule: { ...productionRule, id: "rule_new", name: "Compra ganha" },
     } satisfies KommoRuleActionResult);
     await openRuleForm({ createRuleAction });
-    expect(
-      screen.getByRole("option", { name: "Observar primeiro (nada é enviado ao Meta)" }),
-    ).toBeTruthy();
+    const form = screen.getByRole("form", { name: "Nova regra Kommo" });
+    // Produção direta: nada de "Observar primeiro" nem escolha de modo.
+    expect(form.querySelector("select[name=mode]")).toBeNull();
+    expect(form.textContent).not.toMatch(/observa/iu);
+    expect(form.textContent).toContain("A regra já começa enviando para a Meta.");
     fillBasics();
     await act(async () => {
       fireEvent.submit(screen.getByRole("form", { name: "Nova regra Kommo" }));
@@ -1126,11 +1122,9 @@ describe("Kommo panel: rules", () => {
       name: "Compra ganha",
       pipelineId: "pipeline_1",
       statusId: "status_1",
-      mode: "observation",
     });
-    await waitFor(() =>
-      expect(screen.getAllByText("Observação (nada é enviado)").length).toBeGreaterThanOrEqual(2),
-    );
+    // A API (schema compartilhado) faz a regra nascer em produção.
+    expect(payload).not.toHaveProperty("mode");
   });
 
   it("requires the currency for a value-carrying event", async () => {
@@ -1139,15 +1133,95 @@ describe("Kommo panel: rules", () => {
     fillBasics();
     const ruleForm = within(screen.getByRole("form", { name: "Nova regra Kommo" }));
     fireEvent.change(ruleForm.getByLabelText("Conversão disparada"), { target: { value: "Purchase" } });
-    const currency = ruleForm.getByLabelText(/Moeda/) as HTMLInputElement;
+    const currency = ruleForm.getByLabelText(/Moeda/) as HTMLSelectElement;
     fireEvent.change(currency, { target: { value: "" } });
     await act(async () => {
       fireEvent.submit(screen.getByRole("form", { name: "Nova regra Kommo" }));
     });
     expect(screen.getByRole("alert").textContent).toContain(
-      "Informe a moeda (3 letras, por exemplo BRL).",
+      "Escolha a moeda (Real, Dólar ou Euro).",
     );
     expect(createRuleAction).not.toHaveBeenCalled();
+  });
+
+  it.each(["BRL", "USD", "EUR"] as const)(
+    "starts a new rule on the workspace currency (%s) and sends it with the lead price",
+    async (workspaceCurrency) => {
+      const createRuleAction = vi.fn().mockResolvedValue({
+        ok: true,
+        message: "Regra Kommo criada.",
+        rule: { ...productionRule, id: "rule_cur", currency: workspaceCurrency },
+      } satisfies KommoRuleActionResult);
+      const props = makeProps({ createRuleAction });
+      render(
+        createElement(
+          WorkspaceCurrencyProvider,
+          { currency: workspaceCurrency },
+          createElement(KommoConversionPanel, props),
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Nova regra" }));
+      fillBasics();
+      const ruleForm = within(screen.getByRole("form", { name: "Nova regra Kommo" }));
+      fireEvent.change(ruleForm.getByLabelText("Conversão disparada"), {
+        target: { value: "Purchase" },
+      });
+      const currency = ruleForm.getByLabelText(/Moeda/) as HTMLSelectElement;
+      expect(currency.tagName).toBe("SELECT");
+      expect(currency.value).toBe(workspaceCurrency);
+      expect(
+        Array.from(currency.options).map((option) => option.value).filter(Boolean),
+      ).toEqual(["BRL", "USD", "EUR"]);
+
+      await act(async () => {
+        fireEvent.submit(screen.getByRole("form", { name: "Nova regra Kommo" }));
+      });
+      expect(createRuleAction).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(
+        String((createRuleAction.mock.calls[0] as [FormData])[0].get("payload")),
+      );
+      expect(payload).toMatchObject({
+        eventName: "Purchase",
+        valueMode: "lead_price",
+        currency: workspaceCurrency,
+      });
+    },
+  );
+
+  it("keeps the stored currency when editing and lets the user change it", async () => {
+    const stored = { ...productionRule, id: "rule_edit", currency: "EUR" };
+    const updateRuleAction = vi.fn().mockResolvedValue({
+      ok: true,
+      message: "Regra Kommo atualizada.",
+      rule: { ...stored, currency: "USD" },
+    } satisfies KommoRuleActionResult);
+    render(
+      createElement(
+        WorkspaceCurrencyProvider,
+        { currency: "BRL" },
+        createElement(
+          KommoConversionPanel,
+          makeProps({
+            connections: [conn({ rules: [stored] })],
+            updateRuleAction,
+          }),
+        ),
+      ),
+    );
+    const details = screen.getByText("Editar regra").closest("details") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    const form = within(screen.getByRole("form", { name: /Editar regra/ }));
+    const currency = form.getByLabelText(/Moeda/) as HTMLSelectElement;
+    expect(currency.value).toBe("EUR");
+    fireEvent.change(currency, { target: { value: "USD" } });
+    await act(async () => {
+      fireEvent.submit(screen.getByRole("form", { name: /Editar regra/ }));
+    });
+    const payload = JSON.parse(
+      String((updateRuleAction.mock.calls[0] as [FormData])[0].get("payload")),
+    );
+    expect(payload).toMatchObject({ currency: "USD" });
   });
 
   it("a fixed value needs an amount", async () => {
@@ -1164,52 +1238,17 @@ describe("Kommo panel: rules", () => {
     expect(createRuleAction).not.toHaveBeenCalled();
   });
 
-  it("creating straight into production needs an explicit confirmation", async () => {
-    const createRuleAction = vi.fn().mockResolvedValue({
-      ok: true,
-      message: "Regra Kommo criada.",
-      rule: { ...productionRule, id: "rule_new2" },
-    } satisfies KommoRuleActionResult);
-    await openRuleForm({ createRuleAction });
-    fillBasics();
-    chooseProductionMode();
-    await act(async () => {
-      fireEvent.submit(screen.getByRole("form", { name: "Nova regra Kommo" }));
-    });
-    expect(createRuleAction).not.toHaveBeenCalled();
-    const dialog = screen.getByRole("alertdialog");
-    expect(dialog.textContent).toContain("Criar esta regra já com envio automático ativo?");
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole("button", { name: "Criar e ativar envio" }));
-    });
-    expect(createRuleAction).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(String((createRuleAction.mock.calls[0] as [FormData])[0].get("payload"))).mode).toBe(
-      "production",
-    );
-  });
-
-  it("an approved production creation is dropped if the state changes before the final click", async () => {
-    const createRuleAction = vi.fn();
-    const view = await openRuleForm({ createRuleAction });
-    fillBasics();
-    chooseProductionMode();
-    await act(async () => {
-      fireEvent.submit(screen.getByRole("form", { name: "Nova regra Kommo" }));
-    });
-    expect(screen.getByRole("alertdialog")).toBeTruthy();
-    view.rerenderWith({ canManage: false });
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(createRuleAction).not.toHaveBeenCalled();
-  });
-
   it("renders honest rule chips and per-rule actions", () => {
     renderPanel({ connections: [conn({ rules: [observationRule, productionRule, { ...observationRule, id: "rule_p", name: "Parada", active: false }] })] });
-    expect(screen.getByText("Observação (nada é enviado)")).toBeTruthy();
+    expect(screen.getByText("Envio desligado (nada é enviado)")).toBeTruthy();
     expect(screen.getByText("Envio ativo (produção)")).toBeTruthy();
     expect(screen.getByText("Pausada", { selector: ".event-chip" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Pausar regra Negociacao avancada" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Ativar envio automático: Negociacao avancada" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Voltar para observação: Compra ganha" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Pausar regra Negociação avançada" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Ativar envio automático: Negociação avançada" })).toBeTruthy();
+    // Fase 6.1c (produção direta): para parar o envio, Pausar; não há volta
+    // para observação.
+    expect(screen.queryByRole("button", { name: /Voltar para observação/u })).toBeNull();
+    expect(screen.getByRole("button", { name: "Pausar regra Compra ganha" })).toBeTruthy();
   });
 
   it("activating a rule asks for confirmation before any mutation", async () => {
@@ -1219,7 +1258,7 @@ describe("Kommo panel: rules", () => {
       rule: { ...observationRule, mode: "production" },
     } satisfies KommoRuleActionResult);
     renderPanel({ updateRuleAction });
-    fireEvent.click(screen.getByRole("button", { name: "Ativar envio automático: Negociacao avancada" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ativar envio automático: Negociação avançada" }));
     expect(updateRuleAction).not.toHaveBeenCalled();
     const dialog = screen.getByRole("alertdialog");
     expect(dialog.textContent).toContain("Ativar o envio automático desta regra?");
@@ -1232,7 +1271,7 @@ describe("Kommo panel: rules", () => {
   it("deleting needs a confirmation and Escape cancels it", () => {
     const deleteRuleAction = vi.fn();
     renderPanel({ deleteRuleAction });
-    fireEvent.click(screen.getByRole("button", { name: "Remover regra Negociacao avancada" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remover regra Negociação avançada" }));
     const dialog = screen.getByRole("alertdialog");
     expect(dialog.textContent).toContain("Remover esta regra? Esta ação não pode ser desfeita.");
     fireEvent.keyDown(dialog, { key: "Escape" });
@@ -1242,7 +1281,8 @@ describe("Kommo panel: rules", () => {
 
   it("explains what 202 and observation mean and never promises a send", () => {
     const { container } = renderPanel();
-    expect(container.textContent).toContain("Regras em observação não enviam nada ao Meta.");
+    expect(container.textContent).toContain("A regra já começa enviando");
+    expect(container.textContent).not.toContain("Regras em observação");
     expect(container.textContent).toContain("o aceite (202) do webhook da Kommo só significa que o evento entrou para processamento");
   });
 });
@@ -1318,7 +1358,7 @@ describe("Kommo panel: audit authorization loss revokes everything", () => {
       await consultAudit();
       await screen.findByText("Lead Kommo #deal_e1");
       fireEvent.click(
-        screen.getByRole("button", { name: "Ativar envio automático: Negociacao avancada" }),
+        screen.getByRole("button", { name: "Ativar envio automático: Negociação avançada" }),
       );
       expectPositivePreconditions();
 
@@ -1360,7 +1400,7 @@ describe("Kommo panel: audit authorization loss revokes everything", () => {
     await screen.findByText(/Não foi possível carregar a auditoria agora/);
     expect(screen.getByText("Lead Kommo #deal_e1")).toBeTruthy();
     expect(screen.getByLabelText("URL do webhook Kommo")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Ativar envio automático: Negociacao avancada" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Ativar envio automático: Negociação avançada" })).toBeTruthy();
     expectNoSecretLeak(view.container);
   });
 
@@ -1420,7 +1460,7 @@ describe("Kommo panel: audit authorization loss revokes everything", () => {
     await screen.findByText("Lead Kommo #deal_e1");
     fireEvent.click(screen.getByRole("button", { name: "Atualizar auditoria" }));
 
-    fireEvent.click(screen.getByRole("button", { name: "Remover regra Negociacao avancada" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remover regra Negociação avançada" }));
     await act(async () => {
       fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Remover" }));
     });
@@ -1547,7 +1587,7 @@ describe("Kommo rules editor inside the Integrations hub window", () => {
     );
 
     // The rules listed in Conversões are edited here: list, create and edit.
-    expect(screen.getAllByText("Negociacao avancada").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Negociação avançada").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Compra ganha").length).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "Nova regra" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Nova regra" }));
@@ -1559,7 +1599,7 @@ describe("Kommo rules editor inside the Integrations hub window", () => {
     render(
       managerElement(scope, managerActions(), [conn()], { canManage: false }),
     );
-    expect(screen.getAllByText("Negociacao avancada").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Negociação avançada").length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: "Nova regra" })).toBeNull();
 
     cleanup();

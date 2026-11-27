@@ -51,12 +51,46 @@ export interface WhatsappProviderHealthDto {
   status: IntegrationStatus;
   checkedAt: string;
   message?: string;
+  /** Raw provider session status (e.g. WAHA "WORKING"), when known. */
+  providerStatus?: string;
 }
+
+export interface WhatsappWebhookConfigureInput {
+  /** Public receiver URL, without the token. */
+  url: string;
+  /** One-time webhook token, sent by the provider in a custom header. */
+  token: string;
+}
+
+export type WhatsappWebhookConfigureFailureReason =
+  | "invalid_config"
+  | "session_not_found"
+  | "unauthorized"
+  | "engine_not_supported"
+  | "masked_secrets"
+  | "provider_error"
+  | "unreachable";
+
+export type WhatsappWebhookConfigureResult =
+  | { configured: true; events: string[]; sessionStatus: string | null }
+  | {
+      configured: false;
+      reason: WhatsappWebhookConfigureFailureReason;
+      message: string;
+      sessionStatus?: string | null;
+    };
 
 export interface WhatsappLabelListResult {
   status: "success" | "not_configured" | "error";
   message: string | null;
   labels: WhatsappLabelDto[];
+  failureReason?:
+    | "not_configured"
+    | "invalid_base_url"
+    | "http_error"
+    | "invalid_body"
+    | "request_failed";
+  httpStatus?: number;
 }
 
 export interface NodApiManagedInstanceDto {
@@ -89,10 +123,20 @@ export interface WhatsappProviderAdapter {
   listLabels?(
     instanceRef: string,
     instanceToken?: string | null,
+    /** Student server URL saved with the connection; env is only the fallback. */
+    options?: { baseUrl?: string | null },
   ): Promise<WhatsappLabelListResult>;
   createManagedInstance?(name?: string): Promise<NodApiManagedInstanceDto>;
   getManagedInstanceStatus?(
     instanceId: string,
     instanceToken: string,
   ): Promise<NodApiManagedInstanceStatusDto>;
+  /**
+   * Configures the provider-side webhook for this connection (WAHA only:
+   * PUT /api/sessions/{session}, preserving the session config).
+   */
+  configureWebhook?(
+    config: WhatsappProviderConfig,
+    input: WhatsappWebhookConfigureInput,
+  ): Promise<WhatsappWebhookConfigureResult>;
 }

@@ -4,6 +4,10 @@ import { ImageOff, Maximize2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { usePresentationMode } from "../../../components/presentation-mode-toggle";
+import {
+  liveCreativeImageUrl,
+  storedCreativeThumbnailSrc,
+} from "../../../lib/creative-thumbnail";
 
 type HoverPosition = {
   left: number;
@@ -15,14 +19,26 @@ const hoverHeight = 468;
 const hoverGap = 10;
 
 export function ReportAdPreview({
+  adId,
   adName,
-  previewUrl,
-  thumbnailUrl,
+  previewUrl: rawPreviewUrl,
+  thumbnailUrl: rawThumbnailUrl,
+  thumbnailVersion,
 }: {
+  adId?: string | null;
   adName: string;
   previewUrl?: string | null;
   thumbnailUrl?: string | null;
+  thumbnailVersion?: string | null;
 }) {
+  // Persisted thumbnail (our API) first for the small image; a still-valid
+  // high-res Meta URL first for the enlarged preview. Expired signed Meta
+  // CDN URLs (oe=) are never rendered.
+  const storedSrc = storedCreativeThumbnailSrc(adId, thumbnailVersion);
+  const liveThumbnailUrl = liveCreativeImageUrl(rawThumbnailUrl);
+  const livePreviewUrl = liveCreativeImageUrl(rawPreviewUrl);
+  const thumbnailUrl = storedSrc ?? liveThumbnailUrl;
+  const previewUrl = livePreviewUrl ?? storedSrc ?? null;
   const buttonRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
@@ -102,11 +118,11 @@ export function ReportAdPreview({
     return (
       <span
         aria-label={
-          presentationMode ? "Criativo oculto" : "Miniatura indisponivel"
+          presentationMode ? "Criativo oculto" : "Miniatura indisponível"
         }
         className="report-ad-thumbnail unavailable"
         role="img"
-        title={presentationMode ? "Criativo oculto" : "Miniatura indisponivel"}
+        title={presentationMode ? "Criativo oculto" : "Miniatura indisponível"}
       >
         <ImageOff aria-hidden="true" size={17} strokeWidth={1.7} />
       </span>
@@ -116,7 +132,7 @@ export function ReportAdPreview({
   return (
     <>
       <button
-        aria-label={`Ampliar criativo do anuncio ${adName}`}
+        aria-label={`Ampliar criativo do anúncio ${adName}`}
         className="report-ad-thumbnail"
         data-presentation-sensitive-media="true"
         onBlur={hideHoverPreview}
@@ -162,7 +178,7 @@ export function ReportAdPreview({
       <dialog className="report-ad-preview-dialog" ref={dialogRef}>
         <div className="report-ad-preview-header">
           <div>
-            <span className="micro-label">Criativo do anuncio</span>
+            <span className="micro-label">Criativo do anúncio</span>
             <h3>{adName}</h3>
           </div>
           <button
@@ -177,7 +193,7 @@ export function ReportAdPreview({
         </div>
         <div className="report-ad-preview-stage">
           <img
-            alt={`Criativo do anuncio ${adName}`}
+            alt={`Criativo do anúncio ${adName}`}
             onError={handlePreviewError}
             referrerPolicy="no-referrer"
             src={previewSource ?? undefined}

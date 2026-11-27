@@ -47,9 +47,35 @@ export const whatsappConnectionsSchema = z.array(
       lastHealthCheckedAt: z.string().datetime().nullable(),
       connectedPhone: z.string().min(1).nullable().optional(),
       createdAt: z.string().datetime(),
+      // Fase 6.1c (porte do SaaS #63): desconexão confirmada por 2 leituras
+      // seguidas da API de status do provedor (Uazapi BYO e WAHA). Ausente ou
+      // null: sem alerta.
+      disconnectAlert: z
+        .object({
+          confirmedAt: z.string().datetime(),
+          lastCheckedAt: z.string().datetime(),
+        })
+        .strict()
+        .nullable()
+        .optional(),
     })
     .strict(),
 );
+
+/**
+ * Fase 6.3b (porte do SaaS #125, sem schemas/billing): atividade de uma
+ * conexão Uazapi BYO ou WAHA, lida dos leads de anúncio (CTWA) ligados a ela
+ * e do último webhook recebido. Só leitura.
+ */
+export const whatsappInstanceActivitySchema = z
+  .object({
+    leads24h: z.number().int().nonnegative(),
+    leads7d: z.number().int().nonnegative(),
+    leadsTotal: z.number().int().nonnegative(),
+    lastLeadAt: z.string().datetime().nullable(),
+    lastWebhookAt: z.string().datetime().nullable(),
+  })
+  .strict();
 
 const httpUrlSchema = z
   .string()
@@ -168,6 +194,32 @@ export const whatsappConnectionTestResultSchema = z
     status: z.string().min(1),
     checkedAt: z.string().datetime(),
     message: z.string().min(1).optional(),
+    // Status bruto da sessão no provedor, quando conhecido (WAHA:
+    // WORKING, SCAN_QR_CODE, STARTING, FAILED ou STOPPED).
+    providerStatus: z.string().min(1).max(40).optional(),
+  })
+  .strict();
+
+// WAHA (motor GoWS): eventos que o webhook da sessão precisa assinar e o
+// cabeçalho em que a WAHA envia o token do webhook. A sessão e o QR ficam
+// no painel da WAHA do próprio aluno; o app nunca cria sessão nem mostra QR.
+export const WAHA_GOWS_WEBHOOK_EVENTS = [
+  "message",
+  "message.any",
+  "session.status",
+] as const;
+export const WAHA_WEBHOOK_TOKEN_HEADER = "X-Wpptrack-Webhook-Token";
+
+// Passo a passo manual (quando o aluno prefere colar o webhook no painel da
+// WAHA). Opção principal: webhookUrl (sem token) + cabeçalho tokenHeaderName
+// com o webhookToken. Alternativa: webhookUrlWithToken (?token=), que pode
+// aparecer nos logs da WAHA e do proxy. Mostrado uma única vez.
+export const wahaWebhookManualSetupSchema = z
+  .object({
+    webhookUrl: httpUrlSchema,
+    webhookUrlWithToken: httpUrlSchema,
+    events: z.array(z.enum(WAHA_GOWS_WEBHOOK_EVENTS)).min(1),
+    tokenHeaderName: z.literal(WAHA_WEBHOOK_TOKEN_HEADER),
   })
   .strict();
 
@@ -176,6 +228,37 @@ export const whatsappConnectionWebhookTokenRotateResultSchema = z
     connection: whatsappConnectionsSchema.element,
     webhookEndpoint: httpUrlSchema,
     webhookToken: z.string().min(43).max(512),
+    wahaManualSetup: wahaWebhookManualSetupSchema.optional(),
+  })
+  .strict();
+
+export const wahaWebhookConfigureFailureReasonSchema = z.enum([
+  "invalid_config",
+  "session_not_found",
+  "unauthorized",
+  "engine_not_supported",
+  // A config da sessão veio com segredos mascarados (***): gravar de volta
+  // apagaria o segredo real, então nada é gravado (use o modo manual).
+  "masked_secrets",
+  "provider_error",
+  "unreachable",
+]);
+
+// Resultado de POST /integrations/whatsapp-connections/:id/configure-webhook
+// (só WAHA). configured=true: o webhook foi salvo na WAHA do aluno com um
+// token novo (o anterior deixa de valer). configured=false: nada mudou no app
+// nem na WAHA; a tela mostra a mensagem e oferece o modo manual
+// (rotate-webhook-token, que devolve wahaManualSetup).
+export const whatsappConnectionWebhookConfigureResultSchema = z
+  .object({
+    connectionId: z.string().min(1),
+    provider: z.literal("waha"),
+    configured: z.boolean(),
+    webhookEndpoint: httpUrlSchema,
+    events: z.array(z.enum(WAHA_GOWS_WEBHOOK_EVENTS)),
+    sessionStatus: z.string().min(1).max(40).nullable(),
+    reason: wahaWebhookConfigureFailureReasonSchema.optional(),
+    message: z.string().min(1).max(500).optional(),
   })
   .strict();
 
@@ -342,7 +425,7 @@ export const metaCapiTokenInputSchema = z
   })
   .refine(
     (value) => value.clear || Boolean(value.accessToken),
-    "Informe um token CAPI ou solicite limpar a configuracao",
+    "Informe um token CAPI ou solicite limpar a configuração",
   );
 
 export const metaCapiTokenStatusSchema = z.object({
@@ -581,7 +664,7 @@ export const metaManualDestinationInputSchema = z
     if (hasExisting === hasNew) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Escolha um destino existente ou informe Pixel e Pagina",
+        message: "Escolha um destino existente ou informe Pixel e Página",
       });
     }
   });
@@ -628,7 +711,7 @@ export const metaManualAccountDestinationInputSchema = z
     ) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "O destino padrao precisa estar entre os destinos autorizados",
+        message: "O destino padrão precisa estar entre os destinos autorizados",
         path: ["conversionDestinationId"],
       });
     }
@@ -676,6 +759,40 @@ export const metaOAuthAdvancedRoutingInputSchema = z.object({
   enabled: z.boolean(),
 });
 
+export const metaOrphanRouteReasonSchema = z.enum([
+  "account_unknown",
+  "account_inactive",
+  "no_connection",
+  "connection_paused",
+  "no_destination",
+  "destination_not_configured",
+  "legacy_unconfigured",
+]);
+
+/** Ad account that gets paid leads but has no working Meta route right now. */
+export const metaOrphanRouteAccountSchema = z.object({
+  adAccountId: z.string().min(1),
+  adAccountName: z.string().nullable(),
+  reason: metaOrphanRouteReasonSchema,
+  /** Leads of the last 7 days attributed to this account. */
+  leadCount: z.number().int().nonnegative(),
+  /** Events of the last 7 days already blocked with MissingMetaDestination. */
+  blockedEventCount: z.number().int().nonnegative(),
+  /** Up to 3 campaign names, busiest first. */
+  campaignNames: z.array(z.string()).max(3),
+  campaignCount: z.number().int().nonnegative(),
+});
+
+export const metaOrphanRoutesSchema = z.object({
+  accounts: z.array(metaOrphanRouteAccountSchema),
+  blockedEventCount: z.number().int().nonnegative(),
+});
+
+export const metaRouteSimulationSchema = z.object({
+  /** Accounts whose leads would become blocked by the change (not already). */
+  blockedAccounts: z.array(metaOrphanRouteAccountSchema),
+});
+
 export const metaManualConfigurationSchema = z.object({
   workspaceId: z.string().min(1),
   connectionMode: z.enum(["manual", "oauth"]),
@@ -685,13 +802,26 @@ export const metaManualConfigurationSchema = z.object({
   businessConnections: z.array(metaManualBusinessConnectionSchema),
   destinations: z.array(metaConversionDestinationSchema),
   reportingAccounts: z.array(metaReportingAccountSchema),
+  orphanRoutes: metaOrphanRoutesSchema.optional(),
 });
+
+export type MetaOrphanRouteReasonDto = z.infer<
+  typeof metaOrphanRouteReasonSchema
+>;
+export type MetaOrphanRouteAccountDto = z.infer<
+  typeof metaOrphanRouteAccountSchema
+>;
+export type MetaOrphanRoutesDto = z.infer<typeof metaOrphanRoutesSchema>;
+export type MetaRouteSimulationDto = z.infer<typeof metaRouteSimulationSchema>;
 
 export type IntegrationProvider = z.infer<typeof integrationProviderSchema>;
 export type WhatsappConnectionDto = z.infer<
   typeof whatsappConnectionsSchema
 >[number];
 export type WhatsappConnectionsDto = z.infer<typeof whatsappConnectionsSchema>;
+export type WhatsappInstanceActivityDto = z.infer<
+  typeof whatsappInstanceActivitySchema
+>;
 export type WhatsappConnectionCreateInputDto = z.infer<
   typeof whatsappConnectionCreateInputSchema
 >;
@@ -706,6 +836,15 @@ export type WhatsappConnectionTestResultDto = z.infer<
 >;
 export type WhatsappConnectionWebhookTokenRotateResultDto = z.infer<
   typeof whatsappConnectionWebhookTokenRotateResultSchema
+>;
+export type WahaWebhookManualSetupDto = z.infer<
+  typeof wahaWebhookManualSetupSchema
+>;
+export type WahaWebhookConfigureFailureReason = z.infer<
+  typeof wahaWebhookConfigureFailureReasonSchema
+>;
+export type WhatsappConnectionWebhookConfigureResultDto = z.infer<
+  typeof whatsappConnectionWebhookConfigureResultSchema
 >;
 export type WhatsappConnectionEditMetadataDto = z.infer<
   typeof whatsappConnectionEditMetadataSchema

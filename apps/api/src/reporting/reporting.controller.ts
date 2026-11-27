@@ -16,6 +16,7 @@ import {
   conversionAuditSourceSchema,
   metaBudgetUpdateInputSchema,
   metaEntityStatusUpdateInputSchema,
+  reportCampaignIdsSchema,
   metaWhatsappOverrideInputSchema,
   reportSortSchema,
   type ConversionAuditDeliveryStateDto,
@@ -54,7 +55,9 @@ type ReportDeliveryFilter = "all" | "had_delivery";
 type ReportFilters = {
   businessId?: string;
   adAccountId?: string;
+  adAccountIds?: string[];
   campaignId?: string;
+  campaignIds?: string[];
   adSetId?: string;
   adId?: string;
   nameScope?: ReportNameScope;
@@ -63,6 +66,7 @@ type ReportFilters = {
   delivery?: ReportDeliveryFilter;
   selectedEntityIds?: string[];
   whatsappClassification?: WhatsappClassificationFilter;
+  whatsappInstanceId?: string;
 };
 
 @Controller("reports")
@@ -90,6 +94,7 @@ export class ReportingController {
     @Query("businessId") businessId?: string | string[],
     @Query("adAccountId") adAccountId?: string | string[],
     @Query("campaignId") campaignId?: string | string[],
+    @Query("campaignIds") campaignIds?: string | string[],
     @Query("adSetId") adSetId?: string | string[],
     @Query("adId") adId?: string | string[],
     @Query("nameScope") nameScope?: string | string[],
@@ -98,17 +103,19 @@ export class ReportingController {
     @Query("delivery") delivery?: string | string[],
     @Query("selectedIds") selectedIds?: string | string[],
     @Query("whatsappClassification") whatsappClassification?: string | string[],
+    @Query("whatsappInstanceId") whatsappInstanceId?: string | string[],
     @Query("includeSummary") includeSummary?: string | string[],
     @Query("includeDaily") includeDaily?: string | string[],
     @Query("page") page?: string | string[],
     @Query("pageSize") pageSize?: string | string[],
     @Query("sort") sort?: unknown,
     @Query("dir") dir?: unknown,
+    @Query("adAccountIds") adAccountIds?: string | string[],
   ) {
     const workspace = await this.getCurrentWorkspace(refreshToken);
 
     if (!workspace.permissions.canExportReports) {
-      throw new ForbiddenException("Sem permissao para exportar relatorios");
+      throw new ForbiddenException("Sem permissão para exportar relatórios");
     }
 
     const workspaceId = workspace.id;
@@ -116,7 +123,9 @@ export class ReportingController {
     const filters = this.parseReportFilters({
       businessId,
       adAccountId,
+      adAccountIds,
       campaignId,
+      campaignIds,
       adSetId,
       adId,
       nameScope,
@@ -125,6 +134,7 @@ export class ReportingController {
       delivery,
       selectedIds,
       whatsappClassification,
+      whatsappInstanceId,
     });
     const pagination = this.parseReportPagination(page, pageSize);
     const reportSort = this.parseReportSort(sort, dir);
@@ -139,6 +149,38 @@ export class ReportingController {
       ...(includeDailyComparison ? { includeDaily: true } : {}),
       ...pagination,
       ...reportSort,
+    });
+  }
+
+  @Get("campaign-options")
+  async getCampaignOptions(
+    @AuthToken() refreshToken: string,
+    @Query("since") since?: string,
+    @Query("until") until?: string,
+    @Query("businessId") businessId?: string | string[],
+    @Query("adAccountId") adAccountId?: string | string[],
+    @Query("adAccountIds") adAccountIds?: string | string[],
+  ) {
+    const workspace = await this.getCurrentWorkspace(refreshToken);
+
+    if (!workspace.permissions.canExportReports) {
+      throw new ForbiddenException("Sem permissão para exportar relatórios");
+    }
+
+    const period = this.parseReportPeriod(since, until);
+    const filters = this.parseReportFilters({
+      businessId,
+      adAccountId,
+      adAccountIds,
+    });
+
+    return this.metaReportingService.getCampaignOptions({
+      workspaceId: workspace.id,
+      since: period.since,
+      until: period.until,
+      ...(filters.businessId ? { businessId: filters.businessId } : {}),
+      ...(filters.adAccountId ? { adAccountId: filters.adAccountId } : {}),
+      ...(filters.adAccountIds ? { adAccountIds: filters.adAccountIds } : {}),
     });
   }
 
@@ -159,12 +201,16 @@ export class ReportingController {
     @Query("delivery") delivery?: string | string[],
     @Query("selectedIds") selectedIds?: string | string[],
     @Query("whatsappClassification") whatsappClassification?: string | string[],
+    @Query("adAccountIds") adAccountIds?: string | string[],
+    // Fase 6.3b (nod): the CSV follows the WhatsApp number of the screen.
+    @Query("whatsappInstanceId") whatsappInstanceId?: string | string[],
   ) {
     const workspaceId = await this.getCurrentWorkspaceId(refreshToken);
     const period = this.parseReportPeriod(since, until);
     const filters = this.parseReportFilters({
       businessId,
       adAccountId,
+      adAccountIds,
       campaignId,
       adSetId,
       adId,
@@ -174,6 +220,7 @@ export class ReportingController {
       delivery,
       selectedIds,
       whatsappClassification,
+      whatsappInstanceId,
     });
     const csv = await this.metaReportingService.getCampaignReportCsv({
       workspaceId,
@@ -206,16 +253,19 @@ export class ReportingController {
     @Query("delivery") delivery?: string | string[],
     @Query("selectedIds") selectedIds?: string | string[],
     @Query("whatsappClassification") whatsappClassification?: string | string[],
+    @Query("whatsappInstanceId") whatsappInstanceId?: string | string[],
     @Query("page") page?: string | string[],
     @Query("pageSize") pageSize?: string | string[],
     @Query("sort") sort?: unknown,
     @Query("dir") dir?: unknown,
+    @Query("adAccountIds") adAccountIds?: string | string[],
   ) {
     const workspaceId = await this.getCurrentWorkspaceId(refreshToken);
     const period = this.parseReportPeriod(since, until);
     const filters = this.parseReportFilters({
       businessId,
       adAccountId,
+      adAccountIds,
       campaignId,
       adSetId,
       adId,
@@ -225,6 +275,7 @@ export class ReportingController {
       delivery,
       selectedIds,
       whatsappClassification,
+      whatsappInstanceId,
     });
     const pagination = this.parseReportPagination(page, pageSize);
     const reportSort = this.parseReportSort(sort, dir);
@@ -254,16 +305,19 @@ export class ReportingController {
     @Query("delivery") delivery?: string | string[],
     @Query("selectedIds") selectedIds?: string | string[],
     @Query("whatsappClassification") whatsappClassification?: string | string[],
+    @Query("whatsappInstanceId") whatsappInstanceId?: string | string[],
     @Query("page") page?: string | string[],
     @Query("pageSize") pageSize?: string | string[],
     @Query("sort") sort?: unknown,
     @Query("dir") dir?: unknown,
+    @Query("adAccountIds") adAccountIds?: string | string[],
   ) {
     const workspaceId = await this.getCurrentWorkspaceId(refreshToken);
     const period = this.parseReportPeriod(since, until);
     const filters = this.parseReportFilters({
       businessId,
       adAccountId,
+      adAccountIds,
       campaignId,
       adSetId,
       adId,
@@ -273,6 +327,7 @@ export class ReportingController {
       delivery,
       selectedIds,
       whatsappClassification,
+      whatsappInstanceId,
     });
     const pagination = this.parseReportPagination(page, pageSize);
     const reportSort = this.parseReportSort(sort, dir);
@@ -300,7 +355,7 @@ export class ReportingController {
     const workspace = await this.getCurrentWorkspace(refreshToken);
 
     if (!workspace.permissions.canViewReports) {
-      throw new ForbiddenException("Sem permissao para visualizar relatorios");
+      throw new ForbiddenException("Sem permissão para visualizar relatórios");
     }
 
     const workspaceId = workspace.id;
@@ -315,11 +370,11 @@ export class ReportingController {
       ...(eventNameFilter ? { eventName: eventNameFilter } : {}),
       ...(deliveryState ? { deliveryState } : {}),
       ...(sourceFilter ? { source: sourceFilter } : {}),
-      page: this.parsePositiveInteger(page, 1, "Pagina invalida"),
+      page: this.parsePositiveInteger(page, 1, "Página inválida"),
       pageSize: this.parsePositiveInteger(
         pageSize,
         25,
-        "Tamanho de pagina invalido",
+        "Tamanho de página inválido",
         100,
       ),
     });
@@ -329,6 +384,9 @@ export class ReportingController {
       events: report.events.map((event) => ({
         ...event,
         canRetry: event.canRetry && this.canRetryMetaEvent(workspace),
+        canRetryRejected:
+          event.canRetryRejected &&
+          this.canRetryRejectedMetaEvent(workspace),
       })),
     };
   }
@@ -341,7 +399,7 @@ export class ReportingController {
     const workspace = await this.getCurrentWorkspace(refreshToken);
 
     if (!workspace.permissions.canViewReports) {
-      throw new ForbiddenException("Sem permissao para visualizar relatorios");
+      throw new ForbiddenException("Sem permissão para visualizar relatórios");
     }
 
     const detail =
@@ -353,6 +411,13 @@ export class ReportingController {
     return {
       ...detail,
       canRetry: detail.canRetry && this.canRetryMetaEvent(workspace),
+      canRetryRejected:
+        detail.canRetryRejected && this.canRetryRejectedMetaEvent(workspace),
+      // "Valor corrigido (antes R$ X)" is an operator detail (backoffice).
+      valueCorrection:
+        workspace.accessMode === "platform_support"
+          ? (detail.valueCorrection ?? null)
+          : null,
     };
   }
 
@@ -384,6 +449,79 @@ export class ReportingController {
         allowConfigurationBlocked: true,
         requesterLabel: "pelo owner do workspace",
       },
+    );
+  }
+
+  /**
+   * "Reenviar recusados" (1.3.1), um evento: recusa da Meta com causa
+   * corrigível (100, 10, 200-299 ou recusa antiga sem código), dentro dos 7
+   * dias. Owner ou admin. Escrita: 423 com a licença bloqueada (guard).
+   */
+  @Post("conversions/audit/:eventId/retry-rejected")
+  async retryRejectedConversionEventAudit(
+    @AuthToken() refreshToken: string,
+    @Param("eventId") eventId: string,
+    @Body() body?: { conversionDestinationId?: unknown },
+  ) {
+    const { authenticated, workspace } =
+      await this.getCurrentWorkspaceContext(refreshToken);
+
+    if (!this.canRetryRejectedMetaEvent(workspace)) {
+      throw new ForbiddenException(
+        "Somente o owner ou um administrador pode reenviar eventos recusados",
+      );
+    }
+
+    return this.diagnosticsService.retryRejectedConversionEvent(
+      eventId,
+      { reason: "Reenvio manual de evento recusado pela Meta" },
+      this.rejectedRetryContext(workspace, authenticated.user.id),
+      typeof body?.conversionDestinationId === "string" &&
+        body.conversionDestinationId.trim()
+        ? { conversionDestinationId: body.conversionDestinationId.trim() }
+        : {},
+    );
+  }
+
+  /** "Reenviar recusados" em lote, com os filtros da tela (até 500). */
+  @Post("conversions/audit/retry-rejected")
+  async retryRejectedConversionEventsAudit(
+    @AuthToken() refreshToken: string,
+    @Query("since") since?: string,
+    @Query("until") until?: string,
+    @Query("eventName") eventName?: string | string[],
+    @Query("status") status?: string | string[],
+    @Query("source") source?: string | string[],
+  ) {
+    const { authenticated, workspace } =
+      await this.getCurrentWorkspaceContext(refreshToken);
+
+    if (!this.canRetryRejectedMetaEvent(workspace)) {
+      throw new ForbiddenException(
+        "Somente o owner ou um administrador pode reenviar eventos recusados",
+      );
+    }
+
+    const period = this.parseReportPeriod(since, until);
+    const eventNameFilter = this.trimOptional(eventName);
+    const deliveryState = this.parseConversionAuditStatus(status);
+    const sourceFilter = this.parseConversionAuditSource(source);
+    const eventIds =
+      await this.metaReportingService.getRejectedConversionEventRetryIds({
+        workspaceId: workspace.id,
+        ...period,
+        ...(eventNameFilter ? { eventName: eventNameFilter } : {}),
+        ...(deliveryState ? { deliveryState } : {}),
+        ...(sourceFilter ? { source: sourceFilter } : {}),
+      });
+
+    return this.diagnosticsService.retryRejectedConversionEvents(
+      eventIds,
+      {
+        reason:
+          "Reenvio manual de eventos recusados pela Meta depois de corrigir a causa",
+      },
+      this.rejectedRetryContext(workspace, authenticated.user.id),
     );
   }
 
@@ -420,7 +558,10 @@ export class ReportingController {
 
     return this.diagnosticsService.retryBlockedConversionEvents(
       eventIds,
-      { reason: "Reenvio manual de eventos Meta bloqueados por configuracao" },
+      {
+        reason:
+          "Reenvio manual de eventos Meta bloqueados por configuração ou falha de login da Meta",
+      },
       {
         workspaceId: workspace.id,
         actorUserId: authenticated.user.id,
@@ -443,14 +584,19 @@ export class ReportingController {
     const period = this.parseReportPeriod(since, until);
 
     if (!workspace.permissions.canManageIntegrations) {
-      throw new ForbiddenException("Sem permissao para sincronizar relatorios");
+      throw new ForbiddenException("Sem permissão para sincronizar relatórios");
     }
 
-    return this.metaReportSyncQueueService.enqueueWorkspaceSync({
-      workspaceId: workspace.id,
-      since: period.since as string,
-      until: period.until as string,
-    });
+    // Manual/post-reconnect trigger: replaces a finished job with the same
+    // dedupe id; a still-pending one is reported as already_queued.
+    return this.metaReportSyncQueueService.enqueueWorkspaceSync(
+      {
+        workspaceId: workspace.id,
+        since: period.since as string,
+        until: period.until as string,
+      },
+      "manual",
+    );
   }
 
   @Get("meta/initial-sync-period")
@@ -458,7 +604,7 @@ export class ReportingController {
     const workspace = await this.getCurrentWorkspace(refreshToken);
 
     if (!workspace.permissions.canManageIntegrations) {
-      throw new ForbiddenException("Sem permissao para sincronizar relatorios");
+      throw new ForbiddenException("Sem permissão para sincronizar relatórios");
     }
 
     return this.metaInitialSyncPeriodService.resolve({
@@ -481,7 +627,7 @@ export class ReportingController {
     const parsed = metaEntityStatusUpdateInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException("Payload inválido");
     }
 
     const { authenticated, workspace } =
@@ -506,7 +652,7 @@ export class ReportingController {
     const parsed = metaBudgetUpdateInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException("Payload inválido");
     }
 
     const { authenticated, workspace } =
@@ -531,7 +677,7 @@ export class ReportingController {
     const parsed = metaWhatsappOverrideInputSchema.safeParse(body);
 
     if (!parsed.success) {
-      throw new BadRequestException("Payload invalido");
+      throw new BadRequestException("Payload inválido");
     }
 
     const { authenticated, workspace } =
@@ -552,7 +698,7 @@ export class ReportingController {
     const workspace = await this.getCurrentWorkspace(refreshToken);
 
     if (!workspace.permissions.canViewReports) {
-      throw new ForbiddenException("Sem permissao para visualizar relatorios");
+      throw new ForbiddenException("Sem permissão para visualizar relatórios");
     }
 
     return workspace.id;
@@ -569,6 +715,35 @@ export class ReportingController {
     const workspace = this.workspacesService.getCurrentWorkspace(authenticated);
 
     return { authenticated, workspace };
+  }
+
+  /** "Reenviar recusados": owner ou admin (e o platform_owner em suporte). */
+  private canRetryRejectedMetaEvent(
+    workspace: ReturnType<WorkspacesService["getCurrentWorkspace"]>,
+  ): boolean {
+    if (workspace.accessMode === "platform_support") {
+      return workspace.platformRole === "platform_owner";
+    }
+
+    return workspace.role === "owner" || workspace.role === "admin";
+  }
+
+  private rejectedRetryContext(
+    workspace: ReturnType<WorkspacesService["getCurrentWorkspace"]>,
+    actorUserId: string,
+  ) {
+    return {
+      workspaceId: workspace.id,
+      actorUserId,
+      actorType:
+        workspace.accessMode === "platform_support"
+          ? "platform_owner"
+          : workspace.role === "owner"
+            ? "workspace_owner"
+            : "workspace_admin",
+      requesterLabel:
+        workspace.role === "owner" ? "pelo owner do workspace" : "por um administrador do workspace",
+    };
   }
 
   private canRetryMetaEvent(
@@ -605,16 +780,16 @@ export class ReportingController {
       return {
         since: this.defaultSince(),
         until: this.defaultUntil(),
-        rangeLabel: "Ultimos 7 dias",
+        rangeLabel: "Últimos 7 dias",
       };
     }
 
     if (!this.isDateOnly(since) || !this.isDateOnly(until)) {
-      throw new BadRequestException("Periodo invalido");
+      throw new BadRequestException("Período inválido");
     }
 
     if (since > until) {
-      throw new BadRequestException("Periodo invalido");
+      throw new BadRequestException("Período inválido");
     }
 
     return {
@@ -633,11 +808,11 @@ export class ReportingController {
     }
 
     return {
-      page: this.parsePositiveInteger(page, 1, "Pagina invalida"),
+      page: this.parsePositiveInteger(page, 1, "Página inválida"),
       pageSize: this.parsePositiveInteger(
         pageSize,
         10,
-        "Tamanho de pagina invalido",
+        "Tamanho de página inválido",
         100,
       ),
     };
@@ -651,13 +826,13 @@ export class ReportingController {
       (sort !== undefined && typeof sort !== "string") ||
       (dir !== undefined && typeof dir !== "string")
     ) {
-      throw new BadRequestException("Ordenacao de relatorio invalida");
+      throw new BadRequestException("Ordenação de relatório inválida");
     }
 
     if (!sort) {
       if (dir) {
         throw new BadRequestException(
-          "Direcao de ordenacao exige campo de ordenacao",
+          "Direção de ordenação exige campo de ordenação",
         );
       }
 
@@ -670,7 +845,7 @@ export class ReportingController {
     });
 
     if (!parsed.success) {
-      throw new BadRequestException("Ordenacao de relatorio invalida");
+      throw new BadRequestException("Ordenação de relatório inválida");
     }
 
     return { sort: parsed.data };
@@ -683,7 +858,7 @@ export class ReportingController {
     max?: number,
   ): number {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de relatorio invalido");
+      throw new BadRequestException("Filtro de relatório inválido");
     }
 
     if (value === undefined || value === "") {
@@ -701,7 +876,7 @@ export class ReportingController {
 
   private parseBooleanFlag(value?: string | string[]): boolean {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de relatorio invalido");
+      throw new BadRequestException("Filtro de relatório inválido");
     }
 
     return value === "true";
@@ -719,7 +894,7 @@ export class ReportingController {
     const result = conversionAuditDeliveryStateSchema.safeParse(parsed);
 
     if (!result.success) {
-      throw new BadRequestException("Status de auditoria invalido");
+      throw new BadRequestException("Status de auditoria inválido");
     }
 
     return result.data;
@@ -737,7 +912,7 @@ export class ReportingController {
     const result = conversionAuditSourceSchema.safeParse(parsed);
 
     if (!result.success) {
-      throw new BadRequestException("Origem de auditoria invalida");
+      throw new BadRequestException("Origem de auditoria inválida");
     }
 
     return result.data;
@@ -746,7 +921,9 @@ export class ReportingController {
   private parseReportFilters(input: {
     businessId?: string | string[];
     adAccountId?: string | string[];
+    adAccountIds?: string | string[];
     campaignId?: string | string[];
+    campaignIds?: string | string[];
     adSetId?: string | string[];
     adId?: string | string[];
     nameScope?: string | string[];
@@ -755,11 +932,14 @@ export class ReportingController {
     delivery?: string | string[];
     selectedIds?: string | string[];
     whatsappClassification?: string | string[];
+    whatsappInstanceId?: string | string[];
   }): ReportFilters {
     const filters: ReportFilters = {};
     const businessId = this.trimOptional(input.businessId);
     const adAccountId = this.trimOptional(input.adAccountId);
+    const adAccountIds = this.parseAdAccountIds(input.adAccountIds);
     const campaignId = this.trimOptional(input.campaignId);
+    const campaignIds = this.parseCampaignIds(input.campaignIds, campaignId);
     const adSetId = this.trimOptional(input.adSetId);
     const adId = this.trimOptional(input.adId);
     const nameContains = this.trimOptional(input.nameContains);
@@ -770,6 +950,9 @@ export class ReportingController {
     const whatsappClassification = this.parseWhatsappClassificationFilter(
       input.whatsappClassification,
     );
+    const whatsappInstanceId = this.parseWhatsappInstanceId(
+      input.whatsappInstanceId,
+    );
 
     if (businessId) {
       filters.businessId = businessId;
@@ -779,8 +962,18 @@ export class ReportingController {
       filters.adAccountId = adAccountId;
     }
 
-    if (campaignId) {
+    if (adAccountIds.length > 0) {
+      filters.adAccountIds = adAccountIds;
+    }
+
+    // campaignId is retained for legacy callers. When campaignIds is present,
+    // both sources are merged and deduplicated before the 10-campaign limit.
+    if (input.campaignIds === undefined && campaignId) {
       filters.campaignId = campaignId;
+    }
+
+    if (input.campaignIds !== undefined && campaignIds.length > 0) {
+      filters.campaignIds = campaignIds;
     }
 
     if (adSetId) {
@@ -812,17 +1005,83 @@ export class ReportingController {
       filters.whatsappClassification = whatsappClassification;
     }
 
+    if (whatsappInstanceId) {
+      filters.whatsappInstanceId = whatsappInstanceId;
+    }
+
     return filters;
+  }
+
+  /**
+   * `adAccountIds=act_1,act_2` (or the parameter repeated): several ad
+   * accounts. Combined with `adAccountId` when both are sent.
+   */
+  private parseAdAccountIds(value: string | string[] | undefined): string[] {
+    const ids = [
+      ...new Set(
+        (Array.isArray(value) ? value : value === undefined ? [] : [value])
+          .flatMap((item) => String(item).split(","))
+          .map((item) => item.trim())
+          .filter(Boolean),
+      ),
+    ];
+
+    if (ids.length > 50 || ids.some((id) => id.length > 120)) {
+      throw new BadRequestException("Filtro adAccountIds inválido");
+    }
+
+    return ids;
+  }
+
+  private parseCampaignIds(
+    value: string | string[] | undefined,
+    legacyCampaignId?: string,
+  ): string[] {
+    if (Array.isArray(value)) {
+      throw new BadRequestException("Filtro campaignIds inválido");
+    }
+
+    const ids = [
+      ...(legacyCampaignId ? [legacyCampaignId] : []),
+      ...(value === undefined
+        ? []
+        : value
+            .split(",")
+            .map((campaignId) => campaignId.trim())
+            .filter(Boolean)),
+    ];
+    const uniqueIds = [...new Set(ids)];
+    const parsed = reportCampaignIdsSchema.safeParse(uniqueIds);
+
+    if (!parsed.success) {
+      throw new BadRequestException(
+        "No máximo 10 campanhas podem ser selecionadas",
+      );
+    }
+
+    return parsed.data;
   }
 
   private trimOptional(value?: string | string[]): string | undefined {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de relatorio invalido");
+      throw new BadRequestException("Filtro de relatório inválido");
     }
 
     const trimmed = value?.trim();
 
     return trimmed ? trimmed : undefined;
+  }
+
+  private parseWhatsappInstanceId(
+    value?: string | string[],
+  ): string | undefined {
+    const parsed = this.trimOptional(value);
+
+    if (value !== undefined && !parsed) {
+      throw new BadRequestException("Instância WhatsApp inválida");
+    }
+
+    return parsed;
   }
 
   private isWhatsappClassificationFilter(
@@ -847,7 +1106,7 @@ export class ReportingController {
     value?: string | string[],
   ): ReportNameScope | undefined {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de relatorio invalido");
+      throw new BadRequestException("Filtro de relatório inválido");
     }
 
     const trimmed = value?.trim();
@@ -860,14 +1119,14 @@ export class ReportingController {
       return trimmed;
     }
 
-    throw new BadRequestException("Filtro de nome invalido");
+    throw new BadRequestException("Filtro de nome inválido");
   }
 
   private parseStatusFilter(
     value?: string | string[],
   ): ReportStatusFilter | undefined {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de relatorio invalido");
+      throw new BadRequestException("Filtro de relatório inválido");
     }
 
     const trimmed = value?.trim();
@@ -880,14 +1139,14 @@ export class ReportingController {
       return trimmed;
     }
 
-    throw new BadRequestException("Filtro de status invalido");
+    throw new BadRequestException("Filtro de status inválido");
   }
 
   private parseDeliveryFilter(
     value?: string | string[],
   ): ReportDeliveryFilter | undefined {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de relatorio invalido");
+      throw new BadRequestException("Filtro de relatório inválido");
     }
 
     const trimmed = value?.trim();
@@ -900,12 +1159,12 @@ export class ReportingController {
       return trimmed;
     }
 
-    throw new BadRequestException("Filtro de veiculacao invalido");
+    throw new BadRequestException("Filtro de veiculação inválido");
   }
 
   private parseSelectedEntityIds(value?: string | string[]): string[] {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de selecao invalido");
+      throw new BadRequestException("Filtro de seleção inválido");
     }
 
     const ids = [
@@ -921,7 +1180,7 @@ export class ReportingController {
       ids.length > 200 ||
       ids.some((id) => id.length > 200 || !/^[A-Za-z0-9_.:-]+$/.test(id))
     ) {
-      throw new BadRequestException("Filtro de selecao invalido");
+      throw new BadRequestException("Filtro de seleção inválido");
     }
 
     return ids;
@@ -931,7 +1190,7 @@ export class ReportingController {
     value?: string | string[],
   ): WhatsappClassificationFilter | undefined {
     if (Array.isArray(value)) {
-      throw new BadRequestException("Filtro de relatorio invalido");
+      throw new BadRequestException("Filtro de relatório inválido");
     }
 
     const trimmed = value?.trim();
@@ -944,7 +1203,7 @@ export class ReportingController {
       return trimmed;
     }
 
-    throw new BadRequestException("Filtro de classificacao invalido");
+    throw new BadRequestException("Filtro de classificação inválido");
   }
 
   private isDateOnly(value?: string): value is string {

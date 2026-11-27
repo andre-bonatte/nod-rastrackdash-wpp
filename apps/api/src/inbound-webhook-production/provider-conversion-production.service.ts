@@ -16,14 +16,25 @@ import {
   lockUnnichatMetaPolicy,
 } from "../inbound-webhooks/inbound-webhook-effective-meta-routing";
 import { resolveCtwaLeadProof } from "../conversion-rules/ctwa-lead-proof";
+import { leadSubmittedRuleOverrideEnabled } from "../conversion-rules/lead-submitted-rule-override";
 import { CTWA_SEND_SKIPPED_ERROR_CODE } from "../conversion-events/conversion-event-retry";
 import { createHash } from "node:crypto";
 import { resolvePurchaseChannels } from "../conversion-rules/provider-purchase-routing";
 import { buildProviderPurchaseIdentity } from "../conversion-rules/provider-purchase-identity";
 import {
-  parsePaytSaleEventV1,
   PAYT_SALE_EVENT_NAMES,
+  PAYT_VALUE_CORRECTION_REASON,
+  paytLegacyTotalPriceCents,
 } from "../inbound-webhooks/providers/payt/payt-automation-v1.parser";
+import {
+  isSalesPlatformProvider,
+  parseSaleEventV1,
+  saleCapiCustomData,
+  saleProductFilterMatches,
+  salesPlatformOf,
+  type SalesPlatformProvider,
+} from "../inbound-webhooks/providers/sales-platform-sale";
+import { YAMPI_CAPI_VALUE_TOLERANCE_CENTS } from "../inbound-webhooks/providers/yampi/yampi-automation-v1.parser";
 import { Prisma } from "@prisma/client";
 import {
   conversionEventCarriesValue,
@@ -32,7 +43,10 @@ import {
   authorizedCtwaDestinationSchema,
   conversionEventNameSchema,
   conversionEventRequiresValue,
+  isWebhookFamilyProvider,
+  normalizeCurrencyCode,
   providerConversionDecisionSchema,
+  type ConversionEventCustomDataDto,
   type ConversionEventNameDto,
   type ProviderConversionDecisionDto,
   type ProviderConversionTechnicalDeliveryStateDto,
@@ -67,6 +81,7 @@ import {
   hashPhoneIdentityVariants,
 } from "../common/phone/phone-identity";
 import { PrismaService } from "../common/prisma/prisma.service";
+import { loadWorkspaceConversionCurrency } from "../currency/workspace-currency";
 import { ConversionEventsQueueService } from "../common/queue/conversion-events-queue.service";
 import type { ProviderConversionProductionJobPayload } from "../common/queue/queue.constants";
 import { RUNTIME_ENV, type RuntimeEnv } from "../common/runtime/runtime.module";
@@ -77,15 +92,32 @@ import {
   providerMessageAuthorAllowed,
 } from "../conversion-rules/structured-catalog-message.parser";
 import { ConversionEventsService } from "../conversion-events/conversion-events.service";
+import {
+  findPriorLeadLifetimeConversion,
+  isLeadLifetimeEvent,
+  leadLifetimeMetaEventId,
+  lockLeadConversionIdentity,
+  resolveLeadConversionIdentity,
+} from "../conversion-events/lead-lifetime-conversion-guard";
+import {
+  findManualPurchaseForOrder,
+  findRecentManualSameEvent,
+  LEAD_EVENT_REGISTERED_MANUALLY,
+  manualOrderKey,
+  PURCHASE_REGISTERED_MANUALLY,
+} from "../leads/manual-conversion-purchase";
 import { InboundWebhookMetaRouteReaderService } from "../inbound-webhooks/inbound-webhook-meta-route-reader.service";
 import { InboundWebhookPayloadEncryptionService } from "../inbound-webhooks/inbound-webhook-payload-encryption.service";
 import {
   providerRuleCoversChannel,
+  providerRuleScope,
+  providerRuleSpansProviderConnections,
   resolveProviderRuleScopeChannelIds,
 } from "../conversion-rules/provider-rule-scope";
 import { inboundWebhookParserContext } from "../inbound-webhooks/providers/inbound-webhook-parser";
 import type { ParsedInboundWebhookEvent } from "../inbound-webhooks/providers/inbound-webhook-parser";
 import { InboundWebhookParserRegistry } from "../inbound-webhooks/providers/inbound-webhook-parser.registry";
+import { isBridgedWhatsappProvider } from "../inbound-webhooks/bridged-whatsapp-providers";
 import {
   parseUmblerAutomationV1,
   type ParsedUmblerAutomationV1,
@@ -96,16 +128,41 @@ import {
   type ParsedUnnichatAutomationV1,
   UNNICHAT_AUTOMATION_V1_PARSER_VERSION,
 } from "../inbound-webhooks/providers/unnichat/unnichat-automation-v1.parser";
+import {
+  GOHIGHLEVEL_AUTOMATION_V1_PARSER_VERSION,
+  parseGoHighLevelAutomationV1,
+  type ParsedGoHighLevelAutomationV1,
+} from "../inbound-webhooks/providers/gohighlevel/gohighlevel-automation-v1.parser";
+import {
+  GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION,
+  parseGoHighLevelAutomationV2,
+} from "../inbound-webhooks/providers/gohighlevel/gohighlevel-automation-v2.parser";
+import { isCtwaEntryAutomationProvider } from "../inbound-webhooks/providers/provider-automation-providers";
+import { ROICHAT_PURCHASE_REPEATED_REASON } from "../inbound-webhooks/providers/roichat/roichat-automation-v1.parser";
+import { type ParsedWebhookRuleAutomation } from "../inbound-webhooks/providers/webhook/webhook-automation-v1.parser";
+import {
+  parseWebhookFamilyForRule,
+  webhookFamilyParserVersion,
+} from "../inbound-webhooks/providers/webhook/webhook-family";
+import {
+  WEBHOOK_EVENT_REPEATED_REASON,
+  webhookAutomationConversionIdentity,
+} from "../conversion-rules/webhook-purchase-dedupe";
 
-/** Automation callbacks re-parsed at production time (Umbler, Unnichat). */
+/** Automation callbacks re-parsed at production time (Umbler, Unnichat, GoHighLevel, Webhook / n8n). */
 type ParsedAutomationForProduction =
   | ParsedUmblerAutomationV1
   | (ParsedUnnichatAutomationV1 & {
       provider: "unnichat";
       automation: "crm_movement";
       eventName: ConversionEventNameDto;
-    });
-
+    })
+  | (ParsedGoHighLevelAutomationV1 & {
+      provider: "gohighlevel";
+      automation: "crm_movement";
+      eventName: ConversionEventNameDto;
+    })
+  | ParsedWebhookRuleAutomation;
 const PURCHASE_DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const terminalStatuses = new Set(["materialized", "duplicate", "blocked"]);
 const executionInclude = {
@@ -127,7 +184,21 @@ const executionInclude = {
     },
   },
   sourceDelivery: true,
-  channel: { include: { connection: { select: { provider: true } } } },
+  channel: {
+    include: {
+      connection: {
+        select: {
+          provider: true,
+          // Gate of Umbler/Unnichat rules for all numbers (any connection).
+          status: true,
+          removedAt: true,
+          parserRelease: {
+            select: { provider: true, version: true, status: true },
+          },
+        },
+      },
+    },
+  },
   purchaseReview: {
     include: {
       items: { orderBy: { position: "asc" } },
@@ -145,6 +216,62 @@ type ExecutionRecord = Prisma.ProviderConversionRuleExecutionGetPayload<{
  * ("specific_numbers", exactly the historical check) or a channel whose
  * provider supports the rule origin ("all_numbers", evaluated live).
  */
+/**
+ * Fase 5.3 (SaaS 73a9a56): Meta identity of an Unnichat automation
+ * conversion, derived from the business fact (not the execution), so the
+ * same callback evaluated by two rules (old per-rule URL + per-event URL
+ * routed to another rule) becomes ONE conversion. Lifetime events
+ * (QualifiedLead...): once per lead and click. Others (Purchase...): once per
+ * callback occurrence. Events already sent keep their historical ids.
+ */
+export type AutomationIdentityInput = {
+  workspaceId: string;
+  eventName: string;
+  dedupeMode: "lifetime" | "rolling_window";
+  leadId: string;
+  ctwaClid: string;
+  occurrenceKey: string;
+};
+
+/** Providers whose automation conversions carry a business identity. */
+export const AUTOMATION_IDENTITY_PROVIDERS = ["unnichat", "umbler"] as const;
+export type AutomationIdentityProvider =
+  (typeof AUTOMATION_IDENTITY_PROVIDERS)[number];
+
+/**
+ * Same identity for Umbler (Fase 5.3 review): its occurrence key also comes
+ * only from the callback body (conversation + automation), so the same
+ * callback through the old per-rule URL and the per-event URL, evaluated by
+ * two rules, is one conversion.
+ */
+export function automationConversionIdentity(
+  provider: AutomationIdentityProvider,
+  input: AutomationIdentityInput,
+): string {
+  const namespace = `${provider}-automation-v1`;
+  return createHash("sha256")
+    .update(
+      JSON.stringify(
+        input.dedupeMode === "lifetime"
+          ? [
+              namespace,
+              input.workspaceId,
+              input.eventName,
+              input.leadId,
+              input.ctwaClid,
+            ]
+          : [namespace, input.workspaceId, input.eventName, input.occurrenceKey],
+      ),
+    )
+    .digest("hex");
+}
+
+export function unnichatAutomationConversionIdentity(
+  input: AutomationIdentityInput,
+): string {
+  return automationConversionIdentity("unnichat", input);
+}
+
 function executionChannelInRuleScope(execution: ExecutionRecord): boolean {
   if (!execution.channelId) return false;
   return providerRuleCoversChannel(execution.providerRule, {
@@ -545,6 +672,14 @@ export class ProviderConversionProductionService
           where: {
             id: { not: execution.id },
             workspaceId: execution.workspaceId,
+            // #84: the dedupe is local to the number (and connection) that
+            // observed the fact; once-per-lead events across numbers are the
+            // lead-lifetime guard's job (#153).
+            channelId: execution.channelId,
+            leadId: lead.id,
+            sourceDelivery: {
+              connectionId: execution.sourceDelivery.connectionId,
+            },
             contactIdentityHash: lead.phoneHash,
             status: "materialized",
             occurredAt: {
@@ -561,13 +696,33 @@ export class ProviderConversionProductionService
           },
           select: { id: true },
         });
+      // Tarefa 21 (decision 1b): the operator already registered this
+      // Purchase manually for the lead within 24h (same lock key as manual).
+      const manualSameEvent = duplicate
+        ? null
+        : await findRecentManualSameEvent(transaction, {
+            workspaceId: execution.workspaceId,
+            leadIds: (
+              await resolveLeadConversionIdentity(
+                transaction,
+                execution.workspaceId,
+                lead.id,
+              )
+            ).leadIds,
+            eventName: "Purchase",
+            occurredAt: execution.occurredAt,
+            conversionDestinationId: route.conversionDestinationId,
+          });
 
-      if (duplicate) {
+      if (duplicate || manualSameEvent) {
+        const reasonCode = duplicate
+          ? "purchase_within_24h"
+          : LEAD_EVENT_REGISTERED_MANUALLY;
         await transaction.providerConversionRuleExecution.update({
           where: { id: execution.id },
           data: {
             status: "duplicate",
-            reasonCode: "purchase_within_24h",
+            reasonCode,
             leadId: lead.id,
             processedAt: new Date(),
           },
@@ -577,7 +732,7 @@ export class ProviderConversionProductionService
             where: { id: execution.purchaseReview.id },
             data: {
               status: "duplicate",
-              reasonCode: "purchase_within_24h",
+              reasonCode,
               leadWorkspaceId: execution.workspaceId,
               leadId: lead.id,
               decidedAt: new Date(),
@@ -691,7 +846,12 @@ export class ProviderConversionProductionService
     // only "required" events are refused when the frozen decision has none.
     const requiresValue = conversionEventRequiresValue(eventName);
     const carriesValue = conversionEventCarriesValue(eventName);
-    const valueCents = carriesValue ? decision.conversion.valueCents : null;
+    // A Payt decision frozen before the "value without installment interest"
+    // fix carries total_price: it travels with the corrected value re-read
+    // from the same preserved postback (identity and dedupe are unchanged).
+    const valueCents = carriesValue
+      ? (purchaseContext?.correctedValueCents ?? decision.conversion.valueCents)
+      : null;
     const currency = carriesValue ? decision.conversion.currency : null;
 
     if (
@@ -704,13 +864,16 @@ export class ProviderConversionProductionService
     }
 
     // CTWA lead with ctwa_clid and no known ad (authorized page/pixel proof),
-    // exactly as in the SaaS: sale callbacks (Payt) may use the proof as the
-    // fallback of an ad lead; Unnichat automations only for a no-ad lead.
-    // Every other provider keeps requiring a known ad.
+    // exactly as in the SaaS: sale callbacks (Payt, Braip) may use the proof
+    // as the fallback of an ad lead; Unnichat automations only for a no-ad
+    // lead. Every other provider keeps requiring a known ad.
     let ctwaProof =
-      occurrence.provider === "payt"
+      isSalesPlatformProvider(occurrence.provider)
         ? (lead.ctwaDestination ?? purchaseContext?.ctwaProof)
-        : occurrence.provider === CTWA_DESTINATION_PROVIDER && !lead.adId
+        : // Webhook / n8n and XMAX CRM: the verified entry of any lead, like a sale.
+          isWebhookFamilyProvider(occurrence.provider) ||
+            // Unnichat and GoHighLevel (same model): only a no-ad lead.
+            (isCtwaEntryAutomationProvider(occurrence.provider) && !lead.adId)
           ? lead.ctwaDestination
           : undefined;
     // No ctwa_clid, nothing is sent: the resolved lead always carries it and a
@@ -759,7 +922,7 @@ export class ProviderConversionProductionService
           throw error;
         // Decisions frozen before the CTWA fallback carry no proof: verify it
         // live for Payt (same rules as the paid-lead resolver).
-        if (!ctwaProof && occurrence.provider === "payt")
+        if (!ctwaProof && isSalesPlatformProvider(occurrence.provider))
           ctwaProof = await this.livePaytCtwaProof(execution, lead);
         if (!ctwaProof) throw error;
         adRoute = {
@@ -777,7 +940,11 @@ export class ProviderConversionProductionService
         Boolean(adRoute.adAccountId) &&
         Boolean(adRoute.businessConnectionId) &&
         Boolean(adRoute.conversionDestinationId);
-      if (!adRouteResolved && !ctwaProof && occurrence.provider === "payt")
+      if (
+        !adRouteResolved &&
+        !ctwaProof &&
+        isSalesPlatformProvider(occurrence.provider)
+      )
         ctwaProof = await this.livePaytCtwaProof(execution, lead);
       if (!adRouteResolved && ctwaProof) {
         ctwaDestination = ctwaProof;
@@ -797,6 +964,7 @@ export class ProviderConversionProductionService
       );
     }
 
+    const conversionDestinationId: string = route.conversionDestinationId;
     const dedupePolicy = occurrence.businessDedupePolicy;
     const lock = this.lockKeys(
       execution.workspaceId,
@@ -859,15 +1027,37 @@ export class ProviderConversionProductionService
         ) AS "lockAcquired"
       `;
 
-      if (purchaseKey) {
+      if (purchaseKey || !isLeadLifetimeEvent(eventName)) {
         // Keep the customer/event lock as well as the merchant/order lock:
         // distinct orders count independently while customer history remains serialized.
+        // Tarefa 21: +-24h events take it too, the same key the manual
+        // conversion takes (purchaseCustomerLockKeys), so both serialize.
         const phoneLock = this.lockKeys(
           execution.workspaceId,
           lead.phoneHash,
           eventName,
         );
         await transaction.$queryRaw`SELECT pg_advisory_xact_lock(CAST(${phoneLock.first} AS integer), CAST(${phoneLock.second} AS integer))::text`;
+      }
+      // Once-per-lead events: the business scope lock above is per number;
+      // serialize the same lead identity + event across every number and the
+      // CTWA entry too (lock taken last). Purchases and +-24h events keep
+      // their per-number / per-order dedupe only.
+      const lifetimeIdentity =
+        !purchaseKey && isLeadLifetimeEvent(eventName)
+          ? await resolveLeadConversionIdentity(
+              transaction,
+              execution.workspaceId,
+              lead.id,
+            )
+          : null;
+      if (lifetimeIdentity) {
+        await lockLeadConversionIdentity(
+          transaction,
+          execution.workspaceId,
+          lifetimeIdentity,
+          eventName,
+        );
       }
 
       const current =
@@ -907,12 +1097,33 @@ export class ProviderConversionProductionService
         {
           id: { not: execution.id },
           workspaceId: execution.workspaceId,
+          // #84: per number (and connection), like the decision scope key.
+          channelId: execution.channelId,
+          leadId: lead.id,
+          sourceDelivery: {
+            connectionId: execution.sourceDelivery.connectionId,
+          },
           status: "materialized",
           OR: [
             {
               providerDecision: {
                 is: {
                   businessDedupeScopeKey: dedupePolicy.scopeKey,
+                },
+              },
+            },
+            // nod upgrade bridge: decisions frozen before #84 carry the old
+            // workspace-wide key (event:workspace:lead). The filters above
+            // already restrict it to this number and lead, so a repeat on
+            // the same number across the update is still a duplicate.
+            {
+              providerDecision: {
+                is: {
+                  businessDedupeScopeKey: [
+                    eventName,
+                    execution.workspaceId,
+                    lead.id,
+                  ].join(":"),
                 },
               },
             },
@@ -951,7 +1162,7 @@ export class ProviderConversionProductionService
             },
           })
         : null;
-      const duplicate = purchaseKey
+      const sameNumberDuplicate = purchaseKey
         ? purchaseClaim
           ? { id: purchaseClaim.winnerExecutionId }
           : null
@@ -959,13 +1170,121 @@ export class ProviderConversionProductionService
             where: duplicateWhere,
             select: { id: true },
           });
+      // Fase 5.3: an Unnichat automation event may reach two rules (old
+      // per-rule URL + per-event URL routed to another rule). Its Meta
+      // identity comes from the business fact, so both resolve to ONE
+      // conversion (the second one is a dedupe hit, never a second send).
+      const automationIdentity =
+        !purchaseKey &&
+        (AUTOMATION_IDENTITY_PROVIDERS as readonly string[]).includes(
+          occurrence.provider,
+        ) &&
+        decision.rule.triggerType === "provider_automation" &&
+        lead.ctwaClid
+          ? automationConversionIdentity(
+              occurrence.provider as AutomationIdentityProvider,
+              {
+                workspaceId: execution.workspaceId,
+                eventName,
+                dedupeMode: dedupePolicy.mode,
+                leadId: lead.id,
+                ctwaClid: lead.ctwaClid,
+                occurrenceKey: occurrence.occurrenceKey,
+              },
+            )
+          : null;
+      // Webhook / n8n, window events: identity of the occurrence (the same
+      // message_id is the same event_id at Meta, whatever the execution).
+      const webhookIdentity =
+        !purchaseKey &&
+        isWebhookFamilyProvider(occurrence.provider) &&
+        dedupePolicy.mode === "rolling_window"
+          ? webhookAutomationConversionIdentity({
+              workspaceId: execution.workspaceId,
+              eventName,
+              occurrenceKey: occurrence.occurrenceKey,
+            })
+          : null;
+      const dedupeKey =
+        purchaseKey ??
+        (automationIdentity
+          ? `provider-automation:${occurrence.provider}:${automationIdentity}`
+          : webhookIdentity
+            ? `provider-automation:${occurrence.provider}:${webhookIdentity}`
+            : `provider-conversion:${execution.id}`);
+      // Once-per-lead events only: the same lead identity already converted
+      // for this Meta destination by another number or by the CTWA entry.
+      const otherNumberDuplicate =
+        sameNumberDuplicate || !lifetimeIdentity
+          ? null
+          : await findPriorLeadLifetimeConversion(transaction, {
+              workspaceId: execution.workspaceId,
+              identity: lifetimeIdentity,
+              eventName,
+              conversionDestinationId,
+              channelId: execution.channelId,
+              pipeline: "provider_rule",
+              ownDedupeKey: dedupeKey,
+              includeAutoLead: leadSubmittedRuleOverrideEnabled(this.env),
+            });
+      // Tarefa 21: the same order was already registered manually for this
+      // lead (manual Purchase not canceled). Serialized with the manual
+      // writer by the customer lock above (same workspace+phone+event key).
+      const manualPurchase =
+        purchaseKey && purchaseContext && !sameNumberDuplicate && eventName === "Purchase"
+          ? await findManualPurchaseForOrder(transaction, {
+              workspaceId: execution.workspaceId,
+              leadIds: (
+                await resolveLeadConversionIdentity(
+                  transaction,
+                  execution.workspaceId,
+                  lead.id,
+                )
+              ).leadIds,
+              orderKey: purchaseContext.manualOrderKey,
+            })
+          : null;
+      // Tarefa 21 (decision 1b): the same +-24h event (Purchase,
+      // InitiateCheckout...) registered manually for this lead within 24h for
+      // this destination. Payt/Braip keep only their order-based check above.
+      const manualSameEvent =
+        !purchaseKey && !sameNumberDuplicate && !isLeadLifetimeEvent(eventName)
+          ? await findRecentManualSameEvent(transaction, {
+              workspaceId: execution.workspaceId,
+              leadIds: (
+                await resolveLeadConversionIdentity(
+                  transaction,
+                  execution.workspaceId,
+                  lead.id,
+                )
+              ).leadIds,
+              eventName,
+              occurredAt,
+              conversionDestinationId,
+            })
+          : null;
+      const duplicate =
+        sameNumberDuplicate ??
+        manualPurchase ??
+        manualSameEvent ??
+        otherNumberDuplicate;
 
       if (duplicate) {
         const reasonCode = purchaseKey
-          ? "purchase_duplicate"
-          : dedupePolicy.mode === "rolling_window"
-            ? "purchase_within_24h"
-            : "qualified_lead_already_materialized";
+          ? manualPurchase
+            ? PURCHASE_REGISTERED_MANUALLY
+            : "purchase_duplicate"
+          : manualSameEvent
+            ? LEAD_EVENT_REGISTERED_MANUALLY
+            : otherNumberDuplicate
+            ? otherNumberDuplicate.reasonCode
+            : dedupePolicy.mode === "rolling_window"
+              ? occurrence.provider === "roichat"
+                ? ROICHAT_PURCHASE_REPEATED_REASON
+                : isWebhookFamilyProvider(occurrence.provider)
+                  ? WEBHOOK_EVENT_REPEATED_REASON
+                  : "purchase_within_24h"
+              : "qualified_lead_already_materialized";
         await transaction.providerConversionRuleExecution.update({
           where: { id: execution.id },
           data: {
@@ -1009,14 +1328,30 @@ export class ProviderConversionProductionService
           externalConnectorId: null,
           sourceEventId,
           sourceTrigger: `inbound_webhook:${occurrence.provider}:${decision.rule.triggerType}`,
+          // Automation callbacks (Payt, Unnichat, Umbler) can be replayed by
+          // the operator long after the sale: past Meta's 7-day window the
+          // event is kept as not_eligible instead of failing at Meta.
+          ...(decision.rule.triggerType === "provider_automation"
+            ? { enforceMetaEventWindow: true }
+            : {}),
           eventName,
           // A sale keeps one Meta identity per seller+order+event.
           eventId: purchaseKey
             ? eventName === "Purchase"
               ? `conversion_purchase_${purchaseKey.slice(9)}`
               : `conversion_${conversionEventMetaEventIdPrefix(eventName)}_${purchaseKey.slice(9)}`
-            : this.metaEventId(execution.id, eventName),
-          dedupeKey: purchaseKey ?? `provider-conversion:${execution.id}`,
+            : automationIdentity
+              ? `${occurrence.provider}_${conversionEventMetaEventIdPrefix(eventName)}_${automationIdentity}`
+              : webhookIdentity
+                ? `${occurrence.provider}_${conversionEventMetaEventIdPrefix(eventName)}_${webhookIdentity}`
+                : lifetimeIdentity
+                  ? this.leadLifetimeMetaEventId(
+                      execution.workspaceId,
+                      lifetimeIdentity.lockIdentity,
+                      eventName,
+                    )
+                  : this.metaEventId(execution.id, eventName),
+          dedupeKey,
           leadId: lead.id,
           phoneHash: lead.phoneHash,
           businessSource: "paid",
@@ -1032,6 +1367,12 @@ export class ProviderConversionProductionService
           valueSource: valueCents ? this.decisionValueSource(decision) : null,
           currency,
           contentName: carriesValue ? decision.conversion.contentName : null,
+          // Fase 6.7 (SaaS #188): Yampi carries the real order lines (order
+          // bump included) and its order id. Every other sale keeps the
+          // generic default item.
+          ...(purchaseContext?.capiCustomData
+            ? { customData: purchaseContext.capiCustomData }
+            : {}),
           eventOccurredAt: occurredAt,
           sourcePayload: {
             provider: occurrence.provider,
@@ -1050,7 +1391,20 @@ export class ProviderConversionProductionService
             items: decision.conversion.items,
             observedPaymentValueCents:
               decision.conversion.observedPaymentValueCents,
+            ...(purchaseContext?.correctedValueCents
+              ? {
+                  valueCorrection: {
+                    previousValueCents: decision.conversion.valueCents,
+                    reason: PAYT_VALUE_CORRECTION_REASON,
+                    correctedAt: new Date().toISOString(),
+                  },
+                }
+              : {}),
             processingMode: "frozen_provider_conversion",
+            // Tarefa 21: lets a later manual sale of this order see it.
+            ...(purchaseContext && eventName === "Purchase"
+              ? { manualOrderKey: purchaseContext.manualOrderKey }
+              : {}),
           },
         },
         transaction,
@@ -1076,6 +1430,9 @@ export class ProviderConversionProductionService
           reasonCode: null,
           leadId: lead.id,
           conversionEventLogId: conversion.conversionEventLogId,
+          // A legacy frozen Payt value travelled corrected: keep the execution
+          // consistent with the conversion event.
+          ...(purchaseContext?.correctedValueCents ? { valueCents } : {}),
           processedAt: new Date(),
           normalizedResult: this.withTechnicalDelivery(
             execution.normalizedResult,
@@ -1083,8 +1440,10 @@ export class ProviderConversionProductionService
               state: queueRequired
                 ? "queued"
                 : // A CTWA page/pixel conversion that did not queue was refused
-                  // by its own checks (e.g. outside Meta's 7-day window).
-                  ctwaDestination && conversion.deliveryStatus !== "sent"
+                  // by its own checks (e.g. outside Meta's 7-day window); an
+                  // automation event past that window is not_eligible too.
+                  (ctwaDestination && conversion.deliveryStatus !== "sent") ||
+                    conversion.deliveryStatus === "not_eligible"
                   ? "blocked_configuration"
                   : "sent",
               retryable: false,
@@ -1181,7 +1540,16 @@ export class ProviderConversionProductionService
     const eventName = this.supportedEventName(parsed.eventName);
     const carriesValue = conversionEventCarriesValue(eventName);
     const valueCents = carriesValue ? rule.defaultValueCents : null;
-    const currency = carriesValue ? rule.defaultCurrency : null;
+    // Regra -> workspace -> BRL: a rule without currency (null) inherits.
+    const currency = carriesValue
+      ? (normalizeCurrencyCode(rule.defaultCurrency) ??
+        (valueCents
+          ? await loadWorkspaceConversionCurrency(
+              this.prisma,
+              execution.workspaceId,
+            )
+          : null))
+      : null;
     if (conversionEventRequiresValue(eventName) && (!valueCents || !currency)) {
       throw new ProviderConversionProductionFailure(
         "provider_conversion_value_missing",
@@ -1190,6 +1558,7 @@ export class ProviderConversionProductionService
     // Events that only make sense once per lead (QualifiedLead, LeadSubmitted)
     // dedupe for a lifetime; the rest keeps the 24h rolling window.
     const rollingWindow = conversionEventDedupeMode(eventName) !== "lifetime";
+    const conversionDestinationId: string = route.conversionDestinationId;
 
     const lock = this.lockKeys(
       execution.workspaceId,
@@ -1205,6 +1574,22 @@ export class ProviderConversionProductionService
           ) AS text
         ) AS "lockAcquired"
       `;
+      // Once-per-lead events only (see lead-lifetime-conversion-guard.ts).
+      const lifetimeIdentity = rollingWindow
+        ? null
+        : await resolveLeadConversionIdentity(
+            transaction,
+            execution.workspaceId,
+            lead.id,
+          );
+      if (lifetimeIdentity) {
+        await lockLeadConversionIdentity(
+          transaction,
+          execution.workspaceId,
+          lifetimeIdentity,
+          eventName,
+        );
+      }
 
       const current =
         await transaction.providerConversionRuleExecution.findFirst({
@@ -1230,11 +1615,19 @@ export class ProviderConversionProductionService
         );
       }
 
-      const duplicate =
+      const sameNumberDuplicate =
         await transaction.providerConversionRuleExecution.findFirst({
           where: {
             id: { not: execution.id },
             workspaceId: execution.workspaceId,
+            // #84: the dedupe is local to the number (and connection) that
+            // observed the fact; once-per-lead events across numbers are the
+            // lead-lifetime guard's job (#153).
+            channelId: execution.channelId,
+            leadId: lead.id,
+            sourceDelivery: {
+              connectionId: execution.sourceDelivery.connectionId,
+            },
             contactIdentityHash: lead.phoneHash,
             status: "materialized",
             ...(rollingWindow
@@ -1258,10 +1651,47 @@ export class ProviderConversionProductionService
           select: { id: true },
         });
 
+      const otherNumberDuplicate =
+        sameNumberDuplicate || !lifetimeIdentity
+          ? null
+          : await findPriorLeadLifetimeConversion(transaction, {
+              workspaceId: execution.workspaceId,
+              identity: lifetimeIdentity,
+              eventName,
+              conversionDestinationId,
+              channelId: execution.channelId,
+              pipeline: "provider_rule",
+              ownDedupeKey: `provider-conversion:${execution.id}`,
+              includeAutoLead: leadSubmittedRuleOverrideEnabled(this.env),
+            });
+      // Tarefa 21: same +-24h event registered manually (see the frozen path).
+      const manualSameEvent =
+        rollingWindow && !sameNumberDuplicate
+          ? await findRecentManualSameEvent(transaction, {
+              workspaceId: execution.workspaceId,
+              leadIds: (
+                await resolveLeadConversionIdentity(
+                  transaction,
+                  execution.workspaceId,
+                  lead.id,
+                )
+              ).leadIds,
+              eventName,
+              occurredAt: execution.occurredAt,
+              conversionDestinationId,
+            })
+          : null;
+      const duplicate =
+        sameNumberDuplicate ?? manualSameEvent ?? otherNumberDuplicate;
+
       if (duplicate) {
-        const reasonCode = rollingWindow
-          ? "purchase_within_24h"
-          : "qualified_lead_already_materialized";
+        const reasonCode = manualSameEvent
+          ? LEAD_EVENT_REGISTERED_MANUALLY
+          : otherNumberDuplicate
+          ? otherNumberDuplicate.reasonCode
+          : rollingWindow
+            ? "purchase_within_24h"
+            : "qualified_lead_already_materialized";
         await transaction.providerConversionRuleExecution.update({
           where: { id: execution.id },
           data: {
@@ -1293,8 +1723,15 @@ export class ProviderConversionProductionService
           externalConnectorId: null,
           sourceEventId: parsed.externalExecutionKey,
           sourceTrigger: "inbound_webhook:umbler:provider_automation",
+          enforceMetaEventWindow: true,
           eventName: parsed.eventName,
-          eventId: this.metaEventId(execution.id, parsed.eventName),
+          eventId: lifetimeIdentity
+            ? this.leadLifetimeMetaEventId(
+                execution.workspaceId,
+                lifetimeIdentity.lockIdentity,
+                eventName,
+              )
+            : this.metaEventId(execution.id, parsed.eventName),
           dedupeKey: `provider-conversion:${execution.id}`,
           leadId: lead.id,
           phoneHash: lead.phoneHash,
@@ -1379,7 +1816,15 @@ export class ProviderConversionProductionService
       rule.messageTriggerPhrases,
     );
     const valueCents = rule.conversionRule.defaultValueCents;
-    const currency = rule.conversionRule.defaultCurrency;
+    // Regra -> workspace -> BRL: a rule without currency (null) inherits.
+    const currency =
+      normalizeCurrencyCode(rule.conversionRule.defaultCurrency) ??
+      (matchedTriggerPhrase && valueCents
+        ? await loadWorkspaceConversionCurrency(
+            this.prisma,
+            execution.workspaceId,
+          )
+        : null);
     const matched = Boolean(matchedTriggerPhrase && valueCents && currency);
 
     return {
@@ -1702,6 +2147,15 @@ export class ProviderConversionProductionService
     const channel = execution.channel;
     const manuallyApproved = this.automationManualReplayApproved(execution);
     const channelScoped = executionChannelInRuleScope(execution);
+    // An Umbler/Unnichat rule for all numbers is gated by the connection of
+    // the number that produced the event; its own connection only stores
+    // the delivery (anchor). Every other rule keeps the historical gate.
+    const spansConnections =
+      providerRuleScope(rule) === "all_numbers" &&
+      providerRuleSpansProviderConnections(rule);
+    const gate = spansConnections
+      ? (channel?.connection ?? null)
+      : (rule.connection ?? null);
 
     if (
       // The Umbler automation always keeps its connection binding.
@@ -1714,9 +2168,11 @@ export class ProviderConversionProductionService
       !rule.productionActivatedAt ||
       !inboundParserProductionEligible(rule.parserRelease) ||
       rule.parserRelease.version !== UMBLER_AUTOMATION_V1_PARSER_VERSION ||
-      rule.connection.removedAt ||
-      rule.connection.status !== "production" ||
-      !inboundParserProductionEligible(rule.connection.parserRelease) ||
+      !gate ||
+      gate.removedAt ||
+      gate.status !== "production" ||
+      !gate.parserRelease ||
+      !inboundParserProductionEligible(gate.parserRelease) ||
       rule.connectionId !== delivery.connectionId ||
       delivery.parserVersion !== UMBLER_AUTOMATION_V1_PARSER_VERSION ||
       delivery.purpose !== "conversion_automation" ||
@@ -1748,8 +2204,18 @@ export class ProviderConversionProductionService
     purchaseKey: string;
     ctwaOriginOnly: boolean;
     ctwaProof: AuthorizedCtwaDestination | undefined;
+    /** Set only for a decision frozen with the legacy Payt total_price. */
+    correctedValueCents: number | null;
+    /**
+     * manualOrderKey of the sale's order (Purchase dedupe vs the manual
+     * conversion on the lead). Payt, Braip (6.5) and Yampi (6.7) derive it
+     * from their own order number; Hotmart (6.6) joins here.
+     */
+    manualOrderKey: string;
+    /** Yampi (6.7): real order lines for the Meta custom_data, else null. */
+    capiCustomData: ConversionEventCustomDataDto | null;
   } | null> {
-    if (decision.occurrence.provider === "payt")
+    if (isSalesPlatformProvider(decision.occurrence.provider))
       return this.assertPaytPurchaseContext(execution, decision);
     if (!decision.occurrence.purchaseKey) return null;
     throw new ProviderConversionProductionFailure(
@@ -1758,7 +2224,7 @@ export class ProviderConversionProductionService
   }
 
   /**
-   * Re-derives a Payt sale from the preserved postback: event of the rule,
+   * Re-derives a sale (Payt, Braip) from the preserved postback: event of the rule,
    * buyer phone of the lead, seller+order identity and value. The origin is
    * the single scoped channel of the paid lead's verified CTWA entry.
    */
@@ -1769,16 +2235,31 @@ export class ProviderConversionProductionService
     purchaseKey: string;
     ctwaOriginOnly: boolean;
     ctwaProof: AuthorizedCtwaDestination | undefined;
+    /** Set only for a decision frozen with the legacy Payt total_price. */
+    correctedValueCents: number | null;
+    /**
+     * manualOrderKey of the sale's order (Purchase dedupe vs the manual
+     * conversion on the lead): the platform's own order number.
+     */
+    manualOrderKey: string;
+    /**
+     * Yampi (6.7, SaaS #188): real order lines for the Meta custom_data
+     * (contents, num_items, order_id, content_name). Null for every other
+     * platform (generic item).
+     */
+    capiCustomData: ConversionEventCustomDataDto | null;
   }> {
     this.assertAutomationProductionContext(execution);
+    const salesPlatform = salesPlatformOf(execution.providerRule.parserRelease);
     if (
+      !salesPlatform ||
+      decision.occurrence.provider !== salesPlatform ||
       execution.channel?.conversionEngineMode !== "canonical" ||
       !(PAYT_SALE_EVENT_NAMES as readonly string[]).includes(
         decision.occurrence.eventName,
       ) ||
       decision.occurrence.eventName !==
-        execution.providerRule.conversionRule.eventName ||
-      execution.providerRule.parserRelease?.provider !== "payt"
+        execution.providerRule.conversionRule.eventName
     ) {
       throw new ProviderConversionProductionFailure(
         "provider_conversion_production_context_invalid",
@@ -1855,21 +2336,35 @@ export class ProviderConversionProductionService
       throw new ProviderConversionProductionFailure(
         "provider_purchase_channel_missing_or_ambiguous",
       );
-    const parsed = parsePaytSaleEventV1(this.decryptedPayload(execution));
+    const payload = this.decryptedPayload(execution);
+    const parsed = parseSaleEventV1(salesPlatform, payload);
     if (!parsed.ok)
       throw new ProviderConversionProductionFailure(
         "provider_purchase_identity_missing",
       );
+    // Decision frozen before the Payt value fix: it holds the same postback's
+    // total_price (with installment interest). Same sale, legacy value.
+    const legacyPaytValue =
+      salesPlatform === "payt" &&
+      parsed.value.valueCents !== null &&
+      decision.conversion.valueCents !== null &&
+      decision.conversion.valueCents !== parsed.value.valueCents &&
+      decision.conversion.valueCents === paytLegacyTotalPriceCents(payload);
     const purchaseKey = buildProviderPurchaseIdentity({
       workspaceId: execution.workspaceId,
-      provider: "payt",
+      provider: salesPlatform,
       accountRef: parsed.value.accountRef,
       orderRef: parsed.value.orderRef,
       eventName: parsed.value.eventName,
     });
     if (
-      // The preserved postback must still be the event of this rule.
+      // The preserved postback must still be the event of this rule and,
+      // when the rule is limited to some products (Fase 5.3), one of them.
       parsed.value.eventName !== decision.occurrence.eventName ||
+      !saleProductFilterMatches(
+        execution.providerRule.productFilterCodes,
+        parsed.value.productCodes ?? [],
+      ) ||
       // The buyer phone may be an equivalent BR form of the lead identity
       // (with/without 55 or the mobile 9th digit).
       !hashPhoneIdentityVariants(parsed.value.phoneCandidates).includes(
@@ -1878,14 +2373,68 @@ export class ProviderConversionProductionService
       decision.occurrence.purchaseKey !== purchaseKey ||
       purchaseKey !== execution.externalExecutionKey ||
       // A valueless abandoned cart may travel with the rule's average value.
+      // Venda sem moeda declarada usou a moeda da regra/workspace.
       (parsed.value.valueCents !== null &&
-        (decision.conversion.valueCents !== parsed.value.valueCents ||
-          decision.conversion.currency !== parsed.value.currency))
+        ((decision.conversion.valueCents !== parsed.value.valueCents &&
+          !legacyPaytValue) ||
+          (parsed.value.currency !== null &&
+            decision.conversion.currency !== parsed.value.currency)))
     )
       throw new ProviderConversionProductionFailure(
         "provider_conversion_source_event_mismatch",
       );
-    return { purchaseKey, ctwaOriginOnly, ctwaProof };
+    return {
+      purchaseKey,
+      ctwaOriginOnly,
+      ctwaProof,
+      correctedValueCents: legacyPaytValue ? parsed.value.valueCents : null,
+      // Tarefa 21: same key a manual sale of this order number carries.
+      manualOrderKey: manualOrderKey(
+        execution.workspaceId,
+        parsed.value.orderRef,
+      ),
+      capiCustomData: this.saleCapiCustomData(
+        salesPlatform,
+        payload,
+        execution,
+        decision.conversion.valueCents,
+      ),
+    };
+  }
+
+  /**
+   * Real order lines of the sale for Meta (Yampi only, SaaS #188). The sent
+   * value stays the decision value (value_products): when the lines do not
+   * add up to it by more than the tolerance (e.g. a coupon discount), value
+   * and lines are both kept and a structured warning without personal data
+   * is logged.
+   */
+  private saleCapiCustomData(
+    salesPlatform: SalesPlatformProvider,
+    payload: unknown,
+    execution: ExecutionRecord,
+    valueCents: number | null,
+  ): ConversionEventCustomDataDto | null {
+    const lines = saleCapiCustomData(salesPlatform, payload);
+    if (!lines) return null;
+    if (
+      valueCents !== null &&
+      Math.abs(lines.itemsTotalCents - valueCents) >
+        YAMPI_CAPI_VALUE_TOLERANCE_CENTS
+    ) {
+      this.logger.warn(
+        JSON.stringify({
+          event: "sale_capi_items_value_mismatch",
+          provider: salesPlatform,
+          workspaceId: execution.workspaceId,
+          providerConversionExecutionId: execution.id,
+          valueCents,
+          itemsTotalCents: lines.itemsTotalCents,
+          itemCount: lines.itemCount,
+        }),
+      );
+    }
+    return lines.customData;
   }
 
   /**
@@ -1913,7 +2462,7 @@ export class ProviderConversionProductionService
   /**
    * Ad route of a sale: the scoped channel's own valid routes, or the
    * workspace route when the channel inherits it (Unnichat) or resolves its
-   * own destination per ad (UAZAPI).
+   * own destination per ad (UAZAPI and WAHA bridges).
    */
   private async previewPurchaseRoute(execution: ExecutionRecord, adId: string) {
     const channel = await this.prisma.inboundWebhookChannel.findFirst({
@@ -1931,7 +2480,7 @@ export class ProviderConversionProductionService
       throw new ProviderConversionProductionFailure(
         "provider_conversion_route_not_authorized",
       );
-    if (channel.connection.provider === "uazapi")
+    if (isBridgedWhatsappProvider(channel.connection.provider))
       return this.routes.previewRoute({
         workspaceId: execution.workspaceId,
         adId,
@@ -1971,15 +2520,30 @@ export class ProviderConversionProductionService
   }
 
   /**
-   * Automations arrive on the entry connection itself. A sale callback (Payt)
-   * sits on its rule's endpoint, so its origin is the scoped channel, which
-   * must belong to the connection of the verified CTWA entry.
+   * Unnichat automations arrive on the entry connection itself. A sale
+   * callback (Payt, Braip) sits on its rule's endpoint (any WhatsApp connection of the
+   * workspace), so its origin is the scoped channel, which must belong to the
+   * connection of the verified CTWA entry. An Unnichat/Umbler rule for all
+   * numbers stores its callbacks on its anchor connection while the number
+   * may be on another connection of the provider: same channel-based check.
    */
   private ctwaOriginConnectionMatches(
     execution: ExecutionRecord,
     intent: { channelId: string; connectionId: string },
   ): boolean {
-    if (String(execution.providerRule.parserRelease?.provider) === "payt")
+    if (
+      isSalesPlatformProvider(
+        String(execution.providerRule.parserRelease?.provider),
+      ) ||
+      // Webhook / n8n: the call lands on the lead's own number (any
+      // connection), like a sale.
+      isWebhookFamilyProvider(execution.providerRule.parserRelease?.provider) ||
+      // GoHighLevel: the number is the Workflow location's (router proof),
+      // always checked on the execution channel itself.
+      execution.providerRule.parserRelease?.provider === "gohighlevel" ||
+      (providerRuleScope(execution.providerRule) === "all_numbers" &&
+        providerRuleSpansProviderConnections(execution.providerRule))
+    )
       return Boolean(
         execution.channel &&
         execution.channel.id === intent.channelId &&
@@ -2022,6 +2586,27 @@ export class ProviderConversionProductionService
     execution: ExecutionRecord,
   ): ParsedAutomationForProduction {
     const payload = this.decryptedPayload(execution);
+    const webhookProvider = execution.providerRule.parserRelease?.provider;
+    if (
+      isWebhookFamilyProvider(webhookProvider) &&
+      execution.providerRule.parserRelease?.version ===
+        webhookFamilyParserVersion(webhookProvider)
+    ) {
+      // Same reading as the ingestion (stored first arrival = same key, the
+      // rule's event and value source). XMAX CRM: its own body reader.
+      const parsed = parseWebhookFamilyForRule(
+        webhookProvider,
+        payload,
+        execution.sourceDelivery.firstReceivedAt,
+        execution.providerRule.conversionRule,
+      );
+      if (!parsed.ok) {
+        throw new ProviderConversionProductionFailure(
+          "provider_conversion_payload_invalid",
+        );
+      }
+      return parsed.value;
+    }
     // Fase 4b: the Unnichat automation carries the click (ctwa_clid); the
     // event comes from the rule, never from the payload's event_name.
     if (
@@ -2038,6 +2623,61 @@ export class ProviderConversionProductionService
       return {
         ...parsed.value,
         provider: "unnichat",
+        automation: "crm_movement",
+        eventName: this.supportedEventName(
+          execution.providerRule.conversionRule.eventName,
+        ),
+      };
+    }
+    if (
+      execution.providerRule.parserRelease?.provider === "gohighlevel" &&
+      execution.providerRule.parserRelease.version ===
+        GOHIGHLEVEL_AUTOMATION_V2_PARSER_VERSION
+    ) {
+      // Same reading as the ingestion (stored first arrival = same key,
+      // value and stage filter of the rule).
+      const parsed = parseGoHighLevelAutomationV2(
+        payload,
+        execution.sourceDelivery.firstReceivedAt,
+        {
+          eventName: execution.providerRule.conversionRule.eventName,
+          defaultValueCents:
+            execution.providerRule.conversionRule.defaultValueCents,
+          // No stage filter here: it was applied when the call arrived (with
+          // the stage's then-current name); the stored call must not be
+          // re-judged against a name that may have changed since.
+        },
+      );
+      if (!parsed.ok) {
+        throw new ProviderConversionProductionFailure(
+          "provider_conversion_payload_invalid",
+        );
+      }
+      return {
+        ...parsed.value,
+        provider: "gohighlevel",
+        automation: "crm_movement",
+      };
+    }
+    if (
+      execution.providerRule.parserRelease?.provider === "gohighlevel" &&
+      execution.providerRule.parserRelease.version ===
+        GOHIGHLEVEL_AUTOMATION_V1_PARSER_VERSION
+    ) {
+      // The key and click never depend on the time: re-parsed at the stored
+      // arrival of the call.
+      const parsed = parseGoHighLevelAutomationV1(
+        payload,
+        execution.sourceDelivery.firstReceivedAt,
+      );
+      if (!parsed.ok) {
+        throw new ProviderConversionProductionFailure(
+          "provider_conversion_payload_invalid",
+        );
+      }
+      return {
+        ...parsed.value,
+        provider: "gohighlevel",
         automation: "crm_movement",
         eventName: this.supportedEventName(
           execution.providerRule.conversionRule.eventName,
@@ -2210,6 +2850,25 @@ export class ProviderConversionProductionService
     }
   }
 
+  /**
+   * Meta event_id of a once-per-lead (lifetime) event: deterministic per
+   * workspace + lead identity (canonical phone line, so old duplicate Lead
+   * rows of the same line share it) + event, so if two sends ever slipped
+   * past the local dedupe, Meta itself would drop the second on the same
+   * dataset. Neutral prefix: it only applies to NEW conversions (logs keep
+   * the id they were sent with; ids already sent never change).
+   * Rolling-window events (Purchase...) keep the per-execution id: a lead may
+   * legitimately buy again after 24h, inside Meta's 48h dedupe window.
+   */
+  private leadLifetimeMetaEventId(
+    workspaceId: string,
+    leadIdentity: string,
+    eventName: ConversionEventNameDto,
+  ): string {
+    // Moved to the guard module (tarefa 21): the manual conversion reuses it.
+    return leadLifetimeMetaEventId(workspaceId, leadIdentity, eventName);
+  }
+
   private lockKeys(
     workspaceId: string,
     phoneHash: string,
@@ -2238,7 +2897,7 @@ export class ProviderConversionProductionService
   ): "actual" | "configured_average" {
     if (
       decision.rule.triggerType === "structured_catalog" ||
-      decision.occurrence.provider === "payt"
+      isSalesPlatformProvider(decision.occurrence.provider)
     )
       return "actual";
 

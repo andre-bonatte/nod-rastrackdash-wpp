@@ -5,6 +5,7 @@ import type {
 import {
   conversionEventCarriesValue,
   conversionEventRequiresValue,
+  normalizeCurrencyCode,
 } from "@wpptrack/shared";
 import {
   moneyToCents,
@@ -43,7 +44,18 @@ export type RuleEditCapabilities = {
    */
   labelsReadOnly: boolean;
   value: boolean;
+  /**
+   * Moeda da regra ("Padrão do workspace" ou BRL/USD/EUR): toda regra com
+   * valor, menos catálogos, cujos preços carregam a moeda do catálogo.
+   */
+  currency: boolean;
   catalogAliases: boolean;
+  /** Fase 5.3: filtro de produto (só regras de venda da Payt). */
+  productFilter: boolean;
+  /** Webhook / n8n: "Usar o valor recebido" ou "Valor fixo" (eventos com valor). */
+  webhookValueSource: boolean;
+  /** GoHighLevel, leitor de oportunidade: o filtro opcional "Pipeline + etapa". */
+  ghlStage: boolean;
 };
 
 export function ruleEditCapabilities(
@@ -64,8 +76,23 @@ export function ruleEditCapabilities(
       carriesValue &&
       (origin === "whatsapp_label" ||
         origin === "automation_umbler" ||
-        origin === "automation_unnichat"),
+        origin === "automation_unnichat" ||
+        origin === "automation_gohighlevel" ||
+        // Fase 6.8: ROI Chat, valor de reserva opcional (a compra traz o valor).
+        origin === "automation_roichat" ||
+        // Webhook / n8n: valor fixo ou reserva do valor recebido.
+        origin === "automation_webhook" ||
+        // XMAX CRM: sempre o valor fixo da regra.
+        origin === "automation_xmax"),
+    currency: carriesValue && origin !== "structured_catalog",
     catalogAliases: origin === "structured_catalog" && Boolean(rule.catalog),
+    productFilter:
+      origin === "automation_payt" ||
+      origin === "automation_braip" ||
+      origin === "automation_yampi",
+    webhookValueSource: carriesValue && origin === "automation_webhook",
+    ghlStage:
+      origin === "automation_gohighlevel" && rule.ghlOpportunityReader === true,
   };
 }
 
@@ -99,6 +126,7 @@ export function ruleEditDraft(
     scope: rule.scope ?? "specific_numbers",
     channelIds: [...rule.channelIds],
     connectionId: rule.connectionId,
+    crossConnection: rule.crossConnectionScope === true,
     name: rule.conversionRule.name,
     primaryPhrase: labels ? "" : primaryPhrase,
     variationPhrases: labels ? "" : variations.join("\n"),
@@ -109,7 +137,13 @@ export function ruleEditDraft(
     contentName: rule.conversionRule.defaultContentName ?? "",
     labelNames: "",
     triggerLabels: [],
+    // A moeda gravada continua; null (ou código fora de BRL/USD/EUR) aparece
+    // como "Padrão do workspace" e só é enviada quando o usuário muda.
+    currency: normalizeCurrencyCode(rule.conversionRule.defaultCurrency) ?? "",
     labels: labels ? [...rule.triggerPhrases] : [],
+    productCodes: [...(rule.productFilterCodes ?? [])],
+    webhookValueSource: rule.webhookValueSource ?? "received",
+    ghlStage: rule.ghlStage ?? null,
     catalog: {
       name: rule.catalog?.name ?? "",
       productName: rule.catalog?.productName ?? "",
@@ -177,9 +211,6 @@ function valueChanges(
   const changes: Record<string, unknown> = {};
   if ((cents ?? null) !== current) {
     changes.defaultValueCents = cents ?? null;
-    if (cents && !rule.conversionRule.defaultCurrency) {
-      changes.defaultCurrency = "BRL";
-    }
   }
   const contentName = draft.contentName.trim() || null;
   if (contentName !== (rule.conversionRule.defaultContentName ?? null)) {
@@ -211,11 +242,24 @@ export function buildRuleUpdatePayload(
   const scopeChanged = draft.scope !== currentScope;
   const numbersChanged =
     draft.scope === "specific_numbers" && !sameSet(draft.channelIds, rule.channelIds);
-  if (scopeChanged || numbersChanged) {
+  // Umbler/Unnichat: "Ampliar para todas as conexões" (or back to the
+  // rule's connection only).
+  const automation =
+    draft.origin === "automation_unnichat" ||
+    draft.origin === "automation_umbler" ||
+    draft.origin === "automation_roichat" ||
+    draft.origin === "automation_gohighlevel";
+  const crossChanged =
+    automation &&
+    draft.scope === "all_numbers" &&
+    draft.crossConnection !== (rule.crossConnectionScope === true);
+  if (scopeChanged || numbersChanged || crossChanged) {
     const issue = scopeIssue(draft, context);
     if (issue) return { ok: false, message: issue };
     if (draft.scope === "all_numbers") {
-      payload.scope = "all_numbers";
+      if (scopeChanged) payload.scope = "all_numbers";
+      if (automation && (crossChanged || scopeChanged))
+        payload.crossConnectionScope = draft.crossConnection;
     } else {
       if (scopeChanged) payload.scope = "specific_numbers";
       payload.channelIds = [...draft.channelIds];
@@ -251,9 +295,65 @@ export function buildRuleUpdatePayload(
   }
 
   if (capabilities.value) {
-    const values = valueChanges(rule, draft, false);
+    // ROI Chat and Webhook / n8n ("valor recebido"): the rule value is only a
+    // fallback (optional, removable).
+    const values = valueChanges(
+      rule,
+      draft,
+      draft.origin === "automation_roichat" ||
+        // GoHighLevel: o valor da regra é só reserva do lead_value.
+        (draft.origin === "automation_gohighlevel" && capabilities.ghlStage) ||
+        (capabilities.webhookValueSource &&
+          draft.webhookValueSource === "received"),
+    );
     if (!values.ok) return values;
     Object.assign(payload, values.value);
+    if (
+      capabilities.webhookValueSource &&
+      draft.webhookValueSource !== (rule.webhookValueSource ?? "received")
+    ) {
+      payload.webhookValueSource = draft.webhookValueSource;
+    }
+  }
+
+  if (capabilities.ghlStage) {
+    const before = rule.ghlStage ?? null;
+    const after = draft.ghlStage;
+    const same =
+      before?.pipelineId === after?.pipelineId &&
+      before?.stageId === after?.stageId &&
+      before?.stageName === after?.stageName &&
+      before?.pipelineName === after?.pipelineName;
+    if (!same && after === null) {
+      return {
+        ok: false,
+        message:
+          "A regra pela etapa do pipeline precisa de um pipeline e uma etapa. Para valer em todas as etapas, crie uma regra sem etapa.",
+      };
+    }
+    if (!same) payload.ghlStage = after;
+  }
+
+  if (capabilities.currency) {
+    const current =
+      normalizeCurrencyCode(rule.conversionRule.defaultCurrency) ?? "";
+    if (draft.currency !== current) {
+      // null = voltar a herdar a "Moeda das conversões" do workspace.
+      payload.defaultCurrency = draft.currency || null;
+    }
+  }
+
+  if (capabilities.productFilter) {
+    const codes = [
+      ...new Set(draft.productCodes.map((code) => code.toLocaleUpperCase("en-US"))),
+    ];
+    if (codes.length > 50) {
+      return { ok: false, message: "Use no máximo 50 produtos no filtro." };
+    }
+    if (!sameSet(codes, rule.productFilterCodes ?? [])) {
+      // [] = voltar a aceitar todos os produtos.
+      payload.productFilterCodes = codes;
+    }
   }
 
   if (capabilities.labels) {

@@ -33,6 +33,7 @@ Tudo isto já existe e continua valendo depois da atualização. Recriar qualque
 
 1. **Confira o que mudou.** Leia a seção `[Unreleased]` (ou a versão mais recente) do [`CHANGELOG.md`](../../CHANGELOG.md). Se a novidade pedir uma **variável de ambiente nova**, anote — ela entra no passo 2. Data Crazy, por exemplo, **não** pede env nova; o **Conectar Meta (PalmUP)** pede `PALMUP_META_BROKER_URL` (pública, veja [a seção dele](#conectar-meta-palmup--login-social-sem-app-meta-próprio)).
 2. **Garanta um backup recente do PostgreSQL.** O Dokploy oferece backup para serviços de banco (o nome da tela varia por versão). Se você nunca configurou, faça um agora, antes do redeploy. Não é burocracia: é o seu "desfazer".
+   **Se você usa Uazapi e a atualização traz a frase enviada pelo lead:** antes do deploy, abra `/conversions` e revise **Quem pode enviar** nas regras de frase. Regras que já estavam como **contato** ou **os dois** passam a disparar com a mensagem do lead (e a enviar à Meta, se estiverem enviando). Pause ou ajuste as que não quiser.
 3. **Escolha um horário calmo.** O redeploy da API leva alguns minutos de build; durante a troca do container, webhooks podem receber erro e os provedores costumam reenviar.
 
 ## Passo 1 — Trazer o código novo
@@ -43,6 +44,8 @@ Tudo isto já existe e continua valendo depois da atualização. Recriar qualque
 **Validação:** a `main` que o seu deploy usa contém a novidade (ex.: o commit do Data Crazy aparece no histórico do repositório/fork).
 
 ## Passo 2 — Variáveis novas (só se o CHANGELOG pedir)
+
+> **ATENÇÃO — conferir primeiro (1.3.0 ou superior):** se a tela **Conversões** mostra "Envio desligado no servidor", as conversões estão paradas (inclusive Kommo e Pipedrive), porque o `.env.example` da 1.2.0 trazia `INBOUND_CONVERSION_PRODUCTION_ENABLED=false`. No Dokploy, serviço da API → **Environment**, deixe `INBOUND_WEBHOOKS_ENABLED=true`, `INBOUND_CONVERSION_RULES_ENABLED=true`, `INBOUND_WEBHOOK_PRODUCTION_ENABLED=true` e `INBOUND_CONVERSION_PRODUCTION_ENABLED` vazia (linha apagada) ou `true`; salve e faça o **Deploy** da API. Com `INBOUND_WEBHOOKS_ENABLED` ou `INBOUND_CONVERSION_RULES_ENABLED` em `false` nada envia; com `INBOUND_WEBHOOK_PRODUCTION_ENABLED` em `false` os envios ficam fora de produção; com `INBOUND_CONVERSION_PRODUCTION_ENABLED=false` o envio fica desligado em tudo. O aviso some em Conversões e tudo o que estiver ativo passa a enviar. Detalhe em [Troubleshooting](troubleshooting.md).
 
 Se o passo "Antes de começar" apontou env nova, preencha **direto no painel de env do serviço da API no Dokploy** — nunca em arquivo commitado, nunca colando segredo em chat. Detalhe de cada variável em [`environment.md`](environment.md).
 
@@ -71,6 +74,8 @@ O que acontece, sem você rodar nada à mão:
   ```
   Ambos `200`, dependências `ok`.
 
+Banco de homologação que rodou uma versão antiga da migration `20261027125000` (antes do merge da 1.3.0): o `migrate deploy` não falha, mas o `migrate dev` acusa checksum. Veja [Aviso de migration alterada](troubleshooting.md#aviso-de-migration-alterada-20261027125000_production_direct_validated_integrations). Quem vem da 1.2.0 não é afetado.
+
 Se o container entrar em crash-loop logo após as migrations, **não** reinstale e **não** apague o banco: vá para [Erro de migration](troubleshooting.md#erro-de-migration-prisma-migrate-deploydev) e [Dokploy: crash-loop](troubleshooting.md#dokploy-crash-loop-no-deploy-da-api).
 
 ## Passo 4 — Novo deploy do web (Vercel)
@@ -97,7 +102,7 @@ Por que isso é obrigatório: telas novas (como a opção Data Crazy) só existe
 ### Exemplo: depois da atualização com Data Crazy
 
 - Em `/integrations` → aba **Atendimento e vendas**, o card **Data Crazy** aparece (em **Disponíveis** ou **Ativos**).
-- Ao gerar o webhook, a conexão nasce **em observação** — é esperado. Ela só vai para produção depois de uma entrega **CTWA real** ser processada e de você ativar a produção (conexão e cada regra). O parser **Data Crazy v1** já vem certificado pela migration `20261016090300_validated_parser_certification`.
+- Ao gerar o webhook, a conexão já nasce **em produção** (produção direta, Fase 6.1c): o número que aparecer na primeira entrega já envia e cada regra nasce enviando. Configure a rota Meta do número; sem rota, nada é enviado. O parser **Data Crazy v1** já vem certificado pela migration `20261016090300_validated_parser_certification`.
 - Não existe canal/número provisório: o canal aparece sozinho após o primeiro webhook. E só mensagens inbound com **CTWA** viram lead.
 - Passo a passo completo da conexão: [`whatsapp-providers.md`](whatsapp-providers.md#data-crazy--conexão-de-webhook-de-entrada-ctwa) e passo 10.2 do [Guia do Aluno](../GUIA-ALUNO.md#102-painel-webhooks-de-entrada--umbler-gupshup-data-crazy-e-meta-whatsapp-cloud-api).
 
@@ -188,7 +193,8 @@ Revise separadamente migrations de outras mudanças incluídas na atualização.
 **Variáveis de ambiente:** nenhuma nova. Preserve o `.env` e
 `INBOUND_WEBHOOK_ENCRYPTION_KEY`; confira `INBOUND_WEBHOOKS_ENABLED`,
 `INBOUND_WEBHOOK_PRODUCTION_ENABLED` para novos envios, e `META_APP_SECRET`
-do próprio app Meta na API. `INBOUND_WEBHOOK_REPLAY_ENABLED` continua
+do próprio app Meta na API (ou, com vários apps Meta, o App Secret salvo em
+cada conexão Meta Cloud, em "App do Meta desta conexão"). `INBOUND_WEBHOOK_REPLAY_ENABLED` continua
 `false`; habilitar recuperação é decisão explícita do operador e exige
 reinício da API. Nunca use segredo PalmUP ou variável pública para segredos.
 
@@ -250,6 +256,33 @@ antiga). Em `/leads`, aplique um período e clique em **Exportar** → **Excel
 (.xlsx)** e depois **CSV (.csv)**: os dois arquivos baixam com a coluna
 **Data/hora de entrada**. A exportação é uma leitura e funciona mesmo com a
 licença bloqueada.
+
+## Webhook / n8n (conversão chamada pelo seu fluxo)
+
+Nova origem em **Conversões → Nova regra**: o n8n, o painel de atendimento ou
+o robô SDR chama a URL de uma regra e o evento vai à Meta para o lead do
+anúncio, venha ele de qualquer conexão de WhatsApp (API Oficial, a sua Uazapi
+e a sua WAHA por URL + token, Umbler, Unnichat, ROI Chat, Data Crazy,
+Gupshup). Guia completo: [`n8n/README.md`](n8n/README.md).
+
+**Backup:** cópia do PostgreSQL conferida antes do deploy (há migration).
+**Migration:** duas, só aditivas, aplicadas sozinhas no boot da API, nesta
+ordem: `20261105120000_webhook_provider` e
+`20261105120100_webhook_parser_release` (o leitor Webhook / n8n
+`automation-v1` chega certificado, sem passo de liberação). **Variáveis de
+ambiente:** nenhuma nova. **Preservação de customizações:** atualize pelo
+fluxo de sempre do seu fork; as regras existentes não mudam.
+
+**Verificação:** o log mostra as duas migrations aplicadas; em
+`/backoffice/inbound-webhooks/parsers` aparece **Webhook / n8n** certificado;
+em Conversões → Nova regra aparece **Webhook / n8n**. A regra nasce em
+observação: chame a URL com um lead de teste do anúncio e confira em
+Gerenciar → **Eventos recebidos** (nada vai à Meta até ativar o envio).
+
+**Recuperação da versão anterior:** pause ou exclua as regras Webhook / n8n
+antes de voltar o código; as migrations podem ficar no banco (a versão
+anterior ignora o valor novo). PENDENTE: atualização e rollback reais não
+foram executados, e o fluxo do n8n não foi importado numa instância real.
 
 ## Versão instalada
 
@@ -326,6 +359,7 @@ Nesse caso, é possível informar o commit exato no build: `--build-arg GIT_SHA=
 - **Fail-closed:** pare no primeiro passo que falhar e diagnostique em [`troubleshooting.md`](troubleshooting.md) antes de seguir. Não avance "torcendo para dar certo".
 - **Não reinstale para corrigir.** Reinstalar = banco novo, admin novo, segredos novos → você perde clientes, conexões e históricos.
 - **Não volte para uma versão antiga por conta própria** depois que as migrations rodaram: o banco já está no formato novo. Leve o log (sem segredos — troque valores sensíveis por `***`) para o suporte/comunidade e restaure o backup só com orientação.
+- **Se for mesmo voltar** (com orientação e backup): siga a recuperação de [`docs/releases/1.3.0.json`](../releases/1.3.0.json). Voltar para a 1.2.0 ou anterior depois de usar ROI Chat, Braip ou Yampi exige rodar `scripts/rollback/antes-de-voltar-para-1.2.sql` **antes** de voltar o código (sem isso a 1.2.0 não lista Integrações nem Conversões). Para desfazer o que a produção direta ligou na atualização, há `scripts/rollback/desfazer-producao-direta-6-1c.sql`. Os dois rodam com `psql` no servidor, e nada é apagado.
 
 ## Instalação local (Docker Compose)
 

@@ -56,7 +56,7 @@ export const integrationTabs: readonly IntegrationTabDefinition[] = [
     hash: "integracao-whatsapp",
     hashAliases: [],
     description:
-      "Por onde as conversas dos anúncios chegam: a sua instância Uazapi ou a API oficial do WhatsApp (Cloud API), conectada direto à Meta. WAHA, Z-API e NOD API estão em breve.",
+      "Por onde as conversas dos anúncios chegam: a sua instância Uazapi, a sua WAHA (motor GoWS) ou a API oficial do WhatsApp (Cloud API), conectada direto à Meta. Z-API e NOD API estão em breve.",
     categories: ["whatsapp_number", "whatsapp_official"],
   },
   {
@@ -108,13 +108,18 @@ export const integrationProviderIds = [
   "waha",
   "zapi",
   "meta_cloud",
+  "roichat",
+  "gohighlevel",
   "umbler",
   "gupshup",
   "data_crazy",
   "unnichat",
   "payt",
+  "braip",
+  "yampi",
   "kommo",
   "pipedrive",
+  "xmax",
   "meta",
 ] as const;
 
@@ -126,7 +131,13 @@ export type WhatsappIntegrationProvider =
 
 /** Inbound webhook providers (`InboundWebhookPanel`, scoped to one). */
 export type InboundIntegrationProvider =
-  "meta_cloud" | "umbler" | "gupshup" | "data_crazy" | "unnichat";
+  | "meta_cloud"
+  | "umbler"
+  | "gupshup"
+  | "data_crazy"
+  | "unnichat"
+  | "roichat"
+  | "gohighlevel";
 
 export type CrmIntegrationProvider = "kommo" | "pipedrive";
 
@@ -146,6 +157,23 @@ export type IntegrationGate =
    * state comes from the Payt rules the workspace already has.
    */
   | { kind: "payt_rules" }
+  /**
+   * Fase 6.5: Braip, same base as Payt (a rule origin in Conversões that
+   * receives through the workspace single URL). Always offered, no gate; the
+   * state comes from the Braip rules and URL of the workspace.
+   */
+  | { kind: "braip_rules" }
+  /**
+   * Fase 6.7: Yampi, same base as Braip (single URL of the workspace). Open
+   * to every workspace in the student edition: no private-integration gate.
+   */
+  | { kind: "yampi_rules" }
+  /**
+   * XMAX CRM: no connection of its own. It is a rule origin in Conversões
+   * (the XMAX automation calls the rule's URL). Always offered; the state
+   * comes from the XMAX rules the workspace already has.
+   */
+  | { kind: "xmax_rules" }
   | { kind: "always" };
 
 export type IntegrationProviderDefinition = {
@@ -181,13 +209,24 @@ const logoAssets: Record<IntegrationProviderId, LogoAsset> = {
   waha: { file: "waha.png", surface: "light" },
   zapi: { file: "zapi.svg", surface: "dark" },
   meta_cloud: { file: "meta.svg", surface: "dark" },
+  // Neutral wordmark. PENDENTE: official ROI Chat logo.
+  roichat: { file: "roichat.svg", surface: "dark" },
+  // White GoHighLevel logo, approved for dark backgrounds (SOURCES.md).
+  gohighlevel: { file: "gohighlevel.svg", surface: "dark" },
   umbler: { file: "umbler.svg", surface: "light" },
   gupshup: { file: "gupshup.svg", surface: "light" },
   data_crazy: { file: "datacrazy.svg", surface: "dark" },
   unnichat: { file: "unnichat.png", surface: "light" },
   payt: { file: "payt.svg", surface: "dark" },
+  braip: { file: "braip.png", surface: "dark" },
+  // Neutral wordmark placeholder (same file as the SaaS). PENDENTE: official
+  // Yampi artwork with usage permission (see public/integrations/SOURCES.md).
+  yampi: { file: "yampi.svg", surface: "dark" },
   kommo: { file: "kommo.png", surface: "light" },
   pipedrive: { file: "pipedrive.svg", surface: "dark" },
+  // Neutral wordmark placeholder. PENDENTE: official XMAX artwork with usage
+  // permission (see public/integrations/SOURCES.md).
+  xmax: { file: "xmax.svg", surface: "dark" },
   meta: { file: "meta.svg", surface: "dark" },
 };
 
@@ -208,7 +247,7 @@ export const integrationProviders: readonly IntegrationProviderDefinition[] = [
     initials: "Uz",
     logoSurface: logoSurface("uazapi_byo"),
     description:
-      "Conecte a sua instância Uazapi (leia o QR code no celular) e receba as conversas dos anúncios.",
+      "Conecte a sua instância Uazapi (URL e token da sua instância) e receba as conversas dos anúncios.",
     gate: { kind: "whatsapp_provider", provider: "uazapi_byo" },
   },
   {
@@ -229,12 +268,37 @@ export const integrationProviders: readonly IntegrationProviderDefinition[] = [
     logo: integrationLogoPath("waha"),
     initials: "WA",
     logoSurface: logoSurface("waha"),
-    comingSoon: true,
-    comingSoonDescription:
-      "Em breve: a conexão com o WAHA ainda não está disponível para novas contas.",
     description:
-      "Sua instalação WAHA (WhatsApp HTTP API) já conectada.",
+      "Use a sua própria WAHA (motor GoWS): você hospeda o servidor e lê o QR no painel dela, e o RastrackDash recebe as conversas dos anúncios por webhook.",
     gate: { kind: "whatsapp_provider", provider: "waha" },
+  },
+  {
+    // Fase 6.8 (porte do #183): ROI Chat (WhatsApp API Oficial). Sem gate de
+    // integração privada no nod: o card aparece sempre, ao lado de WAHA e
+    // Meta Cloud. Uma conexão = um número = uma URL.
+    id: "roichat",
+    name: "ROI Chat",
+    category: "whatsapp_official",
+    logo: integrationLogoPath("roichat"),
+    initials: "RC",
+    logoSurface: logoSurface("roichat"),
+    description:
+      "Receba as conversas de anúncio e as compras que chegam no ROI Chat (API oficial do WhatsApp), com uma URL por número.",
+    gate: { kind: "inbound_provider", provider: "roichat" },
+  },
+  {
+    // Porte do SaaS (#130, e279af76): o Workflow da localização avisa a
+    // entrada do lead; as etapas do Workflow enviam conversões pela URL de
+    // cada regra "Etapa no GoHighLevel". Uma conexão por localização.
+    id: "gohighlevel",
+    name: "Go High Level",
+    category: "whatsapp_official",
+    logo: integrationLogoPath("gohighlevel"),
+    initials: "GHL",
+    logoSurface: logoSurface("gohighlevel"),
+    description:
+      "Receba as conversas de anúncio que chegam no Go High Level e envie conversões das etapas do Workflow (uma URL por regra).",
+    gate: { kind: "inbound_provider", provider: "gohighlevel" },
   },
   {
     id: "zapi",
@@ -320,6 +384,30 @@ export const integrationProviders: readonly IntegrationProviderDefinition[] = [
     gate: { kind: "payt_rules" },
   },
   {
+    id: "braip",
+    name: "Braip",
+    category: "attendance",
+    logo: integrationLogoPath("braip"),
+    initials: "Br",
+    logoSurface: logoSurface("braip"),
+    description:
+      "Envie compra aprovada, boleto/Pix gerado e checkout abandonado da Braip como conversão do lead que veio do anúncio. Uma URL única para a conta toda.",
+    gate: { kind: "braip_rules" },
+  },
+  {
+    // Fase 6.7 (porte do SaaS #186): no nod a Yampi é liberada para todos os
+    // workspaces (sem integração privada).
+    id: "yampi",
+    name: "Yampi",
+    category: "attendance",
+    logo: integrationLogoPath("yampi"),
+    initials: "Ya",
+    logoSurface: logoSurface("yampi"),
+    description:
+      "Envie pedido pago, pedido aguardando pagamento (boleto/Pix) e carrinho abandonado da Yampi como conversão do lead que veio do anúncio, com os itens do pedido. Uma URL única para a conta toda.",
+    gate: { kind: "yampi_rules" },
+  },
+  {
     id: "meta",
     name: "Meta Ads",
     category: "ads",
@@ -350,6 +438,17 @@ export const integrationProviders: readonly IntegrationProviderDefinition[] = [
     logoSurface: logoSurface("pipedrive"),
     description: "Envie conversões quando o negócio avança no Pipedrive.",
     gate: { kind: "crm", provider: "pipedrive" },
+  },
+  {
+    id: "xmax",
+    name: "XMAX",
+    category: "crm",
+    logo: integrationLogoPath("xmax"),
+    initials: "Xm",
+    logoSurface: logoSurface("xmax"),
+    description:
+      "Envie conversões quando a oportunidade muda de etapa no CRM da XMAX.",
+    gate: { kind: "xmax_rules" },
   },
 ];
 

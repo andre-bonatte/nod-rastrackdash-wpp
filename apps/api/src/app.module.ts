@@ -7,6 +7,7 @@ import { RequestDurationInterceptor } from "./common/http/request-duration.inter
 import { QueueModule } from "./common/queue/queue.module";
 import { RuntimeModule } from "./common/runtime/runtime.module";
 import { ConversionRulesModule } from "./conversion-rules/conversion-rules.module";
+import { CurrencyModule } from "./currency/currency.module";
 import { DiagnosticsModule } from "./diagnostics/diagnostics.module";
 import { EmailModule } from "./email/email.module";
 import { ExternalDataModule } from "./external-data/external-data.module";
@@ -16,7 +17,9 @@ import { InboundWebhooksModule } from "./inbound-webhooks/inbound-webhooks.modul
 import { InboundWebhookProductionModule } from "./inbound-webhook-production/inbound-webhook-production.module";
 import { InboundWebhookReplayModule } from "./inbound-webhook-replay/inbound-webhook-replay.module";
 import { IntegrationsModule } from "./integrations/integrations.module";
+import { CrmModule } from "./crm/crm.module";
 import { LeadsModule } from "./leads/leads.module";
+import { ManualConversionsModule } from "./leads/manual-conversions.module";
 import { LicenseClientModule } from "./licensing-client/license-client.module";
 import { OnboardingModule } from "./onboarding/onboarding.module";
 import { ReportingModule } from "./reporting/reporting.module";
@@ -36,6 +39,7 @@ import { PipedriveModule } from "./pipedrive/pipedrive.module";
     AuthModule,
     BackofficeWhatsappWebhooksModule,
     WorkspacesModule,
+    CurrencyModule,
     DiagnosticsModule,
     ExternalDataModule,
     IntegrationsModule,
@@ -44,6 +48,8 @@ import { PipedriveModule } from "./pipedrive/pipedrive.module";
     InboundWebhookReplayModule,
     ConversionRulesModule,
     LeadsModule,
+    ManualConversionsModule,
+    CrmModule,
     ReportingModule,
     WebhooksModule,
     OpsAlertsModule,

@@ -81,6 +81,7 @@ async function createApp(
     adaptLegacyMessageRule: vi.fn(async () => ({ id: "provider_rule_1" })),
     updateRule: vi.fn(async () => ({ id: "provider_rule_1" })),
     removeRule: vi.fn(async () => undefined),
+    removeRules: vi.fn(async () => ({ results: [], removedCount: 0 })),
     listRuleExecutions: vi.fn(async () => ({ items: [] })),
   };
   const licenseClientService = {
@@ -137,7 +138,7 @@ const messageRule = {
   defaultValueCents: 10_000,
 };
 
-describe("conversion rules controller: Conversoes (Fase 3)", () => {
+describe("conversion rules controller: Conversões (Fase 3)", () => {
   it("tells any workspace member the scope capability matrix", async () => {
     const { app, server, providerConversionRulesService } =
       await createApp("member");
@@ -149,7 +150,6 @@ describe("conversion rules controller: Conversoes (Fase 3)", () => {
       .expect(({ body }) => {
         expect(body.workspaceScopeEnabled).toBe(true);
         expect(body.unsupportedWhatsappProviders).toEqual([
-          "waha",
           "zapi",
           "nod_api",
         ]);
@@ -176,10 +176,14 @@ describe("conversion rules controller: Conversoes (Fase 3)", () => {
       expect.objectContaining({
         scope: "all_numbers",
         channelIds: [],
-        mode: "observation",
       }),
       "user_1",
     );
+    // Fase 6.1c (produção direta): sem modo no pedido, a API decide (a regra
+    // de integração validada nasce enviando); o schema não força observação.
+    const forwarded = providerConversionRulesService.createRule.mock
+      .calls[0]?.[1] as Record<string, unknown>;
+    expect(forwarded.mode).toBeUndefined();
     await app.close();
   });
 
@@ -198,6 +202,45 @@ describe("conversion rules controller: Conversoes (Fase 3)", () => {
       .expect(400);
 
     expect(providerConversionRulesService.createRule).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("refuses a rule currency outside BRL/USD/EUR with a clear 400 (Fase 5.1)", async () => {
+    const { app, server, providerConversionRulesService, conversionRulesService } =
+      await createApp();
+
+    for (const [path, method, body] of [
+      ["/conversion-rules/providers", "post", { ...messageRule, defaultCurrency: "GBP" }],
+      ["/conversion-rules/providers/provider_rule_1", "patch", { defaultCurrency: "ars" }],
+      [
+        "/conversion-rules",
+        "post",
+        {
+          name: "Compra",
+          triggerType: "keyword",
+          triggerValue: "paguei",
+          eventName: "Purchase",
+          defaultValueCents: 100,
+          defaultCurrency: "GBP",
+        },
+      ],
+      ["/conversion-rules/legacy_1", "patch", { defaultCurrency: "GBP" }],
+    ] as const) {
+      const response = await (request(server) as any)
+        [method](path)
+        .set("Authorization", "Bearer refresh-token")
+        .send(body)
+        .expect(400);
+      expect(response.body.message).toBe("Moeda inválida: use BRL, USD ou EUR");
+    }
+
+    await request(server)
+      .post("/conversion-rules/providers")
+      .set("Authorization", "Bearer refresh-token")
+      .send({ ...messageRule, defaultCurrency: "usd" })
+      .expect(201);
+    expect(providerConversionRulesService.createRule).toHaveBeenCalledTimes(1);
+    expect(conversionRulesService.createRule).not.toHaveBeenCalled();
     await app.close();
   });
 
@@ -266,6 +309,35 @@ describe("conversion rules controller: Conversoes (Fase 3)", () => {
     await app.close();
   });
 
+  it("deletes several provider rules at once for managers and refuses members (porte do #161)", async () => {
+    const owner = await createApp("admin");
+    await request(owner.server)
+      .post("/conversion-rules/providers/bulk-delete")
+      .set("Authorization", "Bearer refresh-token")
+      .send({ ruleIds: ["rule_1", "rule_2"], confirmTargetRuleIds: ["rule_2"] })
+      .expect(200);
+    expect(owner.providerConversionRulesService.removeRules).toHaveBeenCalledWith(
+      "workspace_1",
+      { ruleIds: ["rule_1", "rule_2"], confirmTargetRuleIds: ["rule_2"] },
+      "user_1",
+    );
+    await request(owner.server)
+      .post("/conversion-rules/providers/bulk-delete")
+      .set("Authorization", "Bearer refresh-token")
+      .send({ ruleIds: [] })
+      .expect(400);
+    await owner.app.close();
+
+    const member = await createApp("member");
+    await request(member.server)
+      .post("/conversion-rules/providers/bulk-delete")
+      .set("Authorization", "Bearer refresh-token")
+      .send({ ruleIds: ["rule_1"] })
+      .expect(403);
+    expect(member.providerConversionRulesService.removeRules).not.toHaveBeenCalled();
+    await member.app.close();
+  });
+
   it("lists unify candidates and unifies for integration managers only", async () => {
     const owner = await createApp("admin");
     await request(owner.server)
@@ -281,7 +353,10 @@ describe("conversion rules controller: Conversoes (Fase 3)", () => {
     await request(owner.server)
       .post("/conversion-rules/providers/unify")
       .set("Authorization", "Bearer refresh-token")
-      .send({ ruleIds: ["rule_a"] })
+      // Fase 6.1a (#159): one rule is accepted by the contract (an
+      // Umbler/Unnichat automation folding into an existing rule for all
+      // numbers); the service refuses the rest. An empty list never passes.
+      .send({ ruleIds: [] })
       .expect(400);
     expect(owner.providerConversionRulesService.unifyRules).toHaveBeenCalledWith(
       "workspace_1",
@@ -375,6 +450,11 @@ describe("conversion rules controller: Conversoes (Fase 3)", () => {
           }),
       () =>
         request(server).patch("/conversion-rules/legacy_1").send({ active: false }),
+      // Fase 6.1a (#161): "Excluir selecionadas" is a write too.
+      () =>
+        request(server)
+          .post("/conversion-rules/providers/bulk-delete")
+          .send({ ruleIds: ["rule_a"] }),
     ];
     for (const write of writes) {
       await write()
@@ -384,6 +464,7 @@ describe("conversion rules controller: Conversoes (Fase 3)", () => {
     }
     expect(providerConversionRulesService.createRule).not.toHaveBeenCalled();
     expect(providerConversionRulesService.unifyRules).not.toHaveBeenCalled();
+    expect(providerConversionRulesService.removeRules).not.toHaveBeenCalled();
     expect(providerConversionRulesService.updateRule).not.toHaveBeenCalled();
     expect(conversionRulesService.updateRule).not.toHaveBeenCalled();
 

@@ -73,6 +73,38 @@ export type IntegrationHubSnapshot = {
     loaded: boolean;
     ruleCount: number;
     activeRuleCount: number;
+    /** Fase 5.3: a URL única da Payt já foi gerada. */
+    integrationUrl?: boolean;
+  };
+  /**
+   * Fase 6.5: Braip, same shape as Payt. Absent = no rule read yet (the card
+   * is still offered: no gate).
+   */
+  braip?: {
+    loaded: boolean;
+    ruleCount: number;
+    activeRuleCount: number;
+    integrationUrl?: boolean;
+  };
+  /**
+   * Fase 6.7: Yampi, same shape as Braip. Open to every workspace in the
+   * student edition (no private-integration gate). Absent = no rule read yet
+   * (the card is still offered).
+   */
+  yampi?: {
+    loaded: boolean;
+    ruleCount: number;
+    activeRuleCount: number;
+    integrationUrl?: boolean;
+  };
+  /**
+   * XMAX CRM: no connection, only rules in Conversões. Absent = no rule read
+   * yet (the card is still offered).
+   */
+  xmax?: {
+    loaded: boolean;
+    ruleCount: number;
+    activeRuleCount: number;
   };
   crm: {
     kommo: CrmSnapshot;
@@ -140,7 +172,7 @@ function inboundDecision(
         production > 0
           ? { label: "Enviando conversões", tone: "ok" }
           : observation > 0
-            ? { label: "Em teste", tone: "ok" }
+            ? { label: "Envio desligado", tone: "warn" }
             : { label: "Pausada", tone: "warn" },
       detail: plural(connections.length, "conexão", "conexões"),
     };
@@ -214,7 +246,67 @@ function whatsappDecision(
 }
 
 function paytDecision(snapshot: IntegrationHubSnapshot): CardDecision {
-  const { loaded, ruleCount, activeRuleCount } = snapshot.payt;
+  return salesPlatformDecision(snapshot.payt);
+}
+
+/** Braip (6.5): always offered; state from its rules and single URL. */
+function braipDecision(snapshot: IntegrationHubSnapshot): CardDecision {
+  return salesPlatformDecision(
+    snapshot.braip ?? { loaded: true, ruleCount: 0, activeRuleCount: 0 },
+  );
+}
+
+/** Yampi (6.7): always offered (no gate); state from its rules and single URL. */
+function yampiDecision(snapshot: IntegrationHubSnapshot): CardDecision {
+  return salesPlatformDecision(
+    snapshot.yampi ?? { loaded: true, ruleCount: 0, activeRuleCount: 0 },
+  );
+}
+
+/** XMAX (CRM): always offered; state from its rules (no connection, no URL). */
+function xmaxDecision(snapshot: IntegrationHubSnapshot): CardDecision {
+  const { loaded, ruleCount, activeRuleCount } = snapshot.xmax ?? {
+    loaded: true,
+    ruleCount: 0,
+    activeRuleCount: 0,
+  };
+
+  if (ruleCount === 0) {
+    return loaded
+      ? available
+      : {
+          state: "available",
+          status: { label: "Não foi possível verificar", tone: "warn" },
+          detail: null,
+        };
+  }
+
+  return {
+    state: "active",
+    status:
+      activeRuleCount > 0
+        ? { label: "Ativa", tone: "ok" }
+        : { label: "Regras pausadas", tone: "warn" },
+    detail: plural(ruleCount, "regra", "regras"),
+  };
+}
+
+function salesPlatformDecision(platform: {
+  loaded: boolean;
+  ruleCount: number;
+  activeRuleCount: number;
+  integrationUrl?: boolean;
+}): CardDecision {
+  const { loaded, ruleCount, activeRuleCount, integrationUrl = false } =
+    platform;
+
+  if (ruleCount === 0 && integrationUrl) {
+    return {
+      state: "active",
+      status: { label: "URL criada, sem regras", tone: "warn" },
+      detail: "URL única",
+    };
+  }
 
   if (ruleCount === 0) {
     return loaded
@@ -322,6 +414,12 @@ function decide(
       return crmDecision(snapshot, gate.provider);
     case "payt_rules":
       return paytDecision(snapshot);
+    case "braip_rules":
+      return braipDecision(snapshot);
+    case "yampi_rules":
+      return yampiDecision(snapshot);
+    case "xmax_rules":
+      return xmaxDecision(snapshot);
     case "always":
       return definition.id === "meta" ? metaDecision(snapshot) : available;
   }

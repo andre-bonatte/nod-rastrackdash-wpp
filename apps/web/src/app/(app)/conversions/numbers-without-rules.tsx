@@ -8,7 +8,8 @@ import type { ConversionNumber } from "./conversion-rules-view";
 /**
  * Números que não entram nas regras de frase, etiqueta e catálogo, em dois
  * grupos que não se misturam:
- * - “Em breve”: WAHA, Z-API e NOD API (ainda não participam das regras);
+ * - “Em breve”: Z-API e NOD API (ainda não participam das regras). A WAHA
+ *   já entra nas regras de frase como a Uazapi;
  * - provedores que funcionam normalmente (Gupshup, Data Crazy, WhatsApp Cloud
  *   API): as conversões chegam pelo webhook do provedor, só não há regra de
  *   frase para eles. Nunca recebem o rótulo “Em breve”.

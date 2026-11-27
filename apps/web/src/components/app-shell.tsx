@@ -16,18 +16,20 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
-  Route,
   Send,
   Settings2,
   ShieldCheck,
+  SquareKanban,
   UsersRound,
   X,
+  Zap,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState, useTransition } from "react";
+import { BrandMark, BrandName } from "./brand";
 import { LogoutButton } from "./logout-button";
 import { BrandFooter } from "./brand-footer";
 import { DataAutoRefresh } from "./data-auto-refresh";
@@ -47,20 +49,21 @@ type ClientNavigationId = (typeof clientNavigation)[number]["id"];
 const navigationIconById: Record<ClientNavigationId, LucideIcon> = {
   overview: LayoutDashboard,
   leads: UsersRound,
+  crm: SquareKanban,
   reports: BarChart3,
   events: Send,
   integrations: Plug,
-  conversions: Route,
+  conversions: Zap,
   settings: Settings2,
 };
 
 const navigationGroupDefinitions = [
   {
-    label: "Operacao",
-    ids: ["overview", "leads", "reports", "events"],
+    label: "Operação",
+    ids: ["overview", "leads", "crm", "reports", "events"],
   },
   {
-    label: "Gestao",
+    label: "Gestão",
     ids: ["integrations", "conversions", "settings"],
   },
 ] as const;
@@ -90,22 +93,10 @@ function workspaceAccessLabel(workspace: CurrentWorkspaceDto): string {
 
 function workspaceRoleLabel(role: WorkspaceListEntryDto["role"]): string {
   if (role === "owner") {
-    return "responsavel da conta";
+    return "responsável da conta";
   }
 
   return role === "admin" ? "administrador" : "analista";
-}
-
-function BrandMark({ brand }: { brand: BrandConfig }) {
-  if (brand.logoUrl) {
-    // eslint-disable-next-line @next/next/no-img-element -- arbitrary
-    // student-provided logo URL, outside next/image's static domain config.
-    return <img className="brand-mark brand-mark-logo" src={brand.logoUrl} alt="" />;
-  }
-
-  return (
-    <span className="brand-mark">{brand.name.trim().charAt(0).toUpperCase() || "R"}</span>
-  );
 }
 
 export function AppShell({
@@ -261,12 +252,12 @@ export function AppShell({
         <Link
           className="brand"
           href="/overview"
-          aria-label={`${brand.name} - ir para a Visao geral`}
+          aria-label={`${brand.name} - ir para a Visão geral`}
           onClick={closeMobileMenu}
         >
-          <BrandMark brand={brand} />
+          <BrandMark brand={brand} gradientId="rastrackdash-r-mobile" />
           <span className="brand-copy">
-            <strong>{brand.name}</strong>
+            <BrandName brand={brand} />
           </span>
         </Link>
         <button
@@ -295,12 +286,12 @@ export function AppShell({
           <Link
             className="brand"
             href="/overview"
-            aria-label={`${brand.name} - ir para a Visao geral`}
+            aria-label={`${brand.name} - ir para a Visão geral`}
             onClick={closeMobileMenu}
           >
-            <BrandMark brand={brand} />
+            <BrandMark brand={brand} gradientId="rastrackdash-r-sidebar" />
             <span className="brand-copy">
-              <strong>{brand.name}</strong>
+              <BrandName brand={brand} />
             </span>
           </Link>
           <button
@@ -364,7 +355,7 @@ export function AppShell({
                     <PresentationMask placeholder="acesso demonstrativo">
                       {workspace
                         ? `${workspace.slug} - ${workspaceAccessLabel(workspace)}`
-                        : `${workspaces.length} ${workspaces.length === 1 ? "empresa disponivel" : "empresas disponiveis"}`}
+                        : `${workspaces.length} ${workspaces.length === 1 ? "empresa disponível" : "empresas disponíveis"}`}
                     </PresentationMask>
                   </small>
                 </span>
@@ -414,7 +405,7 @@ export function AppShell({
                 })}
                 {workspaceSwitchError ? (
                   <p className="workspace-selector-error" role="alert">
-                    Nao foi possivel abrir esta empresa.
+                    Não foi possível abrir esta empresa.
                   </p>
                 ) : null}
               </div>
@@ -424,14 +415,14 @@ export function AppShell({
               <span>Workspace</span>
               <strong>
                 <PresentationMask placeholder="Workspace demonstrativo">
-                  {workspace?.name ?? "Workspace indisponivel"}
+                  {workspace?.name ?? "Workspace indisponível"}
                 </PresentationMask>
               </strong>
               <small>
                 <PresentationMask placeholder="acesso demonstrativo">
                   {workspace
                     ? `${workspace.slug} - ${workspaceAccessLabel(workspace)}`
-                    : "Sessao autenticada"}
+                    : "Sessão autenticada"}
                 </PresentationMask>
               </small>
             </>
@@ -475,7 +466,7 @@ export function AppShell({
         {workspace?.platformRole ? (
           <nav
             className="sidebar-nav platform-sidebar-nav"
-            aria-label="Administracao da plataforma"
+            aria-label="Administração da plataforma"
           >
             <p className="nav-label">Plataforma</p>
             <Link
@@ -538,7 +529,10 @@ export function AppShell({
             </form>
           </div>
         ) : null}
-        {workspace ? <DataAutoRefresh source={dataSource ?? null} /> : null}
+        {/* The CRM board refreshes itself (counts + first pages only). */}
+        {workspace && !pathname.startsWith("/crm") ? (
+          <DataAutoRefresh source={dataSource ?? null} />
+        ) : null}
         {children}
         <BrandFooter brand={brand} className="content-footer" />
       </main>

@@ -3,7 +3,11 @@
 import type {
   ConversionEventCategoryDto,
   ConversionEventNameDto,
+  IntegrationDetectedProductDto,
+  IntegrationEndpointDto,
+  IntegrationEndpointProviderDto,
   ProviderConversionRuleCapabilitiesDto,
+  ProviderConversionRuleDto,
   ProviderConversionRuleOriginDto,
 } from "@wpptrack/shared";
 import {
@@ -17,21 +21,55 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { PresentationMask } from "../../../components/presentation-mask";
 import {
+  RuleCurrencySelect,
+  useWorkspaceCurrency,
+} from "../../../components/workspace-currency";
+import {
   accentEventCopy,
   paytBetaBadge,
+  braipEventExplanations,
   paytEventExplanations,
+  yampiEventExplanations,
   paytEventLabel,
   ruleEventLabelForOrigin,
 } from "./event-copy";
+import { LeadSubmittedOverrideNotice } from "./lead-submitted-override";
 import { conversionsLicenseLockedNote } from "./license-lock";
 import { NumbersWithoutRules } from "./numbers-without-rules";
 import { MessagePhraseFields } from "./message-phrase-fields";
+import { PendingNumbersWarning } from "./pending-numbers";
 import { PaytSetupPanel } from "./payt-setup";
 import { UmblerAutomationPayloadPanel } from "./umbler-automation-payload";
+import { XmaxPayloadExample } from "./xmax-payload-example";
+import { ValueSourceFields } from "./value-source-fields";
+import {
+  firstFreeWebhookEvent,
+  isWebhookFamilyOrigin,
+  webhookSourceOfOrigin,
+  webhookRuleForEvent,
+  webhookRuleName,
+  isObservationOnlyOrigin,
+  xmaxEventDescription,
+} from "./webhook-view";
 import { UnnichatAutomationSetupPanel } from "../integrations/unnichat-setup";
 import { UazapiLabelPicker } from "../integrations/uazapi-label-picker";
-import type { ConversionScreenActionResult } from "./actions";
 import {
+  findEventEndpoint,
+  goHighLevelSetupSteps,
+  goHighLevelWebhookInstruction,
+  isSalesPlatform,
+} from "../integrations/single-url/single-url-copy";
+import {
+  EnsureUrlButton,
+  IntegrationUrlBox,
+  ProductFilterPicker,
+  type SingleUrlActions,
+} from "../integrations/single-url/single-url-panels";
+import { loadGhlPipelinesAction } from "./actions";
+import type { ConversionScreenActionResult } from "./actions";
+import { GhlStagePicker } from "./ghl-stage-picker";
+import {
+  automationPlatformOf,
   contactMessageProviders,
   crmManageHref,
   hubProviderForInbound,
@@ -51,10 +89,12 @@ import {
 } from "./conversion-rules-view";
 import type { ComingSoonNumber } from "./conversions-data";
 import {
+  automationSingleConnectionNote,
   buildRulePayload,
   emptyRuleDraft,
   mintRequestKey,
   paytSingleConnectionNote,
+  salesSingleConnectionNote,
   resolveRuleConnectionId,
   scopeIssue,
   type RuleDraft,
@@ -85,7 +125,7 @@ export type NewRuleFlowProps = {
   numbers: ConversionNumber[];
   connections: ConversionConnection[];
   capabilities: ProviderConversionRuleCapabilitiesDto | null;
-  /** Números de WAHA, Z-API e NOD API: aparecem como “Em breve”. */
+  /** Números de Z-API e NOD API: aparecem como “Em breve”. */
   comingSoonNumbers?: ComingSoonNumber[];
   /** Licença bloqueada: o fluxo inteiro fica desabilitado (a API recusaria com 423). */
   licenseLocked?: boolean;
@@ -94,7 +134,54 @@ export type NewRuleFlowProps = {
   confirmAction: ConfirmAction;
   onBusyChange?: (busy: boolean) => void;
   onFinished: () => void;
+  /** Fase 5.3: produtos vistos nas vendas da Payt (filtro opcional). */
+  paytProducts?: IntegrationDetectedProductDto[];
+  /** Fase 6.5: produtos vistos nas vendas da Braip (filtro opcional). */
+  braipProducts?: IntegrationDetectedProductDto[];
+  /** Fase 6.7: produtos vistos nas vendas da Yampi (filtro opcional). */
+  yampiProducts?: IntegrationDetectedProductDto[];
+  /** Fase 5.3: URLs únicas/por evento já geradas (sem a chave). */
+  integrationEndpoints?: IntegrationEndpointDto[];
+  /** Presente quando a URL única está ativa no workspace. */
+  singleUrlActions?: SingleUrlActions;
+  /** GET /channels de alguma conexão falhou: a lista de números está incompleta. */
+  numbersUnavailable?: boolean;
+  /** Webhook / n8n: as regras dele (uma por evento). */
+  webhookRules?: readonly ProviderConversionRuleDto[];
 };
+
+/** Passos de uma origem: o Webhook / n8n vale sempre para todos os números. */
+function stepsFor(origin: RuleOriginId | null) {
+  return isWebhookFamilyOrigin(origin)
+    ? stepOrder.filter((item) => item.id !== "scope")
+    : stepOrder;
+}
+
+/** Porte do #165: números que não puderam ser lidos não viram "sem número". */
+export const numbersUnavailableNote =
+  "Não deu para carregar os números de alguma conexão agora. Recarregue a página em instantes antes de escolher números.";
+
+/** Plataforma da URL única/por evento de uma origem de automação. */
+export function singleUrlProviderFor(
+  origin: RuleOriginId | null,
+): IntegrationEndpointProviderDto | null {
+  switch (origin) {
+    case "automation_payt":
+      return "payt";
+    case "automation_braip":
+      return "braip";
+    case "automation_yampi":
+      return "yampi";
+    case "automation_unnichat":
+      return "unnichat";
+    case "automation_umbler":
+      return "umbler";
+    case "automation_gohighlevel":
+      return "gohighlevel";
+    default:
+      return null;
+  }
+}
 
 const unknownCreateMessage =
   "Não deu para confirmar se a regra foi criada. Use “Conferir e concluir”: repetir este mesmo pedido nunca cria uma regra duplicada.";
@@ -117,19 +204,43 @@ export function NewRuleFlow({
   confirmAction,
   onBusyChange,
   onFinished,
+  paytProducts = [],
+  braipProducts = [],
+  yampiProducts = [],
+  integrationEndpoints = [],
+  singleUrlActions,
+  numbersUnavailable = false,
+  webhookRules = [],
 }: NewRuleFlowProps) {
   const startOrigin =
     initialOrigin && offeredOrigins.includes(initialOrigin) ? initialOrigin : null;
   const [origin, setOrigin] = useState<RuleOriginId | null>(startOrigin);
   const [step, setStep] = useState<Step>(startOrigin ? "event" : "origin");
+  // Rascunho inicial de uma origem. Webhook / n8n: todos os números, no
+  // primeiro evento sem regra.
+  function draftFor(next: RuleOriginId): RuleDraft | null {
+    if (!isProviderOrigin(next)) return null;
+    const draft = withDefaultConnection(
+      emptyRuleDraft(next),
+      connections,
+      capabilities,
+    );
+    return isWebhookFamilyOrigin(next)
+      ? {
+          ...draft,
+          scope: "all_numbers",
+          // XMAX CRM: sempre o valor fixo da regra.
+          ...(next === "automation_xmax"
+            ? { webhookValueSource: "fixed" as const }
+            : {}),
+          eventName:
+            firstFreeWebhookEvent(webhookRules, webhookSourceOfOrigin(next)) ??
+            draft.eventName,
+        }
+      : draft;
+  }
   const [draft, setDraft] = useState<RuleDraft | null>(() =>
-    startOrigin && isProviderOrigin(startOrigin)
-      ? withDefaultConnection(
-          emptyRuleDraft(startOrigin),
-          connections,
-          capabilities,
-        )
-      : null,
+    startOrigin ? draftFor(startOrigin) : null,
   );
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -145,10 +256,26 @@ export function NewRuleFlow({
   const [result, setResult] = useState<ConversionScreenActionResult | null>(null);
   const [urlVisible, setUrlVisible] = useState(true);
 
+  const workspaceCurrency = useWorkspaceCurrency();
   const context = useMemo(
-    () => ({ numbers, connections, capabilities }),
-    [numbers, connections, capabilities],
+    () => ({
+      numbers,
+      connections,
+      capabilities,
+      workspaceCurrency,
+      singleUrl: Boolean(singleUrlActions),
+      webhookRules,
+    }),
+    [
+      numbers,
+      connections,
+      capabilities,
+      workspaceCurrency,
+      singleUrlActions,
+      webhookRules,
+    ],
   );
+  const steps = stepsFor(origin);
   const definition = origin ? ruleOriginDefinition(origin) : null;
   const locked = inFlight !== null;
   // Sending or uncertain: the request (key + exact payload) lives only here,
@@ -176,11 +303,7 @@ export function NewRuleFlow({
   function chooseOrigin(next: RuleOriginId) {
     setError(null);
     setOrigin(next);
-    setDraft(
-      isProviderOrigin(next)
-        ? withDefaultConnection(emptyRuleDraft(next), connections, capabilities)
-        : null,
-    );
+    setDraft(draftFor(next));
   }
 
   function goNext() {
@@ -191,6 +314,22 @@ export function NewRuleFlow({
         return;
       }
       setStep("event");
+      return;
+    }
+    if (step === "event" && draft && isWebhookFamilyOrigin(draft.origin)) {
+      // Uma regra (uma URL) por evento: um evento já usado fica com a URL dele.
+      const source = webhookSourceOfOrigin(draft.origin);
+      const existing = webhookRuleForEvent(webhookRules, draft.eventName, source);
+      if (existing) {
+        setError(
+          `${ruleEventLabelForOrigin(draft.origin, draft.eventName)} já tem a regra “${existing.conversionRule.name}”: use a URL dela.`,
+        );
+        return;
+      }
+      if (!draft.name.trim()) {
+        patch({ name: webhookRuleName(draft.eventName, source) });
+      }
+      setStep("details");
       return;
     }
     if (step === "event") {
@@ -217,8 +356,8 @@ export function NewRuleFlow({
 
   function goBack() {
     setError(null);
-    const index = stepOrder.findIndex((item) => item.id === step);
-    if (index > 0) setStep(stepOrder[index - 1]!.id);
+    const index = steps.findIndex((item) => item.id === step);
+    if (index > 0) setStep(steps[index - 1]!.id);
   }
 
   async function confirm(request: NonNullable<typeof inFlight>) {
@@ -322,12 +461,37 @@ export function NewRuleFlow({
   }
 
   if (step === "done" && result) {
+    const singleUrlProvider = singleUrlProviderFor(origin);
     return (
       <div className="conversion-flow-result provider-conversion-builder" role="status">
         <div className="feedback-banner success">
           <strong>{result.replayed ? "Regra já existia" : "Regra criada"}</strong>
           <span>{result.message}</span>
         </div>
+        {result.ruleId && result.pendingNumbers?.length ? (
+          <PendingNumbersWarning
+            ruleId={result.ruleId}
+            pendingNumbers={result.pendingNumbers}
+            numbers={numbers}
+            mode={result.ruleMode ?? "production"}
+            canManage
+          />
+        ) : null}
+        {origin === "automation_roichat" ? (
+          <p className="action-note">
+            Pronto para receber: as compras chegam pela URL de cada número do
+            ROI Chat (a mesma da entrada do lead). Peça ao ROI Chat para enviar
+            a compra com event_name &quot;Purchase&quot;, valor_venda e moeda.
+          </p>
+        ) : null}
+        {singleUrlProvider && draft && singleUrlActions && !result.webhookUrl ? (
+          <SingleUrlAfterCreate
+            provider={singleUrlProvider}
+            eventName={draft.eventName}
+            endpoints={integrationEndpoints}
+            actions={singleUrlActions}
+          />
+        ) : null}
         {result.webhookUrl && urlVisible ? (
           <div className="conversion-webhook-url">
             <label className="conversion-field">
@@ -336,7 +500,10 @@ export function NewRuleFlow({
                   ? "URL de postback da Payt (exibida uma única vez)"
                   : draft?.origin === "automation_unnichat"
                     ? "URL da regra no Unnichat (exibida uma única vez)"
-                    : "Endereço da automação (exibido uma única vez)"}
+                    : isWebhookFamilyOrigin(draft?.origin) ||
+                        draft?.origin === "automation_gohighlevel"
+                      ? "URL da regra (exibida uma única vez)"
+                      : "Endereço da automação (exibido uma única vez)"}
               </span>
               <input
                 readOnly
@@ -360,6 +527,29 @@ export function NewRuleFlow({
                   draft.eventName,
                 )}
               />
+            ) : draft?.origin === "automation_gohighlevel" ? (
+              <ol className="action-note">
+                {goHighLevelSetupSteps(draft.eventName).map((step) => (
+                  <li key={step}>{step}</li>
+                ))}
+              </ol>
+            ) : draft?.origin === "automation_xmax" ? (
+              <>
+                <p className="action-note">
+                  Use esta URL na automação da etapa no CRM da XMAX (uma URL por
+                  evento). A regra começa em observação: as chamadas aparecem em
+                  Eventos recebidos marcadas “Em observação” e nada vai para a
+                  Meta. O passo a passo fica em Gerenciar.
+                </p>
+                <XmaxPayloadExample />
+              </>
+            ) : draft?.origin === "automation_webhook" ? (
+              <p className="action-note">
+                Use esta URL no n8n ou no painel (POST com o JSON do lead). A
+                regra começa em observação: confira o recebimento antes de
+                ativar o envio. O passo a passo e o fluxo pronto ficam em
+                Gerenciar.
+              </p>
             ) : draft ? (
               <UmblerAutomationPayloadPanel eventName={draft.eventName} />
             ) : null}
@@ -381,13 +571,13 @@ export function NewRuleFlow({
     );
   }
 
-  const currentIndex = stepOrder.findIndex((item) => item.id === step);
+  const currentIndex = steps.findIndex((item) => item.id === step);
   const crmOrigin = origin && definition?.kind === "crm" ? (origin as CrmRuleOrigin) : null;
 
   return (
     <div className="conversion-flow provider-conversion-builder">
       <ol className="conversion-flow-steps" aria-label="Etapas da nova regra">
-        {stepOrder.map((item, index) => (
+        {steps.map((item, index) => (
           <li
             key={item.id}
             className={
@@ -425,6 +615,7 @@ export function NewRuleFlow({
         <EventStep
           draft={draft}
           capabilities={capabilities}
+          webhookRules={webhookRules}
           onChange={(eventName) => patch({ eventName })}
         />
       ) : null}
@@ -438,6 +629,7 @@ export function NewRuleFlow({
           comingSoonNumbers={comingSoonNumbers}
           onChange={patch}
           disabled={locked || licenseLocked}
+          numbersUnavailable={numbersUnavailable}
         />
       ) : null}
 
@@ -449,6 +641,14 @@ export function NewRuleFlow({
           capabilities={capabilities}
           onChange={patch}
           disabled={locked || licenseLocked}
+          paytProducts={
+            draft.origin === "automation_braip"
+              ? braipProducts
+              : draft.origin === "automation_yampi"
+                ? yampiProducts
+                : paytProducts
+          }
+          singleUrl={Boolean(singleUrlActions)}
         />
       ) : null}
 
@@ -606,13 +806,27 @@ function PaytEventStep({
   const eventNames =
     originEventNames(draft.origin, capabilities) ?? definition.allowedEvents ?? [];
   const beta = originBetaEvents(draft.origin, capabilities);
+  // Fase 6.5/6.7: a Braip e a Yampi usam o mesmo passo, com os seus rótulos.
+  const braip = draft.origin === "automation_braip";
+  const yampi = draft.origin === "automation_yampi";
+  const platform = braip ? "Braip" : yampi ? "Yampi" : "Payt";
+  const explanations = braip
+    ? braipEventExplanations
+    : yampi
+      ? yampiEventExplanations
+      : paytEventExplanations;
 
   return (
     <fieldset className="conversion-flow-fieldset">
-      <legend>Qual venda da Payt vai para a Meta?</legend>
+      <legend>Qual venda da {platform} vai para a Meta?</legend>
       <p className="muted">
-        O evento vem do status de cada venda e o valor vem da própria venda da
-        Payt. Crie uma regra para cada evento que quiser enviar.
+        O evento vem do status de cada venda e o valor vem da própria venda da{" "}
+        {platform}. Crie uma regra para cada evento que quiser enviar.
+        {braip
+          ? " Reembolso, chargeback e cancelamento são recebidos e ignorados."
+          : yampi
+            ? " Cancelamento, reembolso e pagamento recusado são recebidos e ignorados."
+            : ""}
       </p>
       <div className="conversion-origin-grid">
         {eventNames.map((eventName) => (
@@ -622,14 +836,14 @@ function PaytEventStep({
           >
             <input
               type="radio"
-              name="payt-event"
+              name={braip ? "braip-event" : yampi ? "yampi-event" : "payt-event"}
               value={eventName}
               checked={draft.eventName === eventName}
               onChange={() => onChange(eventName)}
             />
             <span>
               <strong>
-                {paytEventLabel(eventName)}
+                {ruleEventLabelForOrigin(draft.origin, eventName)}
                 {beta.includes(eventName) ? (
                   <>
                     {" "}
@@ -639,7 +853,7 @@ function PaytEventStep({
                   </>
                 ) : null}
               </strong>
-              <small>{paytEventExplanations[eventName] ?? ""}</small>
+              <small>{explanations[eventName] ?? ""}</small>
             </span>
           </label>
         ))}
@@ -651,14 +865,30 @@ function PaytEventStep({
 function EventStep({
   draft,
   capabilities,
+  webhookRules = [],
   onChange,
 }: {
   draft: RuleDraft;
   capabilities: ProviderConversionRuleCapabilitiesDto | null;
+  /** Webhook / n8n: uma regra (uma URL) por evento. */
+  webhookRules?: readonly ProviderConversionRuleDto[];
   onChange: (eventName: ConversionEventNameDto) => void;
 }) {
   const definition = ruleOriginDefinition(draft.origin);
-  if (draft.origin === "automation_payt") {
+  const webhook = isWebhookFamilyOrigin(draft.origin);
+  const takenBy = (eventName: ConversionEventNameDto) =>
+    webhook
+      ? webhookRuleForEvent(
+          webhookRules,
+          eventName,
+          webhookSourceOfOrigin(draft.origin),
+        )
+      : null;
+  if (
+    draft.origin === "automation_payt" ||
+    draft.origin === "automation_braip" ||
+    draft.origin === "automation_yampi"
+  ) {
     return (
       <PaytEventStep
         draft={draft}
@@ -682,8 +912,9 @@ function EventStep({
       <legend>Qual evento vai para a Meta?</legend>
       {definition.lockedEvent ? (
         <p className="muted">
-          Pedidos do catálogo sempre viram Compra realizada, com o valor
-          calculado pelo catálogo.
+          {draft.origin === "automation_roichat"
+            ? "O ROI Chat avisa a compra com event_name Purchase, então o evento é sempre Compra realizada, com o valor e a moeda de cada compra."
+            : "Pedidos do catálogo sempre viram Compra realizada, com o valor calculado pelo catálogo."}
         </p>
       ) : null}
       <label className="conversion-field">
@@ -700,8 +931,13 @@ function EventStep({
               {events
                 .filter((event) => event.category === category)
                 .map((event) => (
-                  <option key={event.eventName} value={event.eventName}>
+                  <option
+                    key={event.eventName}
+                    value={event.eventName}
+                    disabled={Boolean(takenBy(event.eventName))}
+                  >
                     {accentEventCopy(event.label)}
+                    {takenBy(event.eventName) ? " (já tem regra)" : ""}
                   </option>
                 ))}
             </optgroup>
@@ -710,8 +946,35 @@ function EventStep({
       </label>
       <div className="provider-conversion-event-hint">
         <span className="micro-label">{accentEventCopy(metadata.label)}</span>
-        <small>{accentEventCopy(metadata.description)}</small>
+        <small>
+          {accentEventCopy(
+            draft.origin === "automation_xmax"
+              ? xmaxEventDescription(metadata.description)
+              : metadata.description,
+          )}
+        </small>
       </div>
+      {/* Produção direta: toda regra nova já nasce enviando (menos o
+          Webhook / n8n, que começa em observação). */}
+      <LeadSubmittedOverrideNotice
+        enabled={capabilities?.leadSubmittedRuleOverrideEnabled === true}
+        eventName={definition.lockedEvent ?? draft.eventName}
+        mode={webhook ? "observation" : "production"}
+      />
+      {draft.origin === "automation_xmax" ? (
+        <p className="action-note">
+          A automação da etapa no CRM da XMAX chama a URL desta regra quando a
+          oportunidade entra na etapa. Vale para os leads de qualquer número
+          conectado; o evento enviado à Meta é o escolhido aqui. Uma regra por
+          evento.
+        </p>
+      ) : webhook ? (
+        <p className="action-note">
+          O n8n, o painel ou o robô chama a URL desta regra quando o evento
+          acontece. Vale para os leads de qualquer número conectado; o evento
+          enviado à Meta é o escolhido aqui. Uma regra por evento.
+        </p>
+      ) : null}
       {draft.origin === "automation_umbler" ? (
         <p className="action-note">
           A automação da Umbler reconhece Lead qualificado e Compra realizada.
@@ -742,7 +1005,9 @@ export function ScopeStep({
   onChange,
   disabled,
   connectionLocked = false,
+  initialCrossConnection = true,
   legend = "Em quais números esta regra vale?",
+  numbersUnavailable = false,
 }: {
   draft: RuleDraft;
   numbers: ConversionNumber[];
@@ -753,20 +1018,26 @@ export function ScopeStep({
   disabled: boolean;
   /** Edição: a conexão de uma automação por endereço não muda. */
   connectionLocked?: boolean;
+  /** Editing: whether the saved rule already spans every connection. */
+  initialCrossConnection?: boolean;
   legend?: string;
+  /**
+   * The numbers of some connection could not be read (GET /channels failed):
+   * an empty list must not read as "no number" or "number removed".
+   */
+  numbersUnavailable?: boolean;
 }) {
   const definition = ruleOriginDefinition(draft.origin);
-  const connectionOptions = connectionsForOrigin(
-    draft.origin,
-    connections,
-    capabilities,
-  );
-  const connectionBound = definition.connection === "same_provider";
+  // Umbler/Unnichat (Fase 6.1a, porte do #159): "Todos os números" pode
+  // valer para todas as conexões do provedor; números específicos vêm de UMA
+  // conexão (a da própria regra ao editar).
+  const automation = definition.connection === "provider_anchor";
+  const platformOf = automationPlatformOf(draft.origin);
   const connection = connections.find((item) => item.id === draft.connectionId);
   const available = numbersForOrigin(
     draft.origin,
     numbers,
-    connectionBound ? (draft.connectionId ?? "__none__") : null,
+    automation && connectionLocked ? (draft.connectionId ?? "__none__") : null,
     capabilities,
     draft.messageAuthorScope,
   );
@@ -776,10 +1047,23 @@ export function ScopeStep({
   const wrongAuthor = numbersForOrigin(
     draft.origin,
     numbers,
-    connectionBound ? (draft.connectionId ?? "__none__") : null,
+    automation && connectionLocked ? (draft.connectionId ?? "__none__") : null,
     capabilities,
     "both",
   ).filter((number) => !availableIds.has(number.id));
+  // Umbler/Unnichat "Todos os números": só a conexão da regra (formato
+  // antigo) ou todas as conexões do provedor (explícito).
+  const allOfConnection =
+    automation && draft.scope === "all_numbers" && !draft.crossConnection;
+  const allOfProvider =
+    draft.scope === "all_numbers" && (!automation || draft.crossConnection);
+  const legacyCross = initialCrossConnection;
+  // Números específicos de uma automação ficam numa conexão só: depois do
+  // primeiro número, os das outras conexões ficam desabilitados.
+  const lockedConnectionId = automation
+    ? (numbers.find((number) => draft.channelIds.includes(number.id))
+        ?.connectionId ?? null)
+    : null;
   const grouped = new Map<string, ConversionNumber[]>();
   for (const number of available) {
     grouped.set(number.connectionId, [...(grouped.get(number.connectionId) ?? []), number]);
@@ -796,56 +1080,77 @@ export function ScopeStep({
     <fieldset className="conversion-flow-fieldset" disabled={disabled}>
       <legend>{legend}</legend>
 
-      {connectionBound && connectionLocked ? (
+      {automation && draft.origin === "automation_roichat" ? (
         <p className="action-note">
-          Conexão que chama o endereço:{" "}
-          <strong>{connection?.displayName ?? "conexão removida"}</strong>
+          Cada número do ROI Chat tem a própria URL, que já recebe a entrada e
+          a compra: a compra de um número nunca vale para outro.
         </p>
-      ) : connectionBound ? (
-        <label className="conversion-field">
-          <span className="field-label">Conexão que chama o endereço</span>
-          <select
-            value={draft.connectionId ?? ""}
-            onChange={(event) =>
-              onChange({
-                connectionId: event.target.value || null,
-                channelIds: [],
-              })
-            }
-          >
-            <option value="">Escolha a conexão</option>
-            {connectionOptions.map((option) => (
-              <option key={option.id} value={option.id}>
-                {option.displayName}
-              </option>
-            ))}
-          </select>
-          <small className="action-note">
-            Automações por endereço ficam ligadas à conexão que as chama.
-          </small>
-        </label>
+      ) : automation && draft.origin === "automation_gohighlevel" ? (
+        <p className="action-note">
+          Uma URL por regra serve para todas as localizações do GoHighLevel: o
+          número é o da localização que o Workflow envia, nunca de outra.
+        </p>
+      ) : automation ? (
+        <p className="action-note">
+          Uma regra serve para todos os números {platformOf}: a mesma URL
+          vale em todos os fluxos, de qualquer conexão.
+        </p>
       ) : null}
 
       <div className="conversion-scope-options" role="radiogroup" aria-label="Alcance">
+        {automation && connectionLocked ? (
+          // Editing an Umbler/Unnichat rule: its own connection only (the
+          // historical "Todos os números"), or widened to every connection.
+          <label
+            className={`conversion-scope-option${allOfConnection ? " is-selected" : ""}`}
+          >
+            <input
+              type="radio"
+              name="conversion-scope"
+              value="all_numbers_connection"
+              checked={allOfConnection}
+              onChange={() =>
+                onChange({ scope: "all_numbers", crossConnection: false, channelIds: [] })
+              }
+            />
+            <span>
+              <strong>
+                Todos os números de {connection?.displayName ?? "conexão removida"}
+              </strong>
+              <small>
+                {allOfConnection
+                  ? "Vale só para os números desta conexão. Os números das outras conexões ficam de fora."
+                  : "Só os números desta conexão."}
+              </small>
+            </span>
+          </label>
+        ) : null}
         <label
-          className={`conversion-scope-option${draft.scope === "all_numbers" ? " is-selected" : ""}`}
+          className={`conversion-scope-option${allOfProvider ? " is-selected" : ""}`}
         >
           <input
             type="radio"
             name="conversion-scope"
             value="all_numbers"
-            checked={draft.scope === "all_numbers"}
-            onChange={() => onChange({ scope: "all_numbers", channelIds: [] })}
+            checked={allOfProvider}
+            onChange={() =>
+              onChange({ scope: "all_numbers", crossConnection: true, channelIds: [] })
+            }
           />
           <span>
             <strong>
-              {connectionBound && connection
-                ? `Todos os números de ${connection.displayName}`
+              {automation
+                ? `Todos os números ${platformOf} (todas as conexões)`
                 : "Todos os números"}
             </strong>
             <small>
-              Vale para todos os números que funcionam com esta origem,
-              inclusive os que você conectar depois.
+              {automation && connectionLocked && !legacyCross
+                ? allOfProvider
+                  ? `Ampliar para todas as conexões: passa a valer para todos os números ${platformOf}, inclusive os que você conectar depois.`
+                  : "Ampliar para todas as conexões."
+                : automation
+                  ? `Vale para todos os números ${platformOf} conectados aqui, de todas as conexões, inclusive os que você conectar depois.`
+                  : "Vale para todos os números que funcionam com esta origem, inclusive os que você conectar depois."}
             </small>
           </span>
         </label>
@@ -862,19 +1167,26 @@ export function ScopeStep({
           <span>
             <strong>Números específicos</strong>
             <small>
-              {connectionBound
-                ? "Escolha um ou mais números desta conexão."
-                : draft.origin === "automation_payt"
-                  ? "Escolha um ou mais números de uma mesma conexão."
-                  : "Escolha um ou mais números, de qualquer conexão."}
+              {draft.scope !== "specific_numbers"
+                ? "Escolha um ou mais números."
+                : automation && connectionLocked
+                  ? `Escolha um ou mais números de ${connection?.displayName ?? "conexão removida"}, a conexão desta regra.`
+                  : automation ||
+                      draft.origin === "automation_payt" ||
+                      draft.origin === "automation_braip" ||
+                      draft.origin === "automation_yampi"
+                    ? "Escolha um ou mais números de uma mesma conexão."
+                    : "Escolha um ou mais números, de qualquer conexão."}
             </small>
           </span>
         </label>
       </div>
 
-      {draft.origin === "automation_payt" ? (
+      {draft.origin === "automation_payt" ||
+      draft.origin === "automation_braip" ||
+      draft.origin === "automation_yampi" ? (
         <p className="action-note conversion-scope-note">
-          {paytSingleConnectionNote}
+          {salesSingleConnectionNote(draft.origin)}
         </p>
       ) : null}
 
@@ -883,14 +1195,26 @@ export function ScopeStep({
           Em “Todos os números”, a etiqueta é reconhecida pelo nome em todas as
           instâncias Uazapi: escreva o nome igual ao da etiqueta no WhatsApp.
         </p>
+      ) : automation && draft.scope === "specific_numbers" && !connectionLocked ? (
+        <p className="action-note conversion-scope-note">
+          {automationSingleConnectionNote(draft.origin)}
+        </p>
+      ) : null}
+
+      {draft.scope === "specific_numbers" &&
+      numbersUnavailable &&
+      available.length > 0 ? (
+        <p className="action-note warn">{numbersUnavailableNote}</p>
       ) : null}
 
       {draft.scope === "specific_numbers" ? (
         available.length === 0 ? (
           <p className="action-note warn">
-            {connectionBound && !draft.connectionId
-              ? "Escolha a conexão para ver os números."
-              : "Nenhum número conectado funciona com esta origem."}
+            {numbersUnavailable
+              ? numbersUnavailableNote
+              : automation && connectionLocked
+                ? "O número da conexão desta regra foi removido. Use “Todos os números” ou crie uma regra nova."
+                : "Nenhum número conectado funciona com esta origem."}
           </p>
         ) : (
           <div className="conversion-number-picker">
@@ -902,6 +1226,10 @@ export function ScopeStep({
                     <input
                       type="checkbox"
                       checked={draft.channelIds.includes(number.id)}
+                      disabled={
+                        lockedConnectionId !== null &&
+                        number.connectionId !== lockedConnectionId
+                      }
                       onChange={() => toggle(number.id)}
                     />
                     <RuleLogo
@@ -931,8 +1259,8 @@ export function ScopeStep({
 
       {wrongAuthor.length > 0 ? (
         <p className="action-note">
-          Mensagens do contato só são lidas na Umbler; os números das outras
-          plataformas ficam de fora enquanto “Quem pode enviar” for “Somente
+          Mensagens do contato só são lidas na Umbler e na Uazapi; os números
+          das outras plataformas ficam de fora enquanto “Quem pode enviar” for “Somente
           contato”.
         </p>
       ) : null}
@@ -950,18 +1278,25 @@ export function ScopeStep({
 export function ValueFields({
   draft,
   onChange,
+  fallback = false,
 }: {
   draft: RuleDraft;
   onChange: (update: Partial<RuleDraft>) => void;
+  /** GoHighLevel: o valor vem da oportunidade; este é só a reserva. */
+  fallback?: boolean;
 }) {
   if (!conversionEventCarriesValue(draft.eventName)) return null;
-  const required = conversionEventRequiresValue(draft.eventName);
+  const required = !fallback && conversionEventRequiresValue(draft.eventName);
 
   return (
     <div className="conversion-field-row">
       <label className="conversion-field">
         <span className="field-label">
-          {required ? "Valor médio (R$)" : "Valor médio (opcional)"}
+          {fallback
+            ? "Valor fixo de reserva (opcional)"
+            : required
+              ? "Valor médio"
+              : "Valor médio (opcional)"}
         </span>
         <input
           value={draft.averageValue}
@@ -1167,6 +1502,8 @@ function DetailsStep({
   capabilities,
   onChange,
   disabled,
+  paytProducts = [],
+  singleUrl = false,
 }: {
   draft: RuleDraft;
   numbers: ConversionNumber[];
@@ -1174,6 +1511,9 @@ function DetailsStep({
   capabilities: ProviderConversionRuleCapabilitiesDto | null;
   onChange: (update: Partial<RuleDraft>) => void;
   disabled: boolean;
+  paytProducts?: IntegrationDetectedProductDto[];
+  /** Fase 5.3: a regra recebe pela URL única/por evento do workspace. */
+  singleUrl?: boolean;
 }) {
   const definition = ruleOriginDefinition(draft.origin);
   const contactProviders = contactMessageProviders(capabilities);
@@ -1226,6 +1566,7 @@ function DetailsStep({
           valueMode={draft.valueMode}
           messageAuthorScope={draft.messageAuthorScope}
           contactAvailable={contactAvailable}
+          currency={draft.currency}
           onChange={(update) => onChange(update)}
         />
       ) : null}
@@ -1277,18 +1618,136 @@ function DetailsStep({
         <>
           <ValueFields draft={draft} onChange={onChange} />
           <p className="action-note">
-            Depois de criar, você recebe a URL desta regra para colar no fluxo
-            do Unnichat, na etapa que marca a conversão. A URL só aparece
-            uma vez.
+            {singleUrl
+              ? "Depois de criar, você recebe a URL deste evento para colar no fluxo do Unnichat, na etapa que marca a conversão. A mesma URL vale para todos os números."
+              : "Depois de criar, você recebe a URL desta regra para colar no fluxo do Unnichat, na etapa que marca a conversão. A URL só aparece uma vez."}
           </p>
         </>
       ) : null}
 
+      {draft.origin === "automation_gohighlevel" ? (
+        <>
+          <ValueFields
+            draft={draft}
+            onChange={onChange}
+            fallback={draft.ghlStage !== null}
+          />
+          <GhlStagePicker
+            connectionId={boundConnectionId}
+            value={draft.ghlStage}
+            onChange={(ghlStage) => onChange({ ghlStage })}
+            load={loadGhlPipelinesAction}
+            disabled={disabled}
+          />
+          <p className="action-note">
+            Depois de criar, você recebe a URL desta regra.{" "}
+            {goHighLevelWebhookInstruction}, na etapa que marca o evento. Só
+            conta o contato que veio de um anúncio.
+          </p>
+        </>
+      ) : null}
+
+      {draft.origin === "automation_roichat" ? (
+        <RoichatPurchaseFields
+          draft={draft}
+          onChange={onChange}
+          disabled={disabled}
+        />
+      ) : null}
+
       {draft.origin === "automation_payt" ? (
-        <p className="action-note">
-          Depois de criar, você recebe a URL de postback para colar na Payt, em
-          Postback. O valor de cada venda vem da própria Payt.
-        </p>
+        <>
+          {singleUrl ? (
+            <ProductFilterPicker
+              products={paytProducts}
+              selected={draft.productCodes}
+              onChange={(productCodes) => onChange({ productCodes })}
+              disabled={disabled}
+            />
+          ) : null}
+          <p className="action-note">
+            {singleUrl
+              ? "O valor de cada venda vem da própria Payt. As vendas chegam pela URL única da Payt (uma para a conta toda)."
+              : "Depois de criar, você recebe a URL de postback para colar na Payt, em Postback. O valor de cada venda vem da própria Payt."}
+          </p>
+        </>
+      ) : null}
+
+      {draft.origin === "automation_braip" ? (
+        <>
+          <ProductFilterPicker
+            provider="braip"
+            products={paytProducts}
+            selected={draft.productCodes}
+            onChange={(productCodes) => onChange({ productCodes })}
+            disabled={disabled}
+          />
+          <p className="action-note">
+            O valor de cada venda vem da própria Braip. As vendas chegam pela
+            URL única da Braip (uma para a conta toda), que você cola na Braip
+            em Ferramentas → Postback.
+          </p>
+        </>
+      ) : null}
+
+      {draft.origin === "automation_yampi" ? (
+        <>
+          <ProductFilterPicker
+            provider="yampi"
+            products={paytProducts}
+            selected={draft.productCodes}
+            onChange={(productCodes) => onChange({ productCodes })}
+            disabled={disabled}
+          />
+          <p className="action-note">
+            O valor de cada venda vem da própria Yampi: só os produtos, sem
+            frete e sem os juros do parcelamento (no carrinho abandonado, o
+            subtotal). Moeda: real (BRL). Os itens do pedido (com order bump)
+            vão junto para a Meta. As vendas chegam pela URL única da Yampi
+            (uma para a conta toda), cadastrada no webhook da loja.
+          </p>
+        </>
+      ) : null}
+
+      {draft.origin === "automation_xmax" ? (
+        <>
+          {/* XMAX CRM: sempre o valor fixo da regra (sem valor na chamada). */}
+          <ValueFields draft={draft} onChange={onChange} />
+          <p className="action-note">
+            Depois de criar, você recebe a URL desta regra para a automação da
+            etapa no CRM da XMAX. A XMAX não cria lead: só conta o contato que
+            veio do anúncio.
+          </p>
+        </>
+      ) : null}
+
+      {draft.origin === "automation_webhook" ? (
+        <>
+          <ValueSourceFields
+            name="webhook-new-rule-value-source"
+            eventName={draft.eventName}
+            source={draft.webhookValueSource}
+            value={draft.averageValue}
+            disabled={disabled}
+            onSourceChange={(webhookValueSource) =>
+              onChange({ webhookValueSource })
+            }
+            onValueChange={(averageValue) => onChange({ averageValue })}
+          />
+          <p className="action-note">
+            Depois de criar, você recebe a URL desta regra para usar no n8n
+            ou no painel.
+          </p>
+        </>
+      ) : null}
+
+      {conversionEventCarriesValue(definition.lockedEvent ?? draft.eventName) ? (
+        <RuleCurrencySelect
+          value={draft.currency}
+          onChange={(currency) => onChange({ currency })}
+          disabled={disabled}
+          hint={ruleCurrencyHint(draft.origin)}
+        />
       ) : null}
 
       <dl className="conversion-flow-summary">
@@ -1309,13 +1768,178 @@ function DetailsStep({
           <dt>Alcance</dt>
           <dd>{scopeSummary}</dd>
         </div>
+        {draft.origin === "automation_roichat" ? (
+          <div>
+            <dt>Valor enviado</dt>
+            <dd>
+              {draft.averageValue.trim()
+                ? `O valor de cada compra (reserva: ${draft.currency || "moeda da conta"} ${draft.averageValue.trim()})`
+                : "O valor de cada compra (valor_venda)"}
+            </dd>
+          </div>
+        ) : null}
+        {(draft.origin === "automation_payt" && singleUrl) ||
+        draft.origin === "automation_braip" ||
+        draft.origin === "automation_yampi" ? (
+          <div>
+            <dt>Produtos</dt>
+            <dd>
+              {draft.productCodes.length > 0
+                ? draft.productCodes.join(", ")
+                : "Todos os produtos"}
+            </dd>
+          </div>
+        ) : null}
         <div>
-          <dt>Começa em</dt>
-          <dd>Observação: nada é enviado à Meta até você ativar o envio.</dd>
+          <dt>Envio</dt>
+          <dd>
+            {isObservationOnlyOrigin(draft.origin)
+              ? "Começa em observação: as chamadas aparecem em Eventos recebidos, na página do lead e no CRM com a marca “Em observação”, e nada vai para a Meta até a integração ser liberada."
+              : isWebhookFamilyOrigin(draft.origin)
+              ? "Começa em observação: as chamadas aparecem em Eventos recebidos sem ir para a Meta. Depois de conferir, ative o envio."
+              : "Já começa enviando: cada conversão reconhecida vai para a Meta pelo destino (pixel e página) de cada número."}
+          </dd>
         </div>
       </dl>
     </fieldset>
   );
+}
+
+/** Depois de criar: a URL única (Payt) ou a URL do evento (Unnichat/Umbler). */
+function SingleUrlAfterCreate({
+  provider,
+  eventName,
+  endpoints,
+  actions,
+}: {
+  provider: IntegrationEndpointProviderDto;
+  eventName: ConversionEventNameDto;
+  endpoints: readonly IntegrationEndpointDto[];
+  actions: SingleUrlActions;
+}) {
+  const existing = findEventEndpoint(endpoints, provider, eventName);
+  const [created, setCreated] = useState<IntegrationEndpointDto | null>(null);
+  const endpoint = created ?? existing;
+  const sales = isSalesPlatform(provider);
+  // GoHighLevel: one URL per rule (event), pasted in the Workflow's Webhook.
+  const gohighlevel = provider === "gohighlevel";
+  const platform =
+    provider === "braip" ? "Braip" : provider === "yampi" ? "Yampi" : "Payt";
+  const label = sales
+    ? provider === "braip"
+      ? "URL única da Braip (cole em Ferramentas → Postback)"
+      : provider === "yampi"
+        ? "URL única da Yampi (cadastre no webhook da loja)"
+        : "URL única da Payt (cole em Postback)"
+    : gohighlevel
+      ? `URL da regra “${ruleEventLabelForOrigin("automation_gohighlevel", eventName)}” (ação Webhook do Workflow)`
+      : `URL do evento “${ruleEventLabelForOrigin(`automation_${provider}`, eventName)}”`;
+
+  return (
+    <div className="integration-modal-note single-url-after-create">
+      <strong>
+        {sales
+          ? `URL única da ${platform}`
+          : gohighlevel
+            ? "URL da regra"
+            : "URL do evento"}
+      </strong>
+      <p className="muted">
+        {sales
+          ? `A mesma URL vale para todas as regras e números da ${platform}. Se ela já está na ${platform}, não precisa fazer nada.`
+          : gohighlevel
+            ? `${goHighLevelWebhookInstruction}. Ela vale para todas as localizações conectadas.`
+            : "A mesma URL vale para todos os números da conta. Cole na automação que marca este evento."}
+      </p>
+      {endpoint ? (
+        <IntegrationUrlBox
+          key={endpoint.id}
+          endpoint={endpoint}
+          label={label}
+          canManage
+          actions={actions}
+        />
+      ) : (
+        <EnsureUrlButton
+          provider={provider}
+          eventName={sales ? null : eventName}
+          ensure={actions.ensure}
+          label={
+            sales
+              ? "Gerar URL única"
+              : gohighlevel
+                ? "Gerar URL da regra"
+                : "Gerar URL do evento"
+          }
+          onReady={setCreated}
+        />
+      )}
+    </div>
+  );
+}
+
+/** O que a moeda da regra significa em cada origem. */
+/**
+ * Fase 6.8 (porte do #183): ROI Chat. O valor de cada compra vem do payload;
+ * a regra guarda só um valor de reserva opcional, usado quando a compra chega
+ * sem valor_venda.
+ */
+function RoichatPurchaseFields({
+  draft,
+  onChange,
+  disabled,
+}: {
+  draft: RuleDraft;
+  onChange: (update: Partial<RuleDraft>) => void;
+  disabled: boolean;
+}) {
+  return (
+    <>
+      <label className="conversion-field">
+        <span className="field-label">Valor de reserva (opcional)</span>
+        <input
+          value={draft.averageValue}
+          onChange={(event) => onChange({ averageValue: event.target.value })}
+          inputMode="decimal"
+          placeholder="Ex.: 20,00"
+          disabled={disabled}
+        />
+      </label>
+      <small className="action-note">
+        Usado só quando a compra chegar sem valor_venda. Com o valor na compra,
+        vai o valor da compra.
+      </small>
+      <p className="action-note">
+        As compras chegam pela URL de cada número do ROI Chat, a mesma que
+        recebe a entrada do lead: não há URL nova para cadastrar. A mesma
+        pessoa pode comprar mais de uma vez; a mesma compra (mesmo lead, número,
+        valor e moeda) repetida em até 12 horas conta uma vez só.
+      </p>
+    </>
+  );
+}
+
+export function ruleCurrencyHint(origin: string): string {
+  if (origin === "automation_xmax") {
+    return "A moeda do valor fixo desta regra.";
+  }
+  if (origin === "automation_webhook") {
+    return "A moeda enviada na chamada vence; esta vale para o valor fixo e quando ela não vier.";
+  }
+  if (origin === "automation_roichat") {
+    return "A moeda da compra vence; esta só vale quando a compra não informa a moeda.";
+  }
+  if (
+    origin === "automation_payt" ||
+    origin === "automation_braip" ||
+    origin === "automation_yampi"
+  ) {
+    return "A moeda da venda vence; esta só vale quando a venda não informa a moeda.";
+  }
+  if (origin === "structured_catalog") {
+    return "Moeda dos preços do catálogo.";
+  }
+  return "Moeda do valor enviado à Meta.";
 }
 
 function CopyUrlButton({ url }: { url: string }) {

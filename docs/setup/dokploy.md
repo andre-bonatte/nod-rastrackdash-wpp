@@ -163,7 +163,8 @@ No serviço da API, abra o **painel/formulário de variáveis de ambiente do ser
 ### 6.3 Administrador e Meta
 
 - **`SETUP_PLATFORM_ADMIN_EMAIL` e `SETUP_PLATFORM_ADMIN_PASSWORD`** — preencha as duas juntas, diretamente no Dokploy, **antes** do deploy do passo 7. Elas são o caminho oficial e único para criar o primeiro `platform_owner`: no boot seguinte da API, a conta é criada automaticamente (sem console/terminal, sem cadastro público temporário). Detalhe completo do mecanismo — idempotência, promoção de conta existente, quando remover a senha — em [`environment.md`](environment.md#bootstrap-do-primeiro-administrador-por-env--caminho-oficial). Não use `***` como valor, não versione e não cole em chat.
-- **`META_CONNECTION_MODES=manual`** — defina antes da configuração Meta. O MVP do aluno é somente manual, sem login social Facebook/OAuth.
+- **`META_CONNECTION_MODES=manual`** — defina antes da configuração Meta. Não existe o OAuth antigo com app Meta próprio; a Meta entra pelo botão **Conectar Meta (PalmUP)** ou pelo token permanente, por workspace, em `/integrations`.
+- **`PALMUP_META_BROKER_URL=https://wpptrack-api.rastrack.app`** — **obrigatória.** É o que libera o botão **Conectar Meta (PalmUP)** (login com o Facebook pelo app Meta da PalmUP, sem criar app próprio). Copie exatamente esse valor: é uma URL pública, não é segredo nem App Secret. Sem ela o botão fica apagado. Detalhe em [`environment.md`](environment.md#palmup_meta_broker_url--login-social-meta-pela-palmup).
 
 ### 6.4 E-mail (SMTP, opcional)
 
@@ -189,7 +190,8 @@ Segredos gerados (`JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `EXTERNAL_CONNECTOR
 
 - **`UAZAPI_*`, `WAHA_*`, `ZAPI_*`, `NOD_API_BROKER_URL` são opcionais.** As conexões de WhatsApp de cada workspace são criadas na própria UI (`/integrations`), com as credenciais digitadas lá; essas variáveis só servem como **padrão do deployment** quando a conexão não traz aquele campo. Leia [`whatsapp-providers.md`](whatsapp-providers.md) antes de escolher — nem todo provedor tem receiver inbound pronto.
 - **`API_PUBLIC_URL` precisa estar correta** (passo 6.2) para o botão **Gerar receiver** funcionar: a URL do receiver é montada a partir dela.
-- **`META_APP_SECRET`** — o App Secret do app Meta. Só é opcional enquanto uma conexão **Meta WhatsApp (Cloud API)** estiver em observação; sem ele, ativar o envio automático faz a API **recusar** os POSTs da Meta. Se você pretende usar essa origem em produção, preencha agora.
+- **`META_APP_SECRET`** — o App Secret do app Meta, para instalações com **um único app Meta**. Preencha antes de criar uma conexão **Meta WhatsApp (Cloud API)**: com ele, a conexão já nasce enviando (produção direta). Sem ele, a conexão fica com o envio desligado (a API só aceita POSTs da Meta sem assinatura nesse estado) e a tela pede o segredo antes de ativar.
+- **Vários apps Meta (agências, um app por BM de cliente):** um único `META_APP_SECRET` só valida um dos apps. Não precisa mexer no Dokploy: em `/integrations`, abra o cartão de cada conexão Meta Cloud e preencha **App ID** e **App Secret** em **App do Meta desta conexão**. O segredo da conexão vale primeiro; o `META_APP_SECRET` (se houver) fica de reserva para as conexões sem segredo próprio. Depois de salvar, clique em **Ativar envio** na conexão.
 
 **Nunca** cole esses valores em um `.env` commitado no repositório nem em um chat de IA — preencha direto no formulário do Dokploy. Se um agente de IA estiver conduzindo esta etapa, ele deve **pedir para você digitar cada segredo diretamente no Dokploy**, nunca pedir para você colá-lo na conversa.
 
@@ -278,7 +280,7 @@ A chave vem da env `LICENSE_KEY` do serviço — não a cole no comando nem em c
 5. Só depois conecte o WhatsApp.
 
 - **WhatsApp — tudo pela UI, em `/integrations`.** Não há env obrigatória aqui:
-  - **Uazapi (BYO)** → aba **WhatsApp** de `/integrations`, card do provedor. **WAHA, Z-API e NOD API estão "Em breve"**: não criam conexões novas pela tela; só quem já tem uma conexão segue gerenciando-a. Crie a conexão com as credenciais do cliente, clique em **Testar**, depois em **Gerar receiver** e cole a URL completa (com `?token=`) no painel do provedor. Receiver inbound pronto para Uazapi (e para WAHA/Z-API já existentes); NOD API ainda não tem receiver (responde `501`).
+  - **Uazapi (BYO)** → aba **WhatsApp** de `/integrations`, card do provedor. **WAHA (motor GoWS)** também cria conexões novas (veja whatsapp-providers.md). **Z-API e NOD API estão "Em breve"**: não criam conexões novas pela tela; só quem já tem uma conexão segue gerenciando-a. Crie a conexão com as credenciais do cliente, clique em **Testar**, depois em **Gerar receiver** e cole a URL completa (com `?token=`) no painel do provedor. Receiver inbound pronto para Uazapi (e para WAHA/Z-API já existentes); NOD API ainda não tem receiver (responde `501`).
   - **Umbler Talk, Gupshup** → aba **Atendimento e vendas**, card da plataforma; **Meta WhatsApp (Cloud API)** → aba **WhatsApp**, card **WhatsApp Cloud API**. Gere o webhook, cole no painel da plataforma (no Meta Cloud são **dois** valores: URL de callback e Verify token) e **cadastre o canal/número na hora** — não espere o primeiro lead.
   - As variáveis `UAZAPI_*`/`WAHA_*`/`ZAPI_*`/`NOD_API_BROKER_URL` do passo 6.8 continuam valendo apenas como padrão do deployment. Contrato completo e matriz do que já recebe mensagem em [`whatsapp-providers.md`](whatsapp-providers.md).
   ⚠️ **Meta WhatsApp (Cloud API) serve para atribuição de CTWA, não para gatilho de atendente** — esse webhook não entrega as mensagens que o seu time envia. Para gatilho por palavra-chave/tag do atendente, use Uazapi (BYO) ou Umbler Talk.

@@ -12,7 +12,7 @@ evento na Meta, com o valor real da venda. É o mesmo comportamento que já roda
 
 | Na Payt | Evento na Meta | Observação |
 |---|---|---|
-| Compra aprovada (pago, ou pagamento na entrega confirmado) | `Purchase` | Valor real da venda, em reais |
+| Compra aprovada (pago, ou pagamento na entrega confirmado) | `Purchase` | Valor da venda **sem os juros do parcelamento**, em reais |
 | Pix ou boleto gerado (aguardando pagamento) | `InitiateCheckout` | Valor do pedido |
 | Carrinho abandonado | `CartAbandoned` | **Beta**; o valor pode não vir |
 
@@ -22,7 +22,14 @@ ignorados (não é erro).
 **Uma regra por evento.** Cada regra tem a sua própria URL. Para enviar compra aprovada e Pix/boleto
 gerado, por exemplo, crie duas regras e cadastre as duas URLs na Payt. Uma regra só aceita o seu
 evento: postbacks de outros status chegam, aparecem como ignorados em **Eventos recebidos** e nada é
-enviado por ela. A URL única por plataforma fica para uma fase futura.
+enviado por ela.
+
+**URL única (Fase 5.3).** Em vez de uma URL por regra, a Payt pode postar num **único endereço do
+workspace**: o evento vem de cada venda e o destino é a regra do número em que o comprador chegou
+(a específica do número vence a de todos os números). As regras continuam em Conversões, agora com
+**filtro de produto** opcional (por código). Veja [URL única e URLs por evento](url-unica.md). As URLs
+por regra continuam funcionando até você desativá-las; a mesma venda pelas duas URLs gera um envio
+só à Meta.
 
 **Compra repetida conta uma vez.** Se a Payt reenviar o mesmo postback (ou mandar dois postbacks da
 mesma venda), só um evento é criado para aquela venda e aquele evento.
@@ -59,23 +66,98 @@ A Payt **não** tem conexão própria no Hub: a regra de venda é criada em **Co
    recebidos**, cada postback aparece com o que aconteceu: reconhecido, ignorado (outro evento, ou
    comprador que não é lead rastreado), venda já reconhecida em outro callback, ou bloqueado com o
    motivo.
-5. **Ative a produção.** A regra nasce **em observação**: nada é enviado à Meta. Quando as primeiras
-   vendas aparecerem certas em Eventos recebidos, ative o envio automático da regra. Os parsers
-   Payt v1 e Payt automation-v1 já vêm certificados pela migration, então não há passo de
-   certificação.
+5. **Pronto: a regra já envia.** Produção direta (a Payt foi validada no SaaS): a regra nasce
+   enviando, sem etapa de observação e sem "Ativar envio". Os parsers Payt v1 e Payt automation-v1
+   já vêm certificados pela migration. Para parar o envio, use **Pausar** na regra.
 
 ### Reprocessar
 
 Em **Eventos recebidos**, **Reprocessar selecionados** reavalia postbacks já recebidos:
 
-- com a regra **em observação**, o postback é reavaliado e o resultado aparece como "Reavaliado em
-  observação" — **nada é enviado à Meta**;
+- com a regra **com o envio desligado** (pausada e retomada antes desta versão, ou o servidor com
+  `INBOUND_CONVERSION_PRODUCTION_ENABLED=false`), o postback é reavaliado e o resultado aparece
+  como "reavaliado sem envio" — **nada é enviado à Meta**;
 - com a regra **em produção**, o envio só acontece com a sua confirmação explícita, e a venda é
   conferida de novo antes de enviar (comprador, número de origem e anúncio). Venda já reconhecida
   continua contando uma vez só.
 
 Um postback que chegou antes de o comprador virar um lead rastreado pode ser reprocessado depois:
 a busca do lead é refeita com o telefone atual.
+
+**Reenvio da Payt com dados diferentes.** A Payt às vezes reenvia o mesmo pedido com o corpo
+alterado (outro horário de atualização, valor, telefone). Enquanto a venda ainda não tem decisão, o
+corpo mais novo substitui o guardado e é ele que vale. Se uma venda falhou com "o callback não
+confere com a decisão" (`provider_conversion_source_event_mismatch`), ela aparece como recuperável:
+**Reprocessar** reavalia o corpo guardado, e um novo reenvio da Payt também cura a falha. Se o corpo
+guardado não identificar a compra naquele número, a tela pede para reenviar o postback pela Payt. A
+venda continua contando uma vez só.
+
+## Valor da venda: sem os juros do parcelamento
+
+O valor enviado à Meta é o da venda **sem os juros do parcelamento no cartão**
+(`price_without_installments` do postback, que já soma o produto e os order bumps). Antes, era o
+`total_price`, que inclui os juros: numa venda de R$ 247,00 em 12x de R$ 24,80, ia R$ 297,60. Se o
+postback não trouxer `price_without_installments`, vale o `total_price`. Upsells continuam sendo
+compras separadas.
+
+Uma venda que já estava decidida com o valor antigo e ainda não foi enviada sai com o valor corrigido
+(mesmo `event_id`, sem envio duplicado); o evento guarda o valor anterior em
+`sourcePayload.valueCorrection`.
+
+### Corrigir o valor das vendas já registradas (backfill)
+
+Comando único, **opcional**, para as compras Payt registradas antes desta versão com o valor com
+juros. Regras:
+
+- Só corrige a venda que **comprovadamente não chegou à Meta**: recusada pela Meta ou por
+  configuração (erro com resposta conhecida, sem destino configurado, ignorada, aguardando contexto
+  ou valor). Nada mais muda, só é contado no relatório:
+  - `alreadySentToMeta`: já enviada ou sendo enviada agora;
+  - `deliveryUnknown`: o envio foi tentado e o resultado é desconhecido (a Meta pode ter recebido);
+  - `queued`: ainda na fila de envio. Não é corrigida porque o envio pode estar em andamento com o
+    valor antigo; rode o comando de novo quando a fila esvaziar;
+  - `statusNotCorrectable`: qualquer outro status.
+- Nada é reenviado à Meta; `event_id`, `dedupeKey` e o status de entrega não mudam.
+- O valor novo é relido do corpo guardado da entrega. A retenção do corpo é de ~7 dias: depois disso
+  a venda não pode mais ser corrigida (aparece em `payloadUnavailable`). Rode logo após atualizar.
+- Só corrige quando o valor atual é exatamente o `total_price` do mesmo corpo. Valor ajustado por um
+  operador na revisão de compra (`manualAdjustment`) ou diferente dos dois (`valueNotLegacy`) fica
+  como está, para análise (ids em `samples`).
+- Quando corrige, atualiza também a execução da regra e a revisão de compra ligadas à venda, guarda
+  o valor anterior em `sourcePayload.valueCorrection` e grava auditoria
+  (`conversion_event.payt_value_corrected` por venda e `conversion_event.payt_value_backfill` por
+  execução do comando).
+
+Rode onde a API roda, com as mesmas variáveis de ambiente (banco e
+`INBOUND_WEBHOOK_ENCRYPTION_KEY`):
+
+- **VPS/Dokploy:** no terminal do container do serviço da API (a imagem já vem compilada).
+- **Local** (API rodando com `pnpm` na sua máquina, Postgres/Redis no Docker): compile antes com
+  `pnpm --filter @wpptrack/api build` e rode os comandos abaixo na raiz do projeto.
+
+1. **Simular (padrão, não grava nada):**
+
+   ```bash
+   pnpm --filter @wpptrack/api payt:value-backfill -- --limit 200
+   ```
+
+   Opcional: `--workspace <workspaceId>` para um cliente só. Confira `conversionEvents.corrected`,
+   `previousTotalCents` → `correctedTotalCents`, `alreadySentToMeta`, `deliveryUnknown`, `queued`
+   e os `samples`.
+
+2. **Aplicar** em lote limitado (máximo 2000 por execução), informando o e-mail de um Platform Owner
+   (o administrador criado com `platform-admin:create`):
+
+   ```bash
+   pnpm --filter @wpptrack/api payt:value-backfill -- --limit 200 --apply --actor-email <email-do-platform-owner>
+   ```
+
+3. Enquanto `conversionEvents.nextCursor` não for `null`, repita com `--after <valor>`. Rodar de
+   novo do início é seguro: o que já foi corrigido aparece em `alreadyCorrected`. Se `queued` não
+   for zero, rode de novo (do início) depois que a fila de envio esvaziar; as que forem enviadas
+   nesse meio-tempo ficam com o valor que a Meta recebeu.
+
+Sem compras Payt parceladas no cartão, o comando não tem o que corrigir.
 
 ## Limitações conhecidas
 
@@ -88,7 +170,8 @@ a busca do lead é refeita com o telefone atual.
 - Lead que chegou por **outro número** que tem a sua própria regra Payt: a venda é enviada pela regra
   daquele número, não por esta (aparece como "Venda de um lead que chegou por outro número").
 - Mais de um lead com o mesmo telefone: ambíguo, nada é enviado.
-- Filtro por produto ainda não existe (fase futura): todas as vendas do postback cadastrado entram.
+- Filtro por produto: por código do produto ou da oferta (Fase 5.3, [url-unica.md](url-unica.md));
+  regra sem filtro aceita todas as vendas.
 - Postbacks de teste da Payt não têm tratamento especial: normalmente o comprador de teste não é um
   lead rastreado e o postback fica como ignorado.
 

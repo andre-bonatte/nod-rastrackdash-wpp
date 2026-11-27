@@ -364,6 +364,45 @@ function parseInboundWebhookEncryptionKey(env: Environment): Buffer {
   return key;
 }
 
+/**
+ * Interruptor do servidor (Fase 6.1c): INBOUND_CONVERSION_PRODUCTION_ENABLED
+ * com "false" explícito desliga o envio de TODAS as regras de conversão,
+ * inclusive as do Kommo e do Pipedrive (que não dependem dos webhooks de
+ * entrada). Sem valor, nada é desligado. Lido a cada chamada.
+ */
+export function conversionSendingSwitchedOff(
+  env: Environment = process.env,
+): boolean {
+  return (
+    env.INBOUND_CONVERSION_PRODUCTION_ENABLED?.trim().toLowerCase() === "false"
+  );
+}
+
+/** errorCode de uma conversão de regra não enviada por causa do interruptor. */
+export const CONVERSION_PRODUCTION_DISABLED_CODE =
+  "conversion_production_disabled";
+
+/**
+ * Kommo e Pipedrive (1.3.1): com o interruptor desligado, o evento com regra
+ * enviando não é encerrado. Ele espera e é reavaliado a cada 15 minutos;
+ * religado o envio, sai na reavaliação seguinte (o registro único de cada
+ * negócio e evento impede envio duplicado). Passados 7 dias (prazo da Meta
+ * para event_time), é encerrado como antes, com o mesmo código.
+ */
+export const CONVERSION_SENDING_OFF_RECHECK_MS = 15 * 60_000;
+export const CONVERSION_SENDING_OFF_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+
+export function waitsForConversionSending(
+  occurredAt: Date,
+  now: Date,
+  env: Environment = process.env,
+): boolean {
+  return (
+    conversionSendingSwitchedOff(env) &&
+    now.getTime() - occurredAt.getTime() <= CONVERSION_SENDING_OFF_MAX_AGE_MS
+  );
+}
+
 export function parseInboundWebhooksConfig(
   env: Environment,
 ): InboundWebhooksConfig {
@@ -391,10 +430,14 @@ export function parseInboundWebhooksConfig(
     env.INBOUND_CONVERSION_RULES_ENABLED,
     false,
   );
+  // Fase 6.1c (produção direta): sem valor definido, o envio das regras
+  // acompanha INBOUND_CONVERSION_RULES_ENABLED. O que foi validado no SaaS
+  // chega em produção; "false" explícito continua desligando o envio de
+  // todas as regras (interruptor do servidor).
   const conversionProductionEnabled = parseBoolean(
     "INBOUND_CONVERSION_PRODUCTION_ENABLED",
     env.INBOUND_CONVERSION_PRODUCTION_ENABLED,
-    false,
+    conversionRulesEnabled,
   );
 
   if (conversionProductionEnabled && !conversionRulesEnabled) {

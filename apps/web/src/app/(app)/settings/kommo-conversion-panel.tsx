@@ -13,9 +13,9 @@ import type {
 } from "@wpptrack/shared";
 import {
   conversionEventCarriesValue,
-  conversionEventDisplayLabels,
   conversionEventNameSchema,
   conversionEventRequiresValue,
+  formatMoney,
   kommoChannelBindingMessages,
   kommoConnectionChannelBindingsInputSchema,
   kommoConnectionCreateInputSchema,
@@ -40,6 +40,10 @@ import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 import { useEffect, useId, useRef, useState } from "react";
 import { PresentationMask } from "../../../components/presentation-mask";
 import {
+  CrmCurrencySelect,
+  useWorkspaceCurrency,
+} from "../../../components/workspace-currency";
+import {
   crmChannelOptionsFor,
   type CrmChannelOption,
 } from "../../../lib/crm-channel-options";
@@ -54,6 +58,7 @@ import type {
   KommoRuleActionResult,
 } from "../integrations/kommo-actions";
 import { KommoAuditPanel } from "./kommo-audit-panel";
+import { accentedEventDisplayLabel } from "../conversions/event-copy";
 
 type ConnectionAction = (formData: FormData) => Promise<KommoActionResult>;
 type RuleAction = (formData: FormData) => Promise<KommoRuleActionResult>;
@@ -82,6 +87,8 @@ export type KommoConversionPanelProps = {
   connections: KommoConnectionDetailDto[];
   loadState: KommoConnectionsLoadState;
   allChannels: InboundWebhookChannelDto[];
+  /** GET /channels of some connection failed: allChannels is incomplete. */
+  channelsUnavailable?: boolean;
   /** Workspace owner (or platform support) with integration permission. */
   canManage: boolean;
   /** Client-side hint only: the server stays the authority (HTTP 423). */
@@ -132,7 +139,7 @@ type RouteOption = CrmChannelOption;
 const conversionEventOptions = conversionEventNameSchema.options;
 
 function eventLabel(eventName: ConversionEventNameDto): string {
-  return conversionEventDisplayLabels[eventName];
+  return accentedEventDisplayLabel(eventName);
 }
 
 function connectionStatusLabel(
@@ -222,14 +229,7 @@ export function parseMoneyToCents(value: string): number | null {
 function moneyLabel(valueCents: number | null, currency: string | null): string {
   if (valueCents == null) return "Valor não informado";
 
-  try {
-    return (valueCents / 100).toLocaleString("pt-BR", {
-      style: "currency",
-      currency: currency ?? "BRL",
-    });
-  } catch {
-    return `${(valueCents / 100).toFixed(2)} ${currency ?? ""}`.trim();
-  }
+  return formatMoney(valueCents, currency);
 }
 
 function formatDateTime(value: string | null): string {
@@ -306,7 +306,7 @@ function ConfirmBox({
 /**
  * Kommo é um gatilho de conversão opt-in (mudança de estágio no CRM) que liga
  * cada conexão a canais/rotas já autorizados. Só um negócio Kommo ligado a um
- * lead que já existe no WppTrack converte; o resto fica apenas na auditoria.
+ * lead que já existe no RastrackDash converte; o resto fica apenas na auditoria.
  * Salvar uma regra ou receber o webhook da Kommo (202) nunca confirma entrega
  * ao Meta.
  */
@@ -316,6 +316,7 @@ export function KommoConversionPanel({
   connections,
   loadState,
   allChannels,
+  channelsUnavailable = false,
   canManage,
   licenseLocked = false,
   createConnectionAction,
@@ -711,7 +712,7 @@ export function KommoConversionPanel({
         <div className="provider-conversion-empty">
           <Database size={18} aria-hidden="true" />
           <span>
-            Nenhuma conexão Kommo ainda. Conecte a conta para liberar o gatilho de
+            Nenhuma conexão Kommo ainda. Conecte a conta para usar o gatilho de
             mudança de estágio.
           </span>
         </div>
@@ -726,6 +727,7 @@ export function KommoConversionPanel({
               connection={connection}
               routeOptions={routeOptions}
               allChannels={allChannels}
+              channelsUnavailable={channelsUnavailable}
               canManage={canMutate}
               authLost={authFailureDetected}
               licenseLocked={locked}
@@ -807,7 +809,10 @@ function RouteSelector({
   selected,
   onToggle,
   disabled,
+  unavailable = false,
 }: {
+  /** GET /channels failed (porte do #165): options are unknown, not empty. */
+  unavailable?: boolean;
   name: string;
   options: RouteOption[];
   selected?: string[];
@@ -825,7 +830,11 @@ function RouteSelector({
   return (
     <fieldset className="provider-conversion-channels">
       <legend className="field-label">Canais autorizados</legend>
-      {options.length === 0 && missingSelectedIds.length === 0 ? (
+      {unavailable ? (
+        <small className="action-note warn">
+          Não foi possível carregar os números de WhatsApp agora. Recarregue a página em instantes antes de alterar os canais.
+        </small>
+      ) : options.length === 0 && missingSelectedIds.length === 0 ? (
         <small className="action-note">
           Nenhum número de WhatsApp foi encontrado neste workspace ainda.
         </small>
@@ -891,6 +900,7 @@ function KommoConnectionCard({
   connection,
   routeOptions,
   allChannels,
+  channelsUnavailable = false,
   canManage,
   authLost,
   licenseLocked,
@@ -917,6 +927,8 @@ function KommoConnectionCard({
   connection: KommoConnectionDetailDto;
   routeOptions: RouteOption[];
   allChannels: InboundWebhookChannelDto[];
+  /** GET /channels of some connection failed: allChannels is incomplete. */
+  channelsUnavailable?: boolean;
   canManage: boolean;
   authLost: boolean;
   licenseLocked: boolean;
@@ -1417,7 +1429,13 @@ function KommoConnectionCard({
   }
 
   async function saveChannelBindings() {
-    if (pending || operationUnsettledRef.current || stateUnresolved || !canManageRef.current) {
+    if (
+      pending ||
+      operationUnsettledRef.current ||
+      stateUnresolved ||
+      channelsUnavailable ||
+      !canManageRef.current
+    ) {
       return;
     }
     const parsed = kommoConnectionChannelBindingsInputSchema.safeParse({
@@ -1772,6 +1790,7 @@ function KommoConnectionCard({
                 )
               }
               disabled={pending === channelsKey || stateUnresolved || operationUnsettled}
+              unavailable={channelsUnavailable}
             />
             <div className="provider-conversion-builder-footer">
               {stateUnresolved ? (
@@ -1783,7 +1802,12 @@ function KommoConnectionCard({
               <button
                 className="button primary"
                 type="button"
-                disabled={pending === channelsKey || stateUnresolved || operationUnsettled}
+                disabled={
+                  pending === channelsKey ||
+                  stateUnresolved ||
+                  operationUnsettled ||
+                  channelsUnavailable
+                }
                 onClick={() => void saveChannelBindings()}
               >
                 <Check size={15} aria-hidden="true" />
@@ -1932,7 +1956,7 @@ function KommoConnectionCard({
               <ConfirmBox
                 title={
                   pendingCreatePayload
-                    ? "Criar esta regra já com envio automático ativo? Negócios sem lead previamente reconhecido continuam apenas na auditoria."
+                    ? "Criar esta regra? Ela já começa enviando para a Meta. Negócios sem lead previamente reconhecido continuam apenas na auditoria."
                     : "O estado da conexão mudou. Cancele e revise a regra antes de confirmar novamente."
                 }
                 onCancel={() => {
@@ -2032,11 +2056,12 @@ function KommoConnectionCard({
       </details>
 
       <p className="action-note">
-        Só negócios já vinculados a um lead existente no WppTrack (telefone reconhecido
+        Só negócios já vinculados a um lead existente no RastrackDash (telefone reconhecido
         e atribuição de anúncio válida) geram conversão; os demais ficam apenas na
-        auditoria. Regras em observação não enviam nada ao Meta. Salvar uma regra não
-        envia nada, e o aceite (202) do webhook da Kommo só significa que o evento
-        entrou para processamento: confirme o resultado na auditoria.
+        auditoria. A regra já começa enviando: cada negócio que chegar ao estágio
+        escolhido depois de salvar vira conversão, e o aceite (202) do webhook da
+        Kommo só significa que o evento entrou para processamento: confirme o
+        resultado na auditoria.
       </p>
     </article>
   );
@@ -2057,7 +2082,9 @@ function buildRulePayload(
   const stageValue = String(data.get("stage") ?? "");
   const [pipelineId, statusId] = stageValue.split("::");
   const eventName = String(data.get("eventName") ?? "");
-  const mode = String(data.get("mode") ?? "observation");
+  // Fase 6.1c (produção direta): a Kommo foi validada no SaaS; a criação não
+  // escolhe modo e a API faz a regra nascer enviando.
+  const mode = data.get("mode");
   const valueMode = String(data.get("valueMode") ?? "lead_price");
   const currency = String(data.get("currency") ?? "").trim();
   const contentName = String(data.get("contentName") ?? "").trim();
@@ -2083,7 +2110,7 @@ function buildRulePayload(
     valueMode: carriesValue ? valueMode : "lead_price",
   };
 
-  if (!isUpdate) {
+  if (!isUpdate && (mode === "observation" || mode === "production")) {
     payload.mode = mode;
   }
 
@@ -2109,7 +2136,7 @@ function buildRulePayload(
 }
 
 const ruleIssueMessages: Record<string, string> = {
-  currency: "Informe a moeda (3 letras, por exemplo BRL).",
+  currency: "Escolha a moeda (Real, Dólar ou Euro).",
   fixedValueCents: "Informe o valor fixo.",
   valueMode: "Este evento não aceita configuração de valor.",
   name: "O nome da regra precisa ter entre 2 e 120 caracteres.",
@@ -2181,7 +2208,12 @@ function KommoRuleForm({
       ? (initial.fixedValueCents / 100).toFixed(2).replace(".", ",")
       : "",
   );
-  const [currency, setCurrency] = useState(initial?.currency ?? "");
+  const workspaceCurrency = useWorkspaceCurrency();
+  // Regra nova começa na "Moeda das conversões" do workspace; ao editar, a
+  // moeda gravada continua.
+  const [currency, setCurrency] = useState(
+    initial ? (initial.currency ?? "") : workspaceCurrency,
+  );
   const [contentName, setContentName] = useState(initial?.contentName ?? "");
   const carriesValue = conversionEventCarriesValue(eventName);
   const currencyRequired =
@@ -2196,7 +2228,7 @@ function KommoRuleForm({
       setCurrency("");
       setContentName("");
     } else if (!currency) {
-      setCurrency("BRL");
+      setCurrency(workspaceCurrency);
     }
   }
 
@@ -2269,18 +2301,10 @@ function KommoRuleForm({
       </p>
 
       {!initial ? (
-        <label className="provider-conversion-initial-mode">
-          <span className="field-label">Modo inicial</span>
-          <select name="mode" defaultValue="observation" disabled={pending}>
-            <option value="observation">Observar primeiro (nada é enviado ao Meta)</option>
-            <option value="production">Ativar envio agora (produção)</option>
-          </select>
-          <small className="action-note">
-            Em observação a regra só registra o que aconteceria, sem criar nem enviar
-            conversão. O envio só ocorre quando o negócio tiver um lead previamente
-            reconhecido.
-          </small>
-        </label>
+        <p className="action-note provider-conversion-initial-mode">
+          A regra já começa enviando para a Meta. O envio só ocorre quando o negócio
+          tiver um lead previamente reconhecido.
+        </p>
       ) : null}
 
       {carriesValue ? (
@@ -2331,20 +2355,16 @@ function KommoRuleForm({
           ) : null}
 
           <div className="provider-conversion-base-fields">
-            <label>
-              <span className="field-label">
-                Moeda (ex.: BRL){currencyRequired ? " — obrigatória" : ""}
-              </span>
-              <input
-                name="currency"
-                value={currency}
-                onChange={(event) => setCurrency(event.target.value)}
-                maxLength={3}
-                placeholder="BRL"
-                disabled={pending}
-                required={currencyRequired}
-              />
-            </label>
+            {/* Sempre enviada. Regra sem moeda válida usa, no envio, a
+                "Moeda das conversões" do workspace. */}
+            <CrmCurrencySelect
+              label={`Moeda${currencyRequired ? " — obrigatória" : ""}`}
+              value={currency}
+              onChange={setCurrency}
+              required={currencyRequired}
+              emptyLabel={currencyRequired ? "Selecione a moeda" : "Sem moeda"}
+              disabled={pending}
+            />
             <label>
               <span className="field-label">Produto (opcional)</span>
               <input
@@ -2511,7 +2531,7 @@ function KommoRuleListItem({
   }
 
   const resumingIntoProduction = !rule.active && rule.mode === "production";
-  const resumeLabel = resumingIntoProduction ? "Retomar envio automático" : "Retomar observação";
+  const resumeLabel = resumingIntoProduction ? "Retomar envio automático" : "Retomar regra";
 
   async function toggleActive() {
     if (pending || mutationsBlocked || !guards().allowed) return;
@@ -2596,7 +2616,7 @@ function KommoRuleListItem({
       ? connectionDispatching
         ? { tone: "success", label: "Envio ativo (produção)" }
         : { tone: "warn", label: "Produção em espera (conexão não está enviando)" }
-      : { tone: "neutral", label: "Observação (nada é enviado)" };
+      : { tone: "neutral", label: "Envio desligado (nada é enviado)" };
 
   return (
     <article className="provider-conversion-rule">
@@ -2625,22 +2645,18 @@ function KommoRuleListItem({
 
       {canManage ? (
         <div className="provider-conversion-rule-actions">
-          {rule.active ? (
+          {/* Fase 6.1c (produção direta): sem "voltar para observação";
+              para parar o envio, pause a regra. */}
+          {rule.active && activating ? (
             <button
               className="icon-button"
               type="button"
               title={
                 productionTransitionBlocked && activating
                   ? "Estado da conexão não confirmado; aguarde a confirmação"
-                  : rule.mode === "production"
-                    ? "Voltar para observação"
-                    : "Ativar envio automático"
+                  : "Ativar envio automático"
               }
-              aria-label={
-                rule.mode === "production"
-                  ? `Voltar para observação: ${rule.name}`
-                  : `Ativar envio automático: ${rule.name}`
-              }
+              aria-label={`Ativar envio automático: ${rule.name}`}
               disabled={
                 mutationsBlocked ||
                 Boolean(pending) ||

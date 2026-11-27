@@ -1,3 +1,4 @@
+import { salesPlatformOf } from "../inbound-webhooks/providers/sales-platform-sale";
 import {
   Inject,
   Injectable,
@@ -24,24 +25,60 @@ import {
 } from "../pipedrive/pipedrive-production-policy";
 import { isCrmCtwaContext } from "../crm-channels/crm-ctwa-context";
 import {
+  LEAD_SUBMITTED_DEFERRED_TO_RULE,
+  LEAD_SUBMITTED_DEFERRED_TO_RULE_MESSAGE,
+  leadSubmittedRuleOverrideEnabled,
+  type LeadSubmittedRuleOverride,
+} from "../conversion-rules/lead-submitted-rule-override";
+import {
+  guardLeadLifetimeConversion,
+  isLeadLifetimeEvent,
+  LEAD_CONVERTED_BY_ANOTHER_SOURCE,
+  LEAD_CONVERTED_ON_ANOTHER_NUMBER,
+  type LeadConversionPipeline,
+} from "./lead-lifetime-conversion-guard";
+import {
   settleKommoSenderOutcome,
   KOMMO_DELIVERY_UNKNOWN,
   KOMMO_DELIVERY_UNKNOWN_MESSAGE,
 } from "../kommo/kommo-sender-policy";
-import { authorizedCtwaDestinationSchema } from "@wpptrack/shared";
 import {
-  CTWA_DESTINATION_PROVIDER,
+  authorizedCtwaDestinationSchema,
+  MANUAL_CONVERSION_TRIGGER,
+  normalizeCurrencyCode,
+  resolveConversionCurrency,
+} from "@wpptrack/shared";
+import {
+  CTWA_DESTINATION_SOURCE_TRIGGERS,
   CTWA_DESTINATION_REASON,
   CTWA_DESTINATION_AD_HINT_REASON,
-  ctwaDestinationProviderValue,
+  ctwaDestinationProviderValues,
   ctwaIntentAuthorized,
   type AuthorizedCtwaDestination,
 } from "../inbound-webhooks/authorized-ctwa-destination";
 import { lockUnnichatMetaPolicy } from "../inbound-webhooks/inbound-webhook-effective-meta-routing";
 import { ConversionRecordError } from "./conversion-record.error";
-import { CTWA_SEND_SKIPPED_ERROR_CODE } from "./conversion-event-retry";
+import {
+  MANUAL_CTWA_CONTEXT_INVALID,
+  manualCtwaConversionAuthorized,
+} from "../leads/manual-conversion-ctwa-policy";
+import {
+  MANUAL_CONVERSION_PROCESSING_MODE,
+  MANUAL_EXPIRED_MESSAGE,
+  MANUAL_META_WINDOW_MS,
+  manualDispatchingSince,
+} from "../leads/manual-conversion-payload";
+import {
+  CTWA_SEND_SKIPPED_ERROR_CODE,
+  RETIRED_LEAD_FORM_CRM_TRIGGER,
+  retryDestinationIdFromPayload,
+} from "./conversion-event-retry";
 import { providerAutomationManualReplayApproved } from "../conversion-rules/provider-manual-replay-approval";
-import { providerRuleCoversChannel } from "../conversion-rules/provider-rule-scope";
+import {
+  providerRuleCoversChannel,
+  providerRuleScope,
+  providerRuleSpansProviderConnections,
+} from "../conversion-rules/provider-rule-scope";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { Prisma } from "@prisma/client";
@@ -65,6 +102,7 @@ import type {
   ConversionRuleDto,
 } from "@wpptrack/shared";
 import { PrismaService } from "../common/prisma/prisma.service";
+import { loadWorkspaceConversionCurrency } from "../currency/workspace-currency";
 import { MetaTokenEncryptionService } from "../integrations/meta/meta-token-encryption.service";
 import {
   MetaConnectionResolverService,
@@ -75,11 +113,12 @@ import {
   preflightMetaCapiEvent,
   type MetaCapiSendEventErrorCode,
 } from "./meta-capi.adapter";
+import { metaCapiFirstNameEnabled } from "./meta-capi-first-name";
 import { LicenseClientService } from "../licensing-client/license-client.service";
 import { RUNTIME_ENV, type RuntimeEnv } from "../common/runtime/runtime.module";
 import { parseInboundWebhooksConfig } from "../config/deployment-config";
 import {
-  assertMetaCloudSigningConfigured,
+  metaCloudSigningConfigured,
   inboundParserProductionEligible,
 } from "../inbound-webhooks/inbound-webhook-parser-eligibility";
 import { InboundWebhookMetaRouteReaderService } from "../inbound-webhooks/inbound-webhook-meta-route-reader.service";
@@ -92,6 +131,10 @@ import {
   isConversionEventRequiringValue,
   isSupportedConversionEventName,
 } from "./conversion-event-registry";
+
+/** 1.3.1: motivo gravado numa etapa de CRM de formulário Meta que sobrou. */
+const RETIRED_LEAD_FORM_CRM_MESSAGE =
+  "Formulários Meta foram retirados na 1.3.1: esta etapa do CRM não é mais enviada.";
 
 export type RecordRuleMatchesInput = {
   workspaceId: string;
@@ -156,6 +199,13 @@ type ConversionEventPrismaClient = Pick<
 export type RecordExternalConversionInput = {
   /** CTWA lead with ctwa_clid and no known ad: the authorized page/pixel. */
   ctwaDestination?: AuthorizedCtwaDestination;
+  /**
+   * Apply Meta's seven-day event_time window to ad-attributed events too
+   * (CTWA destinations always apply it). Used by provider automations, whose
+   * callbacks may be replayed manually long after the original sale (porte
+   * do 75f6f4b3 do SaaS).
+   */
+  enforceMetaEventWindow?: boolean;
   workspaceId: string;
   externalConnectorId?: string | null;
   sourceEventId: string;
@@ -179,15 +229,51 @@ export type RecordExternalConversionInput = {
   valueSource?: ConversionValueSourceDto | null;
   currency?: string | null;
   contentName?: string | null;
+  /**
+   * Meta custom_data stored on the log (contents, num_items, order_id...).
+   * Only the Yampi sale passes it (real order lines, fase 6.7 / SaaS #188);
+   * every other writer keeps null and the payload builder adds the generic
+   * default item.
+   */
+  customData?: ConversionEventCustomDataDto | null;
   eventOccurredAt: Date;
   sourcePayload?: Record<string, unknown> | null;
   deliveryStatus?: "imported" | "not_eligible" | "shadow_observed";
+  /**
+   * With deliveryStatus "not_eligible": the reason recorded on the log (e.g.
+   * a manual conversion kept only in the panel). Never sent to Meta.
+   */
+  notEligibleReason?: { errorCode: string; errorMessage: string } | null;
+  /**
+   * Once-per-lead guard for writers outside the provider production job
+   * (CTWA entry LeadSubmitted, live and replay): see
+   * lead-lifetime-conversion-guard.ts. Ignored for other events.
+   */
+  leadLifetimeGuard?: {
+    channelId: string | null;
+    pipeline: LeadConversionPipeline;
+    /**
+     * The `client` passed is already an interactive transaction. When false
+     * the record (lock + check + write) runs in its own transaction, since
+     * the advisory lock only holds inside one.
+     */
+    inTransaction: boolean;
+  };
+  /**
+   * CTWA entry LeadSubmitted only: an active production provider rule with
+   * event LeadSubmitted covers this number (resolveLeadSubmittedRuleOverride),
+   * so the entry writes its receipt not_eligible (never sent) and the rule
+   * sends the LeadSubmitted when it triggers.
+   */
+  deferToProviderRule?: Pick<LeadSubmittedRuleOverride, "ruleIds"> | null;
 };
 
 export type RecordExternalConversionResult = {
   conversionEventLogId: string;
   status: "created" | "duplicate";
   deliveryStatus: string;
+  /** Set when the once-per-lead guard refused a new conversion. */
+  duplicateReasonCode?: string;
 };
 
 type InitialStatus = {
@@ -205,6 +291,11 @@ type InitialStatus = {
     | "EventValueMissing"
     | "UnsupportedConversionEventName"
     | "MetaEventTimeExpired"
+    | typeof LEAD_CONVERTED_ON_ANOTHER_NUMBER
+    | typeof LEAD_CONVERTED_BY_ANOTHER_SOURCE
+    | typeof LEAD_SUBMITTED_DEFERRED_TO_RULE
+    // Caller-provided not_eligible reason (notEligibleReason).
+    | (string & {})
     | null;
   errorMessage: string | null;
 };
@@ -218,6 +309,17 @@ type RecordAutomaticLeadSubmittedInput = {
   adId?: string;
   ctwaClid?: string;
   eventOccurredAt?: Date | string | null;
+  /**
+   * Uazapi BYO / WAHA bridge entry ("auto_lead") covered by an active production LeadSubmitted provider
+   * rule: the receipt is written not_eligible and the rule sends it.
+   */
+  deferToProviderRule?: {
+    ruleIds: string[];
+    /** Bridge provider of the number (nod: Uazapi BYO or WAHA). */
+    provider: "uazapi" | "waha";
+    channelId: string;
+    connectionId: string;
+  } | null;
 };
 
 export type SendManualTestEventInput = ConversionEventTestInputDto;
@@ -285,6 +387,8 @@ const CTWA_SEND_SKIP_REASONS: Record<string, string> = {
   ctwa_entry_not_in_production: "entrada CTWA anterior à ativação",
   pipedrive_ctwa_context_invalid: "contexto Pipedrive CTWA inválido",
   kommo_ctwa_context_invalid: "contexto Kommo CTWA inválido",
+  manual_ctwa_context_invalid:
+    "conversão manual sem entrada CTWA verificada ou sem registro de auditoria",
   ctwa_processing_mode_unsupported: "modo de processamento não suportado",
   ctwa_provider_conversion_with_ad: "conversão de provedor CTWA com anúncio",
   provider_conversion_production_disabled:
@@ -314,7 +418,22 @@ export type SendReadyEventResult = {
 type SendReadyEventOptions = {
   workspaceId?: string;
   testEventCode?: string;
+  /**
+   * 1.3.1: nova tentativa do BullMQ (job.attemptsMade > 0). Um envio comum
+   * que falhou de forma passageira (MetaCapiNetworkError: rede ou limite de
+   * uso da Meta) volta a ready_to_send para ser enviado de novo com o mesmo
+   * event_id. Os envios com trava de envio único nunca gravam esse código
+   * (viram MetaCapiDeliveryUnknown) e ficam de fora.
+   */
+  queueRetry?: boolean;
 };
+
+/** Origens com registro de envio único: a fila nunca as rearma. */
+const QUEUE_RETRY_EXCLUDED_TRIGGERS = [
+  "kommo_stage",
+  "pipedrive_stage",
+  "inbound_webhook:meta_cloud",
+];
 
 @Injectable()
 export class ConversionEventsService {
@@ -339,11 +458,6 @@ export class ConversionEventsService {
       return false;
     const config = parseInboundWebhooksConfig(this.env);
     if (!config.enabled) return false;
-    try {
-      assertMetaCloudSigningConfigured("meta_cloud", this.env);
-    } catch {
-      return false;
-    }
     const source = log.sourcePayload as { inboundEventId?: string } | null;
     if (!source?.inboundEventId) return false;
     const event = await client.inboundWebhookEvent.findFirst({
@@ -363,6 +477,8 @@ export class ConversionEventsService {
       !event ||
       event.provider !== "meta_cloud" ||
       event.connection.provider !== "meta_cloud" ||
+      // O segredo da conexão; sem ele, o META_APP_SECRET do ambiente.
+      !metaCloudSigningConfigured(event.connection, this.env) ||
       event.connection.workspaceId !== log.workspaceId ||
       event.channel.workspaceId !== log.workspaceId ||
       event.channel.connectionId !== event.connectionId ||
@@ -552,6 +668,8 @@ export class ConversionEventsService {
       configuredDefaults.map((defaults) => [defaults.eventName, defaults]),
     );
 
+    let workspaceCurrency: string | null = null;
+
     for (const rule of input.rules) {
       const eventDefaults = defaultsByEvent.get(rule.eventName);
       const dedupeKey = this.buildDedupeKey(input, rule);
@@ -592,6 +710,29 @@ export class ConversionEventsService {
         eventName: rule.eventName,
         customerIdentityKey,
       });
+      // Só BRL/USD/EUR contam: código fora da lista (regra gravada antes da
+      // Fase 5.1) é tratado como sem moeda e herda a do workspace.
+      const explicitCurrency =
+        normalizeCurrencyCode(input.currency) ??
+        normalizeCurrencyCode(rule.defaultCurrency) ??
+        normalizeCurrencyCode(eventDefaults?.defaultCurrency) ??
+        null;
+      // A value always travels with a currency: venda -> regra -> workspace
+      // -> BRL. Valueless events keep the historical (possibly null) currency.
+      if (valueCents != null && !explicitCurrency && workspaceCurrency === null) {
+        workspaceCurrency = await loadWorkspaceConversionCurrency(
+          this.prisma,
+          input.workspaceId,
+        );
+      }
+      const currency =
+        valueCents != null
+          ? resolveConversionCurrency({
+              payload: input.currency,
+              rule: rule.defaultCurrency ?? eventDefaults?.defaultCurrency,
+              workspace: workspaceCurrency,
+            })
+          : explicitCurrency;
       const log = await this.prisma.conversionEventLog.create({
         data: {
           workspaceId: input.workspaceId,
@@ -619,11 +760,7 @@ export class ConversionEventsService {
               : valueCents == null
                 ? null
                 : "configured_average",
-          currency:
-            input.currency ??
-            rule.defaultCurrency ??
-            eventDefaults?.defaultCurrency ??
-            null,
+          currency,
           contentName:
             input.contentName ??
             rule.defaultContentName ??
@@ -660,12 +797,21 @@ export class ConversionEventsService {
       return { created: [], duplicates: [existing.id] };
     }
 
-    const initialStatus = this.resolveInitialStatus({
-      eventName: "LeadSubmitted",
-      adId: input.adId,
-      ctwaClid: input.ctwaClid,
-      valueCents: null,
-    });
+    const deferred = input.deferToProviderRule?.ruleIds.length
+      ? input.deferToProviderRule
+      : null;
+    const initialStatus: InitialStatus = deferred
+      ? {
+          status: "not_eligible",
+          errorCode: LEAD_SUBMITTED_DEFERRED_TO_RULE,
+          errorMessage: LEAD_SUBMITTED_DEFERRED_TO_RULE_MESSAGE,
+        }
+      : this.resolveInitialStatus({
+          eventName: "LeadSubmitted",
+          adId: input.adId,
+          ctwaClid: input.ctwaClid,
+          valueCents: null,
+        });
     const eventOccurredAt = this.resolveEventOccurredAt(input.eventOccurredAt);
     const customerIdentityKey = this.resolveCustomerIdentityKey(
       input.phoneHash,
@@ -694,6 +840,16 @@ export class ConversionEventsService {
         currency: null,
         contentName: null,
         customData: Prisma.JsonNull,
+        ...(deferred
+          ? {
+              sourcePayload: {
+                provider: deferred.provider,
+                channelId: deferred.channelId,
+                connectionId: deferred.connectionId,
+                leadSubmittedDeferredToRuleIds: deferred.ruleIds,
+              },
+            }
+          : {}),
         errorCode: initialStatus.errorCode,
         errorMessage: initialStatus.errorMessage,
       },
@@ -705,6 +861,8 @@ export class ConversionEventsService {
   async recordExternalConversion(
     input: RecordExternalConversionInput,
     client: ConversionEventPrismaClient = this.prisma,
+    /** Internal: already inside the guard transaction opened below. */
+    insideGuardTransaction = false,
   ): Promise<RecordExternalConversionResult> {
     const existing = (await client.conversionEventLog.findUnique({
       where: { dedupeKey: input.dedupeKey },
@@ -713,7 +871,10 @@ export class ConversionEventsService {
     if (
       !existing &&
       input.ctwaDestination &&
-      input.eventName === "LeadSubmitted"
+      input.eventName === "LeadSubmitted" &&
+      // A manual LeadSubmitted (tarefa 21) is a NEW conversion of the lead,
+      // never a retry of its entry receipt (the entry may be deferred).
+      input.sourceTrigger !== MANUAL_CONVERSION_PROCESSING_MODE
     ) {
       // A retained legacy parser identity and the current per-click identity
       // must share the original canonical receipt, event ID and occurrence time.
@@ -725,7 +886,9 @@ export class ConversionEventsService {
           phoneHash: input.phoneHash,
           ctwaClid: input.ctwaClid,
           eventName: "LeadSubmitted",
-          sourceTrigger: `inbound_webhook:${CTWA_DESTINATION_PROVIDER}`,
+          // Unnichat or GoHighLevel page/pixel entry receipts (the channel
+          // and connection below pin the provider).
+          sourceTrigger: { in: CTWA_DESTINATION_SOURCE_TRIGGERS },
           AND: [
             {
               sourcePayload: {
@@ -764,6 +927,63 @@ export class ConversionEventsService {
       return this.reconcileExistingExternalConversion(existing, input, client);
     }
 
+    const guardDestinationId =
+      input.ctwaDestination?.destinationId ??
+      input.metaConversionDestinationId ??
+      null;
+    let lifetimeDuplicate: Awaited<
+      ReturnType<typeof guardLeadLifetimeConversion>
+    > = null;
+    if (
+      input.leadLifetimeGuard &&
+      input.leadId &&
+      guardDestinationId &&
+      isLeadLifetimeEvent(input.eventName)
+    ) {
+      // The identity lock only holds inside a transaction: open one when the
+      // caller did not (the whole record then commits under it).
+      if (!insideGuardTransaction && !input.leadLifetimeGuard.inTransaction) {
+        return this.prisma.$transaction((transaction) =>
+          this.recordExternalConversion(input, transaction, true),
+        );
+      }
+      // The lead already converted for this destination (another number or
+      // the other pipeline): the receipt below is STILL written, with the
+      // full attribution of this entry (channel, connection, ad, click,
+      // CTWA destination), because it is this number's proof of origin
+      // (resolveCtwaLeadProof) and its conversation in the reports. It is
+      // recorded not_eligible with the reason and is never sent to Meta.
+      lifetimeDuplicate = await guardLeadLifetimeConversion(
+        client as Prisma.TransactionClient,
+        {
+          workspaceId: input.workspaceId,
+          leadId: input.leadId,
+          eventName: input.eventName,
+          conversionDestinationId: guardDestinationId,
+          channelId: input.leadLifetimeGuard.channelId,
+          pipeline: input.leadLifetimeGuard.pipeline,
+          ownDedupeKey: input.dedupeKey,
+          includeAutoLead: leadSubmittedRuleOverrideEnabled(this.env),
+        },
+      );
+      // nod: a concurrent writer of the SAME record (same dedupeKey, e.g. the
+      // live entry and its replay) may have committed while this one waited
+      // for the identity lock. Reconcile with it here instead of hitting the
+      // unique index, which would abort this transaction (no "duplicate").
+      const committed = (await client.conversionEventLog.findUnique({
+        where: { dedupeKey: input.dedupeKey },
+      })) as ConversionEventLogRecord | null;
+      if (committed) {
+        if (committed.workspaceId !== input.workspaceId)
+          throw new ConversionRecordError("conversion_workspace_mismatch");
+        return this.reconcileExistingExternalConversion(
+          committed,
+          input,
+          client,
+        );
+      }
+    }
+
     // No ctwa_clid, no CTWA path: the page/pixel destination exists only for a
     // lead that carries the click id (the messaging pixel requires it).
     if (
@@ -779,8 +999,37 @@ export class ConversionEventsService {
         )))
     )
       throw new ConversionRecordError("ctwa_destination_not_authorized");
-
-    const initialStatus = this.resolveExternalInitialStatus(input);
+    // Order: once-per-lead duplicate, then deferral to the provider rule,
+    // then the regular status. Both refusals keep the full attribution row.
+    const deferredToRule =
+      !lifetimeDuplicate &&
+      input.eventName === "LeadSubmitted" &&
+      input.deferToProviderRule?.ruleIds.length
+        ? input.deferToProviderRule
+        : null;
+    const initialStatus: InitialStatus = lifetimeDuplicate
+      ? {
+          status: "not_eligible",
+          errorCode: lifetimeDuplicate.reasonCode,
+          // Shown as is on the Eventos Meta audit page.
+          errorMessage:
+            lifetimeDuplicate.reasonCode === LEAD_CONVERTED_ON_ANOTHER_NUMBER
+              ? "Lead já convertido por outro número para este pixel: entrada registrada como origem, não enviada à Meta"
+              : "Lead já convertido por outra regra ou pela entrada do anúncio para este pixel: registrado como origem, não enviado à Meta",
+        }
+      : deferredToRule
+        ? {
+            status: "not_eligible",
+            errorCode: LEAD_SUBMITTED_DEFERRED_TO_RULE,
+            errorMessage: LEAD_SUBMITTED_DEFERRED_TO_RULE_MESSAGE,
+          }
+        : this.resolveExternalInitialStatus(input);
+    const sourcePayload = deferredToRule
+      ? {
+          ...input.sourcePayload,
+          leadSubmittedDeferredToRuleIds: deferredToRule.ruleIds,
+        }
+      : input.sourcePayload;
     const purchaseKind = await this.resolvePurchaseKind(
       {
         workspaceId: input.workspaceId,
@@ -789,6 +1038,13 @@ export class ConversionEventsService {
       },
       client,
     );
+
+    const currency = await this.valueCurrency({
+      workspaceId: input.workspaceId,
+      valueCents: input.valueCents,
+      currency: input.currency,
+      client,
+    });
 
     // The Purchase-kind lookup is the final awaited read before the canonical
     // log write. Restrict this barrier to the CRM consumers (Kommo,
@@ -841,22 +1097,34 @@ export class ConversionEventsService {
               : "organic_or_unattributed",
           dedupeKey: input.dedupeKey,
           valueCents: input.valueCents ?? null,
-          currency: input.currency ?? null,
+          currency,
           contentName: input.contentName ?? null,
           sourcePayload: input.ctwaDestination
             ? ({
-                ...input.sourcePayload,
+                ...sourcePayload,
                 ctwaDestination: input.ctwaDestination,
               } as Prisma.InputJsonValue)
-            : input.sourcePayload
-              ? (input.sourcePayload as Prisma.InputJsonValue)
+            : sourcePayload
+              ? (sourcePayload as Prisma.InputJsonValue)
               : Prisma.JsonNull,
-          customData: Prisma.JsonNull,
+          customData: input.customData
+            ? (input.customData as Prisma.InputJsonValue)
+            : Prisma.JsonNull,
           errorCode: initialStatus.errorCode,
           errorMessage: initialStatus.errorMessage,
         },
       });
 
+      if (lifetimeDuplicate) {
+        // Callers map "duplicate" to a duplicate production/replay item that
+        // points to THIS receipt (its own proof of origin), never queued.
+        return {
+          conversionEventLogId: log.id,
+          status: "duplicate",
+          deliveryStatus: log.status,
+          duplicateReasonCode: lifetimeDuplicate.reasonCode,
+        };
+      }
       return {
         conversionEventLogId: log.id,
         status: "created",
@@ -890,14 +1158,35 @@ export class ConversionEventsService {
   ): Promise<RecordExternalConversionResult> {
     const promotesHistoricalEvent =
       existing.status === "imported" && input.deliveryStatus !== "imported";
+    // Any other existing receipt keeps its status (idempotent retries: a
+    // deferred receipt stays deferred, a sent one is never re-deferred).
     const promotedStatus: InitialStatus | null = promotesHistoricalEvent
-      ? this.resolveExternalInitialStatus(input)
+      ? input.eventName === "LeadSubmitted" &&
+        input.deferToProviderRule?.ruleIds.length
+        ? {
+            status: "not_eligible",
+            errorCode: LEAD_SUBMITTED_DEFERRED_TO_RULE,
+            errorMessage: LEAD_SUBMITTED_DEFERRED_TO_RULE_MESSAGE,
+          }
+        : this.resolveExternalInitialStatus(input)
       : null;
     const businessSource =
       existing.businessSource === "paid" || input.businessSource !== "paid"
         ? existing.businessSource
         : "paid";
     const adId = existing.adId ?? input.adId ?? null;
+    // Um valor que chega agora num evento sem valor leva a moeda da venda ou,
+    // sem ela, a "Moeda das conversões" do workspace. Evento que já tinha
+    // valor guarda a moeda que tinha (eventos antigos não mudam).
+    const currency =
+      existing.valueCents != null
+        ? existing.currency
+        : await this.valueCurrency({
+            workspaceId: input.workspaceId,
+            valueCents: input.valueCents,
+            currency: input.currency,
+            client,
+          });
     const updated = (await client.conversionEventLog.update({
       where: { id: existing.id },
       data: {
@@ -931,7 +1220,7 @@ export class ConversionEventsService {
               : existing.attributionStatus,
         valueCents: existing.valueCents ?? input.valueCents ?? null,
         valueSource: existing.valueSource ?? input.valueSource ?? null,
-        currency: existing.currency ?? input.currency ?? null,
+        currency,
         ...(existing.sourcePayload == null && input.sourcePayload
           ? { sourcePayload: input.sourcePayload as Prisma.InputJsonValue }
           : {}),
@@ -954,6 +1243,28 @@ export class ConversionEventsService {
       status: promotesHistoricalEvent ? "created" : "duplicate",
       deliveryStatus: updated.status,
     };
+  }
+
+  /**
+   * Currency stored with a conversion value: the caller's (sale/deal or rule)
+   * currency when given, else the workspace "Moeda das conversoes" (BRL by
+   * default). Valueless events keep whatever the caller sent (usually null).
+   */
+  private async valueCurrency(input: {
+    workspaceId: string;
+    valueCents?: number | null;
+    currency?: string | null;
+    client?: unknown;
+  }): Promise<string | null> {
+    // Nunca grava código fora de BRL/USD/EUR: sem moeda válida, a do workspace.
+    const explicit = normalizeCurrencyCode(input.currency);
+    if (input.valueCents == null || explicit) return explicit;
+    const client = input.client as { workspace?: unknown } | undefined;
+
+    return loadWorkspaceConversionCurrency(
+      client?.workspace ? client : this.prisma,
+      input.workspaceId,
+    );
   }
 
   async listReadyLogIds(logIds: string[]): Promise<string[]> {
@@ -995,6 +1306,11 @@ export class ConversionEventsService {
     const customerIdentityKey = this.resolveCustomerIdentityKey(
       input.phoneHash,
     );
+    const currency = await this.valueCurrency({
+      workspaceId: input.workspaceId,
+      valueCents: input.valueCents,
+      currency: input.currency,
+    });
     const log = await this.prisma.conversionEventLog.create({
       data: {
         workspaceId: input.workspaceId,
@@ -1016,7 +1332,7 @@ export class ConversionEventsService {
         attributionStatus: "manual_test",
         dedupeKey,
         valueCents: input.valueCents ?? null,
-        currency: input.currency ?? null,
+        currency,
         contentName: input.contentName ?? null,
         customData: Prisma.JsonNull,
         errorCode: initialStatus.errorCode,
@@ -1193,7 +1509,7 @@ export class ConversionEventsService {
       !resolvedDestination.accessToken?.trim() ||
       !(await pipedriveDispatchAuthorized(this.prisma, workspaceId, intent))
     )
-      resolvedDestination.routeError = "Rota Pipedrive autorizada indisponivel";
+      resolvedDestination.routeError = "Rota Pipedrive autorizada indisponível";
     const senderToken = randomUUID();
     const claimed = await this.prisma.$transaction(async (tx) => {
       if (!(await this.kommoLicenseAllows(tx))) return null;
@@ -1234,6 +1550,7 @@ export class ConversionEventsService {
       eventName: log.eventName,
       dedupeKey: eventId,
       phoneHash: log.phoneHash,
+      leadName: await this.leadNameForCapi(log),
       adId: log.adId,
       ctwaClid: log.ctwaClid,
       valueCents: log.valueCents,
@@ -1435,7 +1752,30 @@ export class ConversionEventsService {
     })) as ConversionEventLogRecord | null;
 
     if (!log && options.workspaceId !== undefined) {
-      throw new NotFoundException("Evento de conversao nao encontrado");
+      throw new NotFoundException("Evento de conversão não encontrado");
+    }
+
+    if (
+      options.queueRetry &&
+      log?.status === "error" &&
+      log.errorCode === "MetaCapiNetworkError" &&
+      !QUEUE_RETRY_EXCLUDED_TRIGGERS.includes(log.sourceTrigger ?? "")
+    ) {
+      // Troca condicional: só um worker rearma; o envio continua protegido
+      // pela troca ready_to_send -> envio de sempre.
+      const rearmed = await this.prisma.conversionEventLog.updateMany({
+        where: {
+          id: log.id,
+          status: "error",
+          errorCode: "MetaCapiNetworkError",
+        },
+        data: { status: "ready_to_send", errorCode: null, errorMessage: null },
+      });
+      if (rearmed.count === 1) {
+        log = (await this.prisma.conversionEventLog.findUnique({
+          where: { id: log.id },
+        })) as ConversionEventLogRecord | null;
+      }
     }
 
     if (
@@ -1483,6 +1823,25 @@ export class ConversionEventsService {
       };
     }
 
+    // 1.3.1: a etapa de CRM dos formulários Meta (1.3.0) foi retirada. Uma
+    // linha que já existia (fila, "Reenviar bloqueados", nova tentativa)
+    // nunca vai para a rota comum de mensagens: encerra como skipped.
+    if (log.sourceTrigger === RETIRED_LEAD_FORM_CRM_TRIGGER) {
+      await this.prisma.conversionEventLog.updateMany({
+        where: { id: log.id, status: "ready_to_send" },
+        data: {
+          status: "skipped",
+          errorCode: null,
+          errorMessage: RETIRED_LEAD_FORM_CRM_MESSAGE,
+        },
+      });
+      return {
+        conversionEventLogId: log.id,
+        workspaceId: log.workspaceId,
+        status: "skipped",
+      };
+    }
+
     if (!(await this.externalCapiDeliveryOwnedByWppTrack(log))) {
       await this.prisma.conversionEventLog.updateMany({
         where: { id: log.id, status: "ready_to_send" },
@@ -1493,6 +1852,28 @@ export class ConversionEventsService {
         },
       });
 
+      return {
+        conversionEventLogId: log.id,
+        workspaceId: log.workspaceId,
+        status: "skipped",
+      };
+    }
+
+    // Porte do SaaS #158: a manual conversion registered close to Meta's
+    // 7-day limit may pass it while queued: kept in the panel as "Expirou
+    // antes do envio".
+    if (
+      log.sourceTrigger === MANUAL_CONVERSION_PROCESSING_MODE &&
+      Date.now() - log.eventOccurredAt.getTime() > MANUAL_META_WINDOW_MS
+    ) {
+      await this.prisma.conversionEventLog.updateMany({
+        where: { id: log.id, status: "ready_to_send" },
+        data: {
+          status: "not_eligible",
+          errorCode: "MetaEventTimeExpired",
+          errorMessage: MANUAL_EXPIRED_MESSAGE,
+        },
+      });
       return {
         conversionEventLogId: log.id,
         workspaceId: log.workspaceId,
@@ -1556,7 +1937,7 @@ export class ConversionEventsService {
           where: { id: log.id, status: "ready_to_send" },
           data: {
             errorCode: "kommo_publication_revoked",
-            errorMessage: "Autorizacao de publicacao indisponivel",
+            errorMessage: "Autorização de publicação indisponível",
           },
         });
         return {
@@ -1567,6 +1948,26 @@ export class ConversionEventsService {
       }
     }
 
+    // Tarefa 21: a manual conversion can be canceled while not sent. Claim it
+    // (ready_to_send -> dispatching) before any Meta effect so a cancel and
+    // this send never both win; the delivery update below sets the outcome.
+    if (log.sourceTrigger === MANUAL_CONVERSION_PROCESSING_MODE) {
+      const claimed = await this.prisma.conversionEventLog.updateMany({
+        where: { id: log.id, status: "ready_to_send", eventId: log.eventId },
+        data: {
+          status: "dispatching",
+          errorCode: "MetaCapiDeliveryUnknown",
+          // Read by the stuck-dispatch recovery (no updatedAt column).
+          errorMessage: manualDispatchingSince(new Date()),
+        },
+      });
+      if (claimed.count !== 1)
+        return {
+          conversionEventLogId: log.id,
+          workspaceId: log.workspaceId,
+          status: "skipped",
+        };
+    }
     const startedAt = new Date();
     const resolvedDestination = await this.resolveDeliveryRoute(log);
     if (
@@ -1584,7 +1985,7 @@ export class ConversionEventsService {
           kommoIntent,
         )))
     )
-      resolvedDestination.routeError = "Rota Kommo autorizada indisponivel";
+      resolvedDestination.routeError = "Rota Kommo autorizada indisponível";
     const adapterInput = {
       accessToken: resolvedDestination.accessToken,
       pixelId: resolvedDestination.pixelId,
@@ -1592,6 +1993,7 @@ export class ConversionEventsService {
       eventName: log.eventName,
       dedupeKey: eventId,
       phoneHash: log.phoneHash,
+      leadName: await this.leadNameForCapi(log),
       adId: log.adId,
       ctwaClid: log.ctwaClid,
       valueCents: log.valueCents,
@@ -2193,9 +2595,9 @@ export class ConversionEventsService {
       p.processingMode === "live_production" ||
       p.processingMode === "authorized_replay"
     ) {
-      const provider = ctwaDestinationProviderValue();
+      const providers = ctwaDestinationProviderValues();
       if (
-        !provider ||
+        providers.length === 0 ||
         typeof p.inboundEventId !== "string" ||
         p.connectionId !== intent.connectionId
       )
@@ -2206,7 +2608,7 @@ export class ConversionEventsService {
           workspaceId: intent.workspaceId,
           channelId: intent.channelId,
           connectionId: intent.connectionId,
-          provider,
+          provider: { in: providers },
           hasCtwa: true,
           // No-ad entry, or ad-hint entry whose stored ad id is the log's.
           ...(log.adId
@@ -2275,6 +2677,12 @@ export class ConversionEventsService {
       return (await kommoCtwaConversionAuthorized(tx, log, intent))
         ? null
         : "kommo_ctwa_context_invalid";
+    // Tarefa 21: manual lead conversion to the lead's verified CTWA entry
+    // destination (proof re-read here + the owner/admin audit record).
+    if (p.processingMode === MANUAL_CONVERSION_PROCESSING_MODE)
+      return (await manualCtwaConversionAuthorized(tx, log, intent))
+        ? null
+        : MANUAL_CTWA_CONTEXT_INVALID;
     if (p.processingMode !== "frozen_provider_conversion")
       return "ctwa_processing_mode_unsupported";
     if (log.adId) return "ctwa_provider_conversion_with_ad";
@@ -2292,7 +2700,19 @@ export class ConversionEventsService {
       },
       include: {
         sourceDelivery: true,
-        channel: { include: { connection: { select: { provider: true } } } },
+        channel: {
+          include: {
+            connection: {
+              select: {
+                provider: true,
+                // Gate of Umbler/Unnichat rules for all numbers.
+                status: true,
+                removedAt: true,
+                parserRelease: { select: { status: true } },
+              },
+            },
+          },
+        },
         providerRule: {
           include: {
             conversionRule: true,
@@ -2304,17 +2724,26 @@ export class ConversionEventsService {
       },
     });
     if (!e || !e.channel) return "provider_conversion_execution_not_materialized";
-    // CTWA (no-ad) dispatch exists only for endpoint automations, which always
-    // keep their connection binding.
+    // 21/10/2026: an Umbler/Unnichat rule for ALL numbers stores its
+    // callbacks on its own (anchor) connection while the number may be on
+    // another connection of the provider: the origin is the number's channel
+    // and its own connection is the production gate.
+    const spansConnections =
+      providerRuleScope(e.providerRule) === "all_numbers" &&
+      providerRuleSpansProviderConnections(e.providerRule);
+    // CTWA (no-ad) dispatch exists only for endpoint automations (Payt,
+    // Unnichat, Umbler), which always keep their connection binding.
     if (!e.providerRule.connection || !e.providerRule.parserRelease)
       return "provider_conversion_origin_mismatch";
-    // A sale callback (Payt, Fase 4a) sits on its rule's endpoint (any
+    // A sale callback (Payt, Fase 4a; Braip, 6.5) sits on its rule's endpoint (any
     // WhatsApp connection of the workspace); its origin is the scoped channel,
     // which must belong to the connection of the verified CTWA entry, and the
     // event must be the durable winner of that sale.
     const paytPurchase =
-      String(e.providerRule.parserRelease.provider) === "payt" &&
-      e.providerRule.parserRelease.version === "automation-v1" &&
+      salesPlatformOf({
+        provider: String(e.providerRule.parserRelease.provider),
+        version: e.providerRule.parserRelease.version,
+      }) !== null &&
       ["Purchase", "InitiateCheckout", "CartAbandoned"].includes(
         log.eventName,
       );
@@ -2335,6 +2764,12 @@ export class ConversionEventsService {
         }))
       )
         return "provider_purchase_claim_missing";
+    } else if (spansConnections) {
+      if (
+        e.channel.connectionId !== intent.connectionId ||
+        e.sourceDelivery.connectionId !== e.providerRule.connectionId
+      )
+        return "provider_conversion_origin_mismatch";
     } else if (
       e.providerRule.connectionId !== intent.connectionId ||
       e.sourceDelivery.connectionId !== intent.connectionId
@@ -2348,11 +2783,15 @@ export class ConversionEventsService {
       !e.providerRule.productionActivatedAt
     )
       return "provider_rule_not_in_production";
+    const gate = spansConnections
+      ? e.channel.connection
+      : e.providerRule.connection;
     if (
       e.providerRule.parserRelease.status !== "certified" ||
-      e.providerRule.connection.removedAt ||
-      e.providerRule.connection.status !== "production" ||
-      e.providerRule.connection.parserRelease.status !== "certified"
+      !gate ||
+      gate.removedAt ||
+      gate.status !== "production" ||
+      gate.parserRelease?.status !== "certified"
     )
       return "provider_connection_not_certified";
     if (
@@ -2388,6 +2827,31 @@ export class ConversionEventsService {
    * ready_to_send (nothing reached Meta) but never silently: the reason is
    * persisted so the audit shows it and the owner can requeue the event.
    */
+  /**
+   * Nome do lead para o `fn` da CAPI (porte do #179/#180 do SaaS; o adapter
+   * normaliza, filtra e aplica o hash, e só envia com
+   * META_CAPI_SEND_FIRST_NAME ligado). Enriquecimento opcional: qualquer falha
+   * na leitura envia sem `fn`, nunca bloqueia o envio nem altera
+   * event_id/deduplicação.
+   */
+  private async leadNameForCapi(log: {
+    leadId?: string | null;
+    workspaceId?: string | null;
+  }): Promise<string | null> {
+    // Desligado (padrão): nem consulta o lead. Mesmo env do MetaCapiAdapter.
+    if (!metaCapiFirstNameEnabled(process.env)) return null;
+    if (!log.leadId || !log.workspaceId) return null;
+    try {
+      const lead = await this.prisma.lead.findFirst({
+        where: { id: log.leadId, workspaceId: log.workspaceId },
+        select: { name: true },
+      });
+      return lead?.name ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   private async recordCtwaSendSkip(
     log: ConversionEventLogRecord,
     reason: string,
@@ -2449,7 +2913,13 @@ export class ConversionEventsService {
           status: "ready_to_send",
           eventId: log.eventId,
         },
-        data: { status: "dispatching", errorCode: "MetaCapiDeliveryUnknown" },
+        data: {
+          status: "dispatching",
+          errorCode: "MetaCapiDeliveryUnknown",
+          ...(log.sourceTrigger === MANUAL_CONVERSION_PROCESSING_MODE
+            ? { errorMessage: manualDispatchingSince(new Date()) }
+            : {}),
+        },
       });
       // count 0: another sender already moved it out of ready_to_send.
       return { claimed: receipt.count === 1, denial: null };
@@ -2457,6 +2927,7 @@ export class ConversionEventsService {
     if (claim.denial) return this.recordCtwaSendSkip(log, claim.denial);
     if (!claim.claimed) return skipped;
     const startedAt = new Date();
+    const leadName = await this.leadNameForCapi(log);
     const started = await this.prisma.$transaction(async (tx) => {
       await lockUnnichatMetaPolicy(tx, intent.workspaceId);
       const current = await tx.conversionEventLog.findFirst({
@@ -2497,6 +2968,7 @@ export class ConversionEventsService {
           eventName: log.eventName,
           dedupeKey: log.eventId!,
           phoneHash: log.phoneHash,
+          leadName,
           // Optional enrichment only: a non-numeric ad hint is never sent.
           adId: log.adId && /^\d{1,32}$/u.test(log.adId) ? log.adId : null,
           ctwaClid: log.ctwaClid,
@@ -2589,6 +3061,23 @@ export class ConversionEventsService {
           this.metaTokenEncryption,
         )
       : this.connectionResolver;
+    // Pixel escolhido no "Reenviar recusado": vale acima da rota do anúncio.
+    const chosenDestinationId = retryDestinationIdFromPayload(log.sourcePayload);
+    // nod: a manual conversion registered on the legacy route (BM routing
+    // off) stores the destination without a BM connection. Passing that
+    // destination back would force BM routing here and block the send, so
+    // resolve exactly as the preview did and require the same destination.
+    const legacyManualDestinationId =
+      log.sourceTrigger === MANUAL_CONVERSION_TRIGGER &&
+      !log.metaBusinessConnectionId &&
+      !chosenDestinationId &&
+      !(
+        typeof log.sourcePayload === "object" &&
+        log.sourcePayload !== null &&
+        "ctwaDestination" in log.sourcePayload
+      )
+        ? log.metaConversionDestinationId
+        : null;
     if (log.workspaceId && resolver) {
       try {
         const route = await resolver.resolveCapiRoute({
@@ -2600,15 +3089,26 @@ export class ConversionEventsService {
           metaAccountId: log.metaAccountId,
           campaignId: log.campaignId,
           adId: log.adId,
+          ...(chosenDestinationId
+            ? { chosenConversionDestinationId: chosenDestinationId }
+            : {}),
           ...(log.metaBusinessConnectionId
             ? { businessConnectionId: log.metaBusinessConnectionId }
             : {}),
-          ...(log.metaConversionDestinationId
+          ...(log.metaConversionDestinationId && !legacyManualDestinationId
             ? {
                 conversionDestinationId: log.metaConversionDestinationId,
               }
             : {}),
         });
+        // Fail closed: never another pixel than the one shown on screen.
+        if (
+          legacyManualDestinationId &&
+          route.conversionDestinationId !== legacyManualDestinationId
+        )
+          throw new Error(
+            "O destino Meta deste lead mudou depois do registro manual",
+          );
 
         return this.normalizedDeliveryRoute(route);
       } catch (error) {
@@ -2624,7 +3124,7 @@ export class ConversionEventsService {
           routeError:
             error instanceof Error
               ? error.message
-              : "Nao foi possivel resolver a rota Meta deste evento",
+              : "Não foi possível resolver a rota Meta deste evento",
           legacyShadowParity: null,
         };
       }
@@ -2635,7 +3135,8 @@ export class ConversionEventsService {
       log.sourceTrigger === PIPEDRIVE_STAGE_TRIGGER ||
       log.sourceTrigger === "inbound_webhook:meta_cloud" ||
       log.metaBusinessConnectionId ||
-      log.metaConversionDestinationId
+      (log.metaConversionDestinationId &&
+        log.metaConversionDestinationId !== chosenDestinationId)
     ) {
       return {
         source: "manual",
@@ -2648,10 +3149,10 @@ export class ConversionEventsService {
         conversionDestinationId: null,
         routeError:
           log.sourceTrigger === "kommo_stage"
-            ? "Rota Kommo autorizada indisponivel"
+            ? "Rota Kommo autorizada indisponível"
             : log.sourceTrigger === PIPEDRIVE_STAGE_TRIGGER
-              ? "Rota Pipedrive autorizada indisponivel"
-              : "Rota Meta normalizada indisponivel",
+              ? "Rota Pipedrive autorizada indisponível"
+              : "Rota Meta normalizada indisponível",
         legacyShadowParity: null,
       };
     }
@@ -2661,6 +3162,7 @@ export class ConversionEventsService {
     const legacyContext = await this.getWorkspaceCapiContext(log.workspaceId);
     const destination = await this.getWorkspaceConversionDestination(
       log.workspaceId,
+      chosenDestinationId,
     );
     const pixelId = destination?.pixelId ?? log.pixelId;
     const pageId = destination?.pageId ?? null;
@@ -2804,20 +3306,45 @@ export class ConversionEventsService {
     }
   }
 
+  /**
+   * Destino do envio sem roteamento por BM: o pixel escolhido no reenvio, o
+   * destino principal da conta (o que o aluno salvou) e, só sem principal
+   * válido, o destino alterado mais recentemente.
+   */
   private async getWorkspaceConversionDestination(
     workspaceId: string | null,
+    chosenDestinationId?: string | null,
   ): Promise<MetaConversionDestinationRecord | null> {
     if (!workspaceId) {
       return null;
     }
 
+    const select = { pixelId: true, pageId: true };
+    if (chosenDestinationId) {
+      return (await this.prisma.metaConversionDestination.findFirst({
+        where: { workspaceId, id: chosenDestinationId },
+        select,
+      })) as MetaConversionDestinationRecord | null;
+    }
+
+    // Outro destino do workspace pode ser mais recente (uma revisão da BM
+    // atualiza as linhas) sem ser o principal.
+    const integration = await this.prisma.metaIntegration.findUnique({
+      where: { workspaceId },
+      select: { primaryConversionDestinationId: true },
+    });
+    const primary = integration?.primaryConversionDestinationId
+      ? await this.prisma.metaConversionDestination.findFirst({
+          where: { workspaceId, id: integration.primaryConversionDestinationId },
+          select,
+        })
+      : null;
+    if (primary) return primary as MetaConversionDestinationRecord;
+
     return (await this.prisma.metaConversionDestination.findFirst({
       where: { workspaceId },
       orderBy: { updatedAt: "desc" },
-      select: {
-        pixelId: true,
-        pageId: true,
-      },
+      select,
     })) as MetaConversionDestinationRecord | null;
   }
 
@@ -2920,12 +3447,12 @@ export class ConversionEventsService {
           severity: isBlocked ? "warning" : "error",
           status: isBlocked ? "blocked" : "error",
           title: isBlocked
-            ? "Envio Meta CAPI bloqueado por configuracao"
+            ? "Envio Meta CAPI bloqueado por configuração"
             : "Falha no envio Meta CAPI",
           message:
             result.errorMessage ??
             (isBlocked
-              ? "Pixel ou token Meta CAPI nao configurado."
+              ? "Pixel ou token Meta CAPI não configurado."
               : "O envio do evento para a Meta falhou."),
           leadId: log.leadId,
           phoneHash: log.phoneHash,
@@ -3094,6 +3621,12 @@ export class ConversionEventsService {
         errorMessage: null,
       };
     }
+    if (input.deliveryStatus === "not_eligible" && input.notEligibleReason)
+      return {
+        status: "not_eligible",
+        errorCode: input.notEligibleReason.errorCode,
+        errorMessage: input.notEligibleReason.errorMessage,
+      };
 
     if (
       input.ctwaDestination &&
@@ -3106,6 +3639,19 @@ export class ConversionEventsService {
         errorCode: "MetaEventTimeExpired",
         errorMessage:
           "Local CTWA lead retained; original event time is outside Meta's seven day window",
+      };
+    // Ad-attributed provider events: only the age is checked here (a small
+    // provider clock skew into the future must not drop a live sale).
+    if (
+      input.enforceMetaEventWindow &&
+      (!Number.isFinite(input.eventOccurredAt.getTime()) ||
+        Date.now() - input.eventOccurredAt.getTime() > 7 * 86400000)
+    )
+      return {
+        status: "not_eligible",
+        errorCode: "MetaEventTimeExpired",
+        errorMessage:
+          "Conversion retained locally; original event time is outside Meta's seven day window",
       };
     const resolved = this.resolveInitialStatus({
       eventName: input.eventName,
